@@ -483,6 +483,18 @@ DOS_COMMAND_TYPE DOS_Shell::DOS_GetCommandType(const char* command)
         if(p) *p = 0;
     }
 
+    /* kdos: an alias is what it stands for (ALIAS fsck.ext4=e2fsck: else
+       "fsck.ext4 > LOG" lost its redirection, a command that doesn't exist) */
+    cmd_alias_map_t::iterator alias = cmd_alias.find(name);
+    if(alias != cmd_alias.end()) {
+        static int depth;
+        if(depth > 8) return DOS_COMMAND_NONE;
+        depth++;
+        DOS_COMMAND_TYPE t = DOS_GetCommandType(alias->second.c_str());
+        depth--;
+        return t;
+    }
+
     /* Check shell command */
     DOS_COMMAND_TYPE cmd_type = DOS_IsShellCommand(name);
     if(cmd_type == DOS_COMMAND_SHELL)

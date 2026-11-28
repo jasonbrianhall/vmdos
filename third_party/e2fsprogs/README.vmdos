@@ -1,0 +1,79 @@
+e2fsprogs 1.47.4 for DOS (DJGPP): e2fsck, mke2fs and resize2fs, in
+C:\VMDOS\EXT4 (on the PATH; C: only). They work on the Linux file systems
+(ext2, ext3, ext4) on vmdos's disks, named as EXT4 lists them: LX1, LX2 ...
+
+Names: Linux's where DOS has long file names (the vmdos shell; FreeDOS with
+DOSLFN, which AUTOEXEC.BAT loads): e2fsck, mke2fs, resize2fs. Without them,
+the same files are E2FSCK, MKE2FS and RESIZE2F. In the vmdos shell (shell=
+kernel) mkfs.ext4, mkfs.ext3, mkfs.ext2 (mke2fs -t ext4 ...) and fsck.ext4,
+fsck.ext3, fsck.ext2 (e2fsck) work too: aliases its AUTOEXEC sets (ALIAS
+lists them); DOS can't run a file named mkfs.ext4 (.ext4 is no program's
+extension). In bash, the same in ~/.bashrc:
+  alias mkfs.ext4='mke2fs -t ext4' fsck.ext4=e2fsck
+
+  C:\>e2fsck                     lists them, then e2fsck's usage
+  Name  Has    Size      Label             Disk
+  LX1   ext4   385 MB    linuxroot         NVMe Samsung SSD 980, part 3
+  LX2   -      128 MB                      SATA WDC WD10EZEX, part 1
+
+  C:\>e2fsck -f LX1              check, asking before each fix
+  C:\>fsck.ext4 -fy LX1          check and fix all (-n: change nothing; -p: preen)
+  C:\>mkfs.ext4 -L DATA LX2      make an ext4 file system (-t ext2/ext3; all of
+                                 mke2fs's options: -b, -i, -O, -E, -j, -q ...)
+  C:\>resize2fs LX1              grow it to its partition's size
+  C:\>resize2fs LX1 20G          or to 20 GB, shrinking it (e2fsck -f first)
+
+They are Linux's own programs (e2fsck finds and fixes what Linux's does, line
+for line), with all their options; their manuals are e2fsprogs' (man e2fsck,
+mke2fs, resize2fs on Linux, or e2fsprogs.sourceforge.net). Exit codes are
+e2fsck's: 0 clean, 1 fixed, 4 errors left, 8 an operational error (IF
+ERRORLEVEL works).
+
+Which partitions: vmdos lists those holding an ext2/3/4 file system, whatever
+their partition type, and empty Linux-typed ones (MBR 83h, GPT "Linux
+filesystem"), for MKE2FS, on any disk vmdos has (SATA, IDE, NVMe, virtio,
+USB, Hyper-V), the one with C: too, and a disk that is one file system with
+no partition table. Nothing else on a disk can be reached: to make a file
+system on another partition, give it a Linux type first (FDISK). RESIZE2F
+resizes the file system, not the partition: to grow, grow the partition
+first (it must keep its start); to shrink, shrink the file system first.
+
+While one is in an EXT4 drive (the kernel shell, shell=kernel), vmdos takes no
+writes to it from these, nor from anything else through the BIOS (INT 13h):
+"EXT4 d: /U" first. E2FSCK -n can look at it there; read-write, what it
+reads can change meanwhile. They work under FreeDOS as well (vmdos's DPMI).
+
+Times: Linux keeps UTC; these take DOS's clock as UTC, as the EXT4 drives do
+(on a PC whose clock keeps local time, a check after a few hours' difference
+may say the last mount or write time is in the future: answer no, or set the
+clock to UTC).
+
+How:
+  dos/lxdev.c      the LX devices: a DJGPP File System Extension, so that
+                   open("LX2") gives a descriptor whose reads and writes go to
+                   vmdos (INT 2Fh AX=5658h, src/kdos_host.c: lx_api) and
+                   e2fsprogs' own unix_io, size probe, blkid and checks work
+                   unchanged. It wraps open (binary: DJGPP's text mode would
+                   take CRs out of sectors and stop at ^Z), lseek, llseek
+                   (DJGPP's hook for it returns an int; these are 64-bit),
+                   fsync, time and gettimeofday (DJGPP's were off by hours to
+                   days under vmdos: from DOS's date and time here), and main
+                   (the list with no arguments; argv[0] as Linux's: e2fsck,
+                   not C:/VMDOS/EXT4/E2FSCK.EXE); and has pread, daemon,
+                   scandir and alphasort, which DJGPP lacks
+  dos/dose2fs.h, include/arpa/inet.h, include/libgen.h
+                   what else DJGPP lacks (errno names, the byte swaps, basename)
+  e2fsprogs-dos.patch   the changes to e2fsprogs: 64-bit seeks through DJGPP's
+                   llseek (else 2 GB at most), MKE2FS's default type ext4
+                   (as mkfs.ext4), tdb's page size, no signal backtrace (no
+                   siginfo), a type in crc32c.c; and upstream's commit 69963f8
+                   (after 1.47.4: inode times, which came out as 1901 or
+                   1972 with DJGPP's 32-bit time_t)
+  COPYING, COPYING.uuid   e2fsprogs' licenses: the programs GPL version 2,
+                   lib/ext2fs and lib/e2p LGPL version 2, lib/uuid BSD-style,
+                   lib/et MIT-style
+
+Nothing prebuilt is kept: make builds deps/e2fsprogs/E2FSCK.EXE, MKE2FS.EXE and
+RESIZE2F.EXE (on C: as e2fsck.exe, mke2fs.exe, resize2fs.exe) with tools/build-e2fsprogs.sh (DJGPP gcc 12, -O2 -march=i486,
+UPX --best if there) from e2fsprogs' git at the v1.47.4 tag (kernel.org, or
+tytso's GitHub; the commit is checked). EXT4TOOLS= leaves them out.

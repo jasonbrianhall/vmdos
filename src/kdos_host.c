@@ -115,6 +115,193 @@ int kh_disk_part(u32 *base, u32 *count)
     return 0;
 }
 
+int kh_disk_logical(int i, u32 *start, u32 *size) { return disk_logical(i, start, size); }
+
+/* Linux file systems (ext2, ext3, ext4) on any of vmdos's disks, for the
+   shell's EXT4 drives (kdos/drive_ext4.cpp, on lwext4) and for E2FSCK and
+   MKE2FS (INT 2Fh AX=5658h, lx_api). A partition is taken by what it holds
+   (the ext superblock's magic), whatever its type, or, empty, by a Linux
+   type (MBR 83h, GPT "Linux filesystem"), for MKE2FS: MBR primary and
+   logical partitions, GPT partitions (64-bit: disks past 2 TiB), and a
+   disk that is one file system with no partition table. Nothing else on
+   a disk can be reached this way. */
+#define LX_MAX 32
+static struct lx { int dev, num; u64 start, size; u32 gen; u8 fs; char label[17]; } lx[LX_MAX];
+static int n_lx;
+static u8 lxs[1024], lxt[512];
+
+/* fs: 2, 3, 4 (ext2/3/4), 0 none */
+static int lx_kind(const u8 *sb)
+{
+    if (sb[56] != 0x53 || sb[57] != 0xEF) return 0;                 /* s_magic 0xEF53 */
+    u32 compat = *(const u32 *)(sb + 92), incompat = *(const u32 *)(sb + 96);
+    if (incompat & (0x40 | 0x80 | 0x200)) return 4;                 /* extents, 64bit, flex_bg */
+    return compat & 4 ? 3 : 2;                                      /* has_journal */
+}
+static void lx_try(int d, int num, u64 start, u64 size, int linux_type)
+{
+    if (n_lx == LX_MAX || size < 8 || disk_dev_rw(d, start + 2, 2, lxs, 0)) return;
+    int fs = lx_kind(lxs);
+    if (!fs && !linux_type) return;
+    for (int i = 0; i < n_lx; i++) if (lx[i].dev == d && lx[i].start == start) return;
+    struct lx *p = &lx[n_lx++];
+    p->dev = d; p->num = num; p->start = start; p->size = size; p->gen = disk_dev_gen(d); p->fs = (u8)fs;
+    memcpy(p->label, fs ? (char *)lxs + 120 : "", fs ? 16 : 1);    /* s_volume_name */
+    p->label[16] = 0;
+}
+static int lx_ext(u8 t) { return t == 0x05 || t == 0x0F || t == 0x85; }
+
+int kh_lx_scan(void)
+{
+    n_lx = 0;
+    int nd = disk_dev_count();
+    for (int d = 0; d < nd; d++) {
+        u64 total = disk_dev_sectors(d);
+        if (!total) continue;
+        lx_try(d, 0, 0, total, 0);                                  /* the whole disk, no partition table */
+        if (n_lx && lx[n_lx - 1].dev == d) continue;
+        if (disk_dev_rw(d, 0, 1, lxt, 0) || lxt[510] != 0x55 || lxt[511] != 0xAA) continue;
+        u8 mbr[64];
+        memcpy(mbr, lxt + 446, 64);
+        if (mbr[4] == 0xEE && !disk_dev_rw(d, 1, 1, lxt, 0) && !memcmp(lxt, "EFI PART", 8)) {
+            u64 el = *(u64 *)(lxt + 72);
+            u32 ne = *(u32 *)(lxt + 80), es = *(u32 *)(lxt + 84);
+            if (es < 128 || es > 512 || 512 % es || ne > 256) continue;
+            for (u32 i = 0; i < ne; i++) {
+                u32 off = i * es;
+                if (off % 512 == 0 && disk_dev_rw(d, el + off / 512, 1, lxt, 0)) break;
+                u8 *g = lxt + off % 512;
+                static const u8 zero[16];
+                if (!memcmp(g, zero, 16)) continue;
+                u64 first = *(u64 *)(g + 32), last = *(u64 *)(g + 40);
+                static const u8 linux_fs[16] = { 0xAF, 0x3D, 0xC6, 0x0F, 0x83, 0x84, 0x72, 0x47,   /* 0FC63DAF-8483-4772- */
+                                                 0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47, 0x7D, 0xE4 }; /* 8E79-3D69D8477DE4 */
+                if (last >= first && last < total) lx_try(d, (int)i + 1, first, last - first + 1, !memcmp(g, linux_fs, 16));
+            }
+            continue;
+        }
+        u32 ext_base = 0;
+        for (int i = 0; i < 4; i++) {
+            u8 *e = mbr + i * 16;
+            u32 st = *(u32 *)(e + 8), sz = *(u32 *)(e + 12);
+            if (!e[4] || !sz || (u64)st + sz > total) continue;
+            if (lx_ext(e[4])) { if (!ext_base) ext_base = st; continue; }
+            lx_try(d, i + 1, st, sz, e[4] == 0x83);
+        }
+        u32 ebr = ext_base;                                         /* logical partitions, numbered 5 on as Linux does */
+        for (int num = 5; ebr && num < 5 + 64; num++) {
+            if (disk_dev_rw(d, ebr, 1, lxt, 0) || lxt[510] != 0x55 || lxt[511] != 0xAA) break;
+            u8 *e = lxt + 446;
+            u32 st = ebr + *(u32 *)(e + 8), sz = *(u32 *)(e + 12), next = *(u32 *)(e + 16 + 8);
+            u8 t = e[4], nt = e[16 + 4];
+            if (t && sz && (u64)st + sz <= total) lx_try(d, num, st, sz, t == 0x83);
+            ebr = lx_ext(nt) && next ? ext_base + next : 0;
+        }
+    }
+    return n_lx;
+}
+
+/* file system i of the last scan: where it is and what to call it */
+int kh_lx_get(int i, int *dev, int *num, u64 *start, u64 *size, char *label, char *disk, int disk_n)
+{
+    if (i < 0 || i >= n_lx) return -1;
+    struct lx *p = &lx[i];
+    *dev = p->dev; *num = p->num; *start = p->start; *size = p->size;
+    if (!p->fs) return 1;                                           /* no file system yet (MKE2FS) */
+    memcpy(label, p->label, 17);
+    snprintf(disk, disk_n, "%s %s", disk_dev_kind(p->dev), disk_dev_name(p->dev));
+    return 0;
+}
+
+/* a disk's sectors, for lwext4; gen: the disk's disk_dev_gen when the
+   drive went in (a USB disk unplugged, or another in its slot: no access) */
+u32 kh_lx_gen(int dev) { return disk_dev_gen(dev); }
+int kh_lx_rw(int dev, u32 gen, u64 lba, u32 n, void *buf, int write)
+{
+    if (dev < 0 || dev >= disk_dev_count() || disk_dev_gen(dev) != gen || !disk_dev_sectors(dev)) return -1;
+    return disk_dev_rw(dev, lba, n, buf, write);
+}
+
+/* The ones in drives (the shell's EXT4): E2FSCK and MKE2FS can't write
+   there, nor anything through INT 13h (hd.c), while lwext4 has it. */
+static struct { int dev; u64 start, size; u32 gen; char letter; u8 rw; } lxm[LX_MAX];
+void kh_lx_mounted(int dev, u64 start, u64 size, int letter, int rw)
+{
+    for (int i = 0; i < LX_MAX; i++)
+        if (lxm[i].letter && lxm[i].dev == dev && lxm[i].start == start) lxm[i].letter = 0;
+    if (letter <= 0) return;
+    for (int i = 0; i < LX_MAX; i++)
+        if (!lxm[i].letter) {
+            lxm[i].dev = dev; lxm[i].start = start; lxm[i].size = size; lxm[i].gen = disk_dev_gen(dev);
+            lxm[i].letter = (char)letter; lxm[i].rw = (u8)rw;
+            return;
+        }
+}
+static int lx_mounted_at(int dev, u64 lba, u64 n, int *rw)
+{
+    for (int i = 0; i < LX_MAX; i++)
+        if (lxm[i].letter && lxm[i].dev == dev && lxm[i].gen == disk_dev_gen(dev) &&
+            lba < lxm[i].start + lxm[i].size && lba + n > lxm[i].start) {
+            if (rw) *rw = lxm[i].rw;
+            return lxm[i].letter;
+        }
+    return 0;
+}
+/* hd.c: a write of INT 13h to sectors a Linux drive has: refused */
+int lx_write_refused(int dev, u64 lba, u32 n) { return lx_mounted_at(dev, lba, n, 0) != 0; }
+
+/* INT 2Fh AX=5658h, for E2FSCK.EXE and MKE2FS.EXE (third_party/e2fsprogs/dos):
+   BX=0 look at the disks again; AX = how many (numbered 1 on, as EXT4 lists them).
+   BX=1 CX=n: what it is, into ES:DI (96 bytes): +0 sectors (u64), +8 ext 2/3/4 or 0
+     (none yet), +9 the drive letter it is in or 0, +10 1 if that drive is
+     read-write, +11 partition number (0: the whole disk), +12 label (17),
+     +32 the disk (64); AX = 0, or 1 no such one.
+   BX=2 read, BX=3 write: DS:SI = { u16 n, u16 count, u16 offset, u16 segment,
+     u64 sector in it }, the buffer under 640K; AX = 0, 1 no such one, 2 past
+     its end, 3 disk error, 4 (write) it is in a drive, 5 bad buffer. */
+void lx_api(struct regs *r)
+{
+    switch (BX(r)) {
+    case 0:
+        AX(r) = (u16)kh_lx_scan();
+        return;
+    case 1: {
+        int i = CX(r) - 1;
+        if (i < 0 || i >= n_lx) { AX(r) = 1; return; }
+        struct lx *p = &lx[i];
+        u32 o = LIN(r->v86_es, DI(r));
+        int rw = 0, l = lx_mounted_at(p->dev, p->start, 1, &rw);
+        wr32(o, (u32)p->size); wr32(o + 4, (u32)(p->size >> 32));
+        wr8(o + 8, p->fs); wr8(o + 9, (u8)l); wr8(o + 10, (u8)(l && rw)); wr8(o + 11, (u8)p->num);
+        for (int k = 0; k < 17; k++) wr8(o + 12 + k, (u8)p->label[k]);
+        char disk[64];
+        snprintf(disk, sizeof disk, "%s %s", disk_dev_kind(p->dev), disk_dev_name(p->dev));
+        for (int k = 0; k < 64; k++) wr8(o + 32 + k, (u8)disk[k]);
+        AX(r) = 0;
+        return; }
+    case 2: case 3: {
+        u32 pb = LIN(r->v86_ds, SI(r));
+        int i = rd16(pb) - 1, write = BX(r) == 3;
+        u32 n = rd16(pb + 2), buf = LIN(rd16(pb + 6), rd16(pb + 4));
+        u64 lba = rd32(pb + 8) | (u64)rd32(pb + 12) << 32;
+        if (i < 0 || i >= n_lx) { AX(r) = 1; return; }
+        struct lx *p = &lx[i];
+        if (!n || n > 128 || buf + n * 512 > 0xA0000) { AX(r) = 5; return; }
+        if (lba >= p->size || n > p->size - lba) { AX(r) = 2; return; }
+        if (write && lx_mounted_at(p->dev, p->start, 1, 0)) { AX(r) = 4; return; }
+        AX(r) = kh_lx_rw(p->dev, p->gen, p->start + lba, n, gptr(buf), write) ? 3 : 0;
+        if (write && !AX(r)) {                                      /* a new file system there, or none */
+            if (lba <= 2 && lba + n > 2 && !disk_dev_rw(p->dev, p->start + 2, 2, lxs, 0)) {
+                p->fs = (u8)lx_kind(lxs);
+                memcpy(p->label, p->fs ? (char *)lxs + 120 : "", p->fs ? 16 : 1);
+                p->label[16] = 0;
+            }
+        }
+        return; }
+    }
+    AX(r) = 0xFFFF;
+}
+
 /* INT 10h through vmdos's video BIOS, straight from the monitor (as
    DOSBox-X's CON device calls its own INT 10h code directly) */
 void kh_int10(u32 *eax, u32 *ebx, u32 *ecx, u32 *edx, u16 es, u32 *ebp)

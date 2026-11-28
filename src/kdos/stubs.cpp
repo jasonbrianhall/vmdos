@@ -128,13 +128,16 @@ KDOS_TYPEINFO("_ZTI15imageDiskMemory", imageDiskMemory)
 KDOS_TYPEINFO("_ZTI12imageDiskVHD", imageDiskVHD)
 
 /* The programs on Z: (DOSBox-X's are in dos_programs.cpp, not here): just
-   COMMAND.COM, this shell, for COMMAND /C and programs that run COMSPEC.
+   COMMAND.COM, this shell, for COMMAND /C and programs that run COMSPEC,
+   and EXT4.COM (Linux file systems as drives).
    vmdos's VM* tools are on C:. */
 #include "programs.h"
 void SHELL_ProgramStart(Program **make);
+void EXT4_ProgramStart(Program **make);     /* drive_ext4.cpp: Linux file systems */
 void DOS_SetupPrograms(void)
 {
     PROGRAMS_MakeFile("COMMAND.COM", SHELL_ProgramStart);
+    PROGRAMS_MakeFile("EXT4.COM", EXT4_ProgramStart);
 }
 
 /* for DOSBox-X's MSCDEX and ISO drive (dos_mscdex.cpp, drive_iso.cpp) */

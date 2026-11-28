@@ -91,8 +91,24 @@ $(BUILD)/kdos/%.o: src/kdos/%.cpp | $(BUILD)
 $(BUILD)/kdos/rt/%.o: src/kdos/rt/%.cc | $(BUILD)
 	@mkdir -p $(BUILD)/kdos/rt
 	g++ $(KDOS_CXXFLAGS) -Isrc/kdos/rt -c $< -o $@
+# lwext4 (third_party/lwext4, BSD/GPLv2): ext2/3/4 for the shell's Linux
+# drives (src/kdos/drive_ext4.cpp), in C with the shell's libc. An assertion
+# that fails stops vmdos (assert -> kh_panic) rather than writing on.
+LWEXT4_SRCS := $(wildcard third_party/lwext4/src/*.c)
+LWEXT4_OBJS := $(patsubst third_party/lwext4/src/%.c,$(BUILD)/lwext4/%.o,$(LWEXT4_SRCS))
+LWEXT4_CFLAGS := -m32 $(ARCH) -O2 -fno-pic -fno-pie -fno-stack-protector -fcf-protection=none -mgeneral-regs-only \
+              -fno-asynchronous-unwind-tables -fno-delete-null-pointer-checks -fno-strict-aliasing -std=gnu11 \
+              -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -w -MMD -Ithird_party/lwext4/include \
+              -DCONFIG_USE_DEFAULT_CFG=1 -DCONFIG_DEBUG_PRINTF=0 -DCONFIG_DEBUG_ASSERT=1 -DCONFIG_HAVE_OWN_ASSERT=0 \
+              -DCONFIG_BLOCK_DEV_CACHE_SIZE=64 -DCONFIG_EXT4_BLOCKDEVS_COUNT=8 -DCONFIG_EXT4_MOUNTPOINTS_COUNT=8 \
+              -DCONFIG_BLOCK_DEV_ENABLE_STATS=0
+$(BUILD)/lwext4/%.o: third_party/lwext4/src/%.c | $(BUILD)
+	@mkdir -p $(BUILD)/lwext4
+	$(CC) $(LWEXT4_CFLAGS) -c $< -o $@
+$(BUILD)/kdos/drive_ext4.o: KDOS_CXXFLAGS += -Ithird_party/lwext4/include -DCONFIG_USE_DEFAULT_CFG=1 \
+              -DCONFIG_EXT4_BLOCKDEVS_COUNT=8 -DCONFIG_EXT4_MOUNTPOINTS_COUNT=8
 # one object, with the few names its libc shares with the monitor's renamed
-$(BUILD)/kdos.o: $(KDOS_OBJS) $(KDOS_RT)
+$(BUILD)/kdos.o: $(KDOS_OBJS) $(KDOS_RT) $(LWEXT4_OBJS)
 	ld -m elf_i386 -r -o $@ $^
 	objcopy --redefine-sym vsnprintf=kdos_vsnprintf --redefine-sym snprintf=kdos_snprintf \
 	        --redefine-sym labs=kdos_labs --redefine-sym machine=kdos_machine $@
@@ -300,6 +316,18 @@ C_ONLY_MAP   += $(foreach f,$(SBASE_BIN),$(f)=BIN/$(notdir $(f)))
 GAWK_BIN     := $(if $(UNIX),deps/gawk/GAWK.EXE deps/gawk/AWK.EXE)
 C_ONLY_DEPS  += $(GAWK_BIN)
 C_ONLY_MAP   += $(foreach f,$(GAWK_BIN),$(f)=BIN/$(notdir $(f)))
+# e2fsprogs (DJGPP): E2FSCK, MKE2FS and RESIZE2F (resize2fs) for the Linux file
+# systems on vmdos's disks (LX1, LX2 ... as EXT4 lists them), in C:\VMDOS\EXT4
+# (on the PATH): third_party/e2fsprogs/README.vmdos. EXT4TOOLS= leaves them out.
+# In the vmdos shell mkfs.ext4, fsck.ext4 (and ext2, ext3) are aliases of them.
+EXT4TOOLS ?= 1
+# Their names are Linux's where DOS has long names (the vmdos shell, DOSLFN):
+# e2fsck.exe, mke2fs.exe, resize2fs.exe; 8.3 without: E2FSCK, MKE2FS, RESIZE2F.
+E2FS_BIN     := $(if $(EXT4TOOLS),$(addprefix deps/e2fsprogs/,E2FSCK.EXE MKE2FS.EXE RESIZE2F.EXE))
+E2FS_LONG    := E2FSCK.EXE=e2fsck.exe MKE2FS.EXE=mke2fs.exe RESIZE2F.EXE=resize2fs.exe
+C_ONLY_DEPS  += $(E2FS_BIN) $(if $(EXT4TOOLS),third_party/e2fsprogs/README.vmdos)
+C_ONLY_MAP   += $(foreach f,$(E2FS_BIN),$(f)=VMDOS/EXT4/$(patsubst $(notdir $(f))=%,%,$(filter $(notdir $(f))=%,$(E2FS_LONG)))) \
+                $(if $(EXT4TOOLS),third_party/e2fsprogs/README.vmdos=VMDOS/EXT4/README.TXT)
 # OpenSSH's ssh, sftp and scp (DJGPP, on vmdos's own TCP) in C:\VMDOS\NET:
 # third_party/openssh/README.vmdos
 C_ONLY_DEPS  += $(addprefix third_party/openssh/bin/,SSH.EXE SFTP.EXE SCP.EXE)
@@ -673,7 +701,7 @@ run-usb: esp.img
 	    -drive if=none,id=stick,format=raw,file=esp.img -device usb-storage,bus=xhci.0,drive=stick,bootindex=0 $(QEMU_ARGS)
 
 # bash and the Unix tools are built from pinned sources (GNU's and suckless's
-# git; gawk from GNU's), with the DJGPP cross compiler: one on PATH or in $(DJGPP), else
+# git; gawk from GNU's; e2fsprogs from kernel.org's), with the DJGPP cross compiler: one on PATH or in $(DJGPP), else
 # tools/get-djgpp.sh fetches one into deps/djgpp. deps/ is kept by make clean
 # (rm -rf deps rebuilds it all).
 DJGPP_GCC := $(if $(DJGPP)$(shell command -v i586-pc-msdosdjgpp-gcc 2>/dev/null),,deps/djgpp/bin/i586-pc-msdosdjgpp-gcc)
@@ -687,6 +715,12 @@ deps/sbase/.built: tools/build-sbase.sh third_party/sbase/sbase-dos.patch third_
 deps/gawk/.built: tools/build-gawk.sh third_party/gawk/gawk-dos.patch \
 		$(wildcard third_party/gawk/dos/* third_party/gawk/dos/include/*) | $(DJGPP_GCC)
 	sh tools/build-gawk.sh && touch $@
+deps/e2fsprogs/.built: tools/build-e2fsprogs.sh third_party/e2fsprogs/e2fsprogs-dos.patch \
+		$(wildcard third_party/e2fsprogs/dos/* third_party/e2fsprogs/dos/include/* third_party/e2fsprogs/dos/include/arpa/*) | $(DJGPP_GCC)
+	sh tools/build-e2fsprogs.sh && touch $@
+ifneq ($(EXT4TOOLS),)
+$(E2FS_BIN): deps/e2fsprogs/.built ;
+endif
 ifneq ($(UNIX),)
 $(SBASE_BIN): deps/sbase/.built ;
 $(GAWK_BIN): deps/gawk/.built ;

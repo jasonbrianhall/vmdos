@@ -430,20 +430,21 @@ void hd_dos_up(void)
 /* A write to disk dev through the BIOS (a formatter, a disk editor) over
    the first sector of a partition that is in a VMHD drive: DOS reads its
    BPB again. */
-static void boot_written(int dev, u32 lba, u32 n)
+static void boot_written(int dev, u64 lba, u32 n)
 {
     for (int u = 0; u < n_units; u++)
-        if (units[u].in && units[u].p.dev == dev && units[u].p.start >= lba && units[u].p.start - lba < n) {
+        if (units[u].in && units[u].p.dev == dev && units[u].p.start >= lba && (u64)units[u].p.start - lba < n) {
             units[u].changed = 1;
             kprintf("hd: %c: its boot sector was written through the BIOS, DOS reads it again\n", 'A' + first_drive + u);
         }
 }
 
-static int bios_rw(int dev, u32 lba, u32 n, u32 buf, int write)
+static int bios_rw(int dev, u64 lba, u32 n, u32 buf, int write)
 {
     u64 total = disk_dev_sectors(dev);
     if (!n) return 0;
     if (lba >= total || n > total - lba) return 0x04;
+    if (write && lx_write_refused(dev, lba, n)) return 0x03;     /* a Linux drive's (EXT4): write protected */
     if (buf + n * 512 > GUEST_TOP) return 0x09;
     if (vga_span(buf, n * 512)) {
         int e;
@@ -497,8 +498,7 @@ static void hd_int13_(struct regs *r)
         u32 p = LIN(r->v86_ds, SI(r));
         u16 count = rd16(p + 2);
         u32 buf = LIN(rd16(p + 6), rd16(p + 4));
-        if (rd32(p + 12)) { st = 0x04; wr16(p + 2, 0); break; }
-        if (fn != 0x44) st = bios_rw(dev, rd32(p + 8), count, buf, fn == 0x43);
+        if (fn != 0x44) st = bios_rw(dev, rd32(p + 8) | (u64)rd32(p + 12) << 32, count, buf, fn == 0x43);   /* 64-bit LBA */
         if (st) wr16(p + 2, 0);
         break; }
     case 0x48: {

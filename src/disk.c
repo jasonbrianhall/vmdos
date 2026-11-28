@@ -66,7 +66,7 @@ static int where(u32 lba, u32 *run, int *i)
 static u8 *bounce;                    /* 64 KiB, identity-mapped, for drivers that DMA */
 #define BOUNCE_SECS 128
 
-static int dev_rw(int d, u32 lba, u32 n, void *buf, int write)
+static int dev_rw(int d, u64 lba, u32 n, void *buf, int write)
 {
     const struct blk_driver *k = dev[d].drv;
     if (!k->dma) return k->rw(dev[d].idx, lba, n, buf, write);   /* PIO, or the driver copies: any buffer */
@@ -602,6 +602,15 @@ int disk_boot_part(int d, u32 start)
     return 0;
 }
 
+/* Logical partition i (0: D:) on C:'s disk: where it is, in C:'s view (the
+   shell=kernel DOS mounts them itself, as FreeDOS finds them). -1: none. */
+int disk_logical(int i, u32 *start, u32 *size)
+{
+    if (!on_dev || i < 0 || i >= n_log) return -1;
+    *start = lg[i].start; *size = lg[i].size;
+    return 0;
+}
+
 /* The drive DOS gave a boot-disk logical partition (3 D:, ...): its start, or 0. */
 u32 disk_boot_drive(int drive)
 {
@@ -957,7 +966,7 @@ const char *disk_dev_name(int d) { return dev[d].drv->hotplug ? dev[d].drv->name
 const char *disk_dev_kind(int d) { return dev_kind(d); }
 u32 disk_dev_gen(int d) { return dev[d].drv->gen ? dev[d].drv->gen(dev[d].idx) : 0; }   /* changes when another disk (or the same one again) is plugged in */
 int disk_dev_index(int d) { return dev[d].idx; }
-int disk_dev_rw(int d, u32 lba, u32 n, void *buf, int write)      /* any length */
+int disk_dev_rw(int d, u64 lba, u32 n, void *buf, int write)      /* any length; lba is 64-bit (ext4 drives past 2 TiB) */
 {
     u8 *b = buf;
     in_io++;                                       /* the timer's write-back stays off the drivers meanwhile */

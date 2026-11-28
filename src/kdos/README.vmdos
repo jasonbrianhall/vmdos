@@ -13,7 +13,8 @@ bios_disk.cpp), compat/ (some of its headers; the others are stand-ins).
 
 vmdos's own: glue.cpp (callbacks as V86 #UD traps, coroutines for
 DOSBox-X's nested guest runs, configuration, INT 10h), start.cpp (boot,
-C:), redir_drive.cpp (VMDOSNET 9P drives, long names), klibc.cpp,
+C:, D: ...), redir_drive.cpp (VMDOSNET 9P drives, long names),
+drive_ext4.cpp (Linux ext2/3/4 drives on lwext4, EXT4.COM), klibc.cpp,
 stubs.cpp, compat/dosbox.h, setup.h, control.h, kdos_stubs.h, and
 ../kdos_host.c (the monitor's side).
 

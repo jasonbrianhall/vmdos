@@ -73,6 +73,8 @@ static inline void wr32(u32 a, u32 v) { *(volatile u32 *)gptr(a) = v; }
 
 /* ---- lib.c ---- */
 struct regs;
+void lx_api(struct regs *r);                  /* INT 2Fh AX=5658h: E2FSCK, MKE2FS (kdos_host.c) */
+int lx_write_refused(int dev, u64 lba, u32 n); /* hd.c: a Linux drive's sectors */
 void log_api(struct regs *r);                 /* INT 2Fh AX=564Ch: DMESG.COM reads the log */
 const char *log_save(void);                   /* the log into C:\VMDOS\VMDOS.LOG (0: done) */
 void *memcpy(void *d, const void *s, size_t n);
@@ -247,9 +249,10 @@ const char *disk_dev_name(int d);
 const char *disk_dev_kind(int d);
 u32 disk_dev_gen(int d);
 int disk_dev_index(int d);
-int disk_dev_rw(int d, u32 lba, u32 n, void *buf, int write);
+int disk_dev_rw(int d, u64 lba, u32 n, void *buf, int write);
 int disk_c_dev(u32 *start, u32 *size);
 int disk_boot_part(int d, u32 start);          /* DOS has it at boot: 2 C:, 3 D: ... (a logical one on C:'s disk), or 0 */
+int disk_logical(int i, u32 *start, u32 *size);    /* logical partition i (0: D:) on C:'s disk */
 u32 disk_boot_drive(int drive);               /* drive 3 D: ...: that logical partition's start, or 0 */
 extern int disk_on_a;                          /* no C:: the RAM disk is in A: and vmdos boots from it */
 
@@ -485,13 +488,13 @@ void vga_get(u32 lin, void *dst, u32 n);      /* guest -> kernel, the same */
 #define VGA_BOUNCED_IO(ret, lba, n, secsz, buf, write, io)                     \
     do {                                                                        \
         static u8 vb_[4096];                                                    \
-        u32 per_ = sizeof vb_ / (secsz), l_ = (lba), b_ = (buf);                \
+        u32 per_ = sizeof vb_ / (secsz), b_ = (buf); u64 l_ = (lba);            \
         (ret) = 0;                                                              \
         for (u32 i_ = 0; i_ < (n) && !(ret); i_ += per_) {                      \
             u32 k_ = (n) - i_ < per_ ? (n) - i_ : per_;                         \
             u32 at_ = b_ + i_ * (secsz);                                        \
             if (write) vga_get(at_, vb_, k_ * (secsz));                         \
-            u32 lba_ = l_ + i_, cnt_ = k_; u8 *p_ = vb_;                        \
+            u64 lba_ = l_ + i_; u32 cnt_ = k_; u8 *p_ = vb_;                    \
             (ret) = (io);                                                       \
             if (!(ret) && !(write)) vga_put(at_, vb_, k_ * (secsz));            \
         }                                                                       \

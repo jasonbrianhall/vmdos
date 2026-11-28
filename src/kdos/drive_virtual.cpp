@@ -1193,6 +1193,13 @@ char const* Virtual_Drive::GetLabel(void) {
 }
 
 void Virtual_Drive::EmptyCache(void) {
+	/* kdos: nothing to do. DOSBox-X deletes Z:'s files here and makes them
+	   again (Add_VFiles); here Add_VFiles is a stub and Z:'s files
+	   (COMMAND.COM, EXT4.COM, AUTOEXEC.BAT) are made once, at boot, so this
+	   emptied Z: for good: COPY empties the current drive's cache, and the
+	   startup batch files run on Z:, so after a COPY there no Z: program
+	   could be found. */
+	return;
 	while (first_file != NULL) {
 		VFILE_Block *n = first_file->next;
 		delete first_file;

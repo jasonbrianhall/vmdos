@@ -1952,6 +1952,7 @@ void DOS_Shell::CMD_DIR(char * args) {
 	}
 
 	ScanCMDBool(args,"4"); /* /4 ignored (default) */
+	ScanCMDBool(args,"LFN"); /* kdos: /LFN (FreeDOS's DIR: long names) ignored: they are always shown */
 	bool optW=ScanCMDBool(args,"W");
 	bool optP=ScanCMDBool(args,"P");
 	if (ScanCMDBool(args,"WP") || ScanCMDBool(args,"PW")) optW=optP=true;

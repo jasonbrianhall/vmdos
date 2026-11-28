@@ -73,6 +73,30 @@ static void mount_c(void)
     LOG_MSG("C: is vmdos's disk, FAT partition at sector %u (%u sectors)", (unsigned)base, (unsigned)count);
 }
 
+/* D:, E:, ...: the FAT logical partitions after C: on its disk, the ones
+   FreeDOS gives letters to at boot (disk.c finds them and serves them in
+   C:'s view of the disk, as for FreeDOS through the BIOS) */
+extern "C" int kh_disk_logical(int i, uint32_t *start, uint32_t *size);
+static void mount_logicals(void)
+{
+    uint32_t base, count;
+    for (int i = 0; 3 + i < 26 && !kh_disk_logical(i, &base, &count); i++) {
+        int l = 3 + i;
+        if (Drives[l]) break;
+        imageDisk *d = new vmdosDisk();
+        d->Addref();
+        std::vector<std::string> opts;
+        char b[40];
+        snprintf(b, sizeof b, "sectoff=%u", (unsigned)base); opts.push_back(b);
+        snprintf(b, sizeof b, "sectlen=%u", (unsigned)count); opts.push_back(b);
+        fatDrive *f = new fatDrive(d, opts);
+        if (!f->created_successfully) { LOG_MSG("%c: at sector %u: not a FAT file system DOSBox-X can mount", 'A' + l, (unsigned)base); break; }
+        Drives[l] = f;
+        mem_writeb(Real2Phys(dos.tables.mediaid) + l * 9, f->GetMediaByte());
+        LOG_MSG("%c: is the logical partition at sector %u (%u sectors), on C:'s disk", 'A' + l, (unsigned)base, (unsigned)count);
+    }
+}
+
 /* vmdos's floppy drive d (A: 0, B: 1): its image, whatever VMFD or the
    boot put in it (floppy.c) */
 extern "C" {
@@ -128,6 +152,8 @@ static void mount_floppy(int d)
    trap, before each INT 21h. */
 void MSCDEX_Startup(Section *);
 void kdos_mount_cds(void);
+void kdos_mount_ext4(void);
+const char *kdos_ext4_boot_note(void);
 
 extern "C" void kdos_floppy_check(void)
 {
@@ -155,8 +181,16 @@ static void make_autoexec(void)
     char h = Drives[2] ? 'C' : Drives[0] ? 'A' : 0;     /* where vmdos's tools are */
     add("@ECHO OFF\r\nPROMPT $P$G\r\n");
     if (h) {
-        add("PATH Z:\\;%c:\\;%c:\\VMDOS;%c:\\VMDOS\\NET%s\r\n", h, h, h, h == 'C' ? ";C:\\BIN" : "");
+        add("PATH Z:\\;%c:\\;%c:\\VMDOS;%c:\\VMDOS\\NET;%c:\\VMDOS\\EXT4%s\r\n", h, h, h, h, h == 'C' ? ";C:\\BIN" : "");
         add("SET MTCPCFG=%c:\\VMDOS\\NET\\VMTCP.CFG\r\n", h);
+        /* Linux's names for e2fsprogs (C:\VMDOS\EXT4): mkfs.ext4 and the
+           like can't be files DOS runs (.ext4 is no executable's
+           extension), so they are aliases of this shell */
+        static const char *const lx_alias[][2] = {
+            { "mkfs.ext4", "mke2fs -t ext4" }, { "mkfs.ext3", "mke2fs -t ext3" }, { "mkfs.ext2", "mke2fs -t ext2" },
+            { "fsck.ext4", "e2fsck" }, { "fsck.ext3", "e2fsck" }, { "fsck.ext2", "e2fsck" } };
+        for (auto &a : lx_alias)
+            add("IF EXIST %c:\\VMDOS\\EXT4\\MKE2FS.EXE ALIAS %s=%s > NUL\r\n", h, a[0], a[1]);
     } else add("PATH Z:\\\r\n");
     add("SET BLASTER=A220 I5 D1 T4 P330\r\n");
     if (h) add("IF EXIST %c:\\KDOSEXEC.BAT CALL %c:\\KDOSEXEC.BAT\r\n", h, h);
@@ -167,6 +201,7 @@ static void make_autoexec(void)
     if (!h)
         add("ECHO No C: drive: vmdos found no FAT disk, and no boot floppy is in A:,\r\n"
             "ECHO so vmdos's tools (VMDOSNET, VMFD, ...) aren't here.\r\nECHO.\r\n");
+    if (*kdos_ext4_boot_note()) add("%sECHO.\r\n", kdos_ext4_boot_note());
     if (h) add("%c:\r\n", h);
 }
 
@@ -204,8 +239,10 @@ static void kdos_main(void)
     mount_floppy(0);
     mount_floppy(1);
     mount_c();
+    if (Drives[2]) mount_logicals();      /* D:, ... as FreeDOS has them */
     MSCDEX_Startup(nullptr);              /* DOSBox-X's MSCDEX, for vmdos's CD drives */
     kdos_mount_cds();
+    kdos_mount_ext4();                    /* Linux file systems, after the CDs (drive_ext4.cpp) */
     SHELL_MessagesInit();
     brand_messages();
     make_autoexec();

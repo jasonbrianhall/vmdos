@@ -3355,7 +3355,18 @@ nextfile:
 	}
 
 	// Drive emulation does not need to require a LFN in case there is no corresponding 8.3 names.
-	if (lfind_name[0] == 0) strcpy(lfind_name,find_name);
+	if (lfind_name[0] == 0) {
+		strcpy(lfind_name,find_name);
+		/* kdos: Windows NT's case bits (byte 0Ch: 08h the name, 10h the
+		   extension in lower case), as Windows and DOSLFN show them:
+		   e2fsck.exe, not E2FSCK.EXE (mtools writes such names so) */
+		uint8_t nt = sectbuf[entryoffset].NTRes;
+		if ((nt & 0x18) && !(sectbuf[entryoffset].attrib & DOS_ATTR_VOLUME) && strcmp(lfind_name, ".") && strcmp(lfind_name, "..")) {
+			char *dot = strchr(lfind_name, '.');
+			for (char *c = lfind_name; *c; c++)
+				if ((nt & (dot && c > dot ? 0x10 : 0x08)) && *c >= 'A' && *c <= 'Z') *c = (char)(*c + 32);
+		}
+	}
 
 	copyDirEntry(&sectbuf[entryoffset], foundEntry);
 

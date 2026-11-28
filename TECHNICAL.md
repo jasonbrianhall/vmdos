@@ -1058,6 +1058,43 @@ libvirt: `virsh dommemstat`. Inflating isn't supported (the balloon stays empty)
   logs it but leaves the VM on the panic screen until Ctrl+Alt+Del. `pvpanic=panic` reports
   PANICKED instead (libvirt then applies `<on_crash>`, destroy by default); `pvpanic=off` skips it.
 
+### Linux drives: ext2, ext3 and ext4 (shell=kernel)
+
+With `shell=kernel`, Linux file systems on any of vmdos's disks (SATA,
+IDE, NVMe, virtio, USB, Hyper-V) are DOS drives, through lwext4
+(`third_party/lwext4`, `src/kdos/drive_ext4.cpp`). vmdos finds them by
+the ext superblock, whatever the partition type: MBR primary and logical
+partitions, GPT partitions (past 2 TiB too), or a disk with no partition
+table. At boot they get the free letters after the CD drives:
+read-only by default, read-write with `ext4=rw`, none with `ext4=off`.
+EXT4 on Z: lists them (`EXT4`), puts one in a drive (`EXT4 E: 2`,
+`EXT4 E: 2 /RW`) or takes it out (`EXT4 E: /U`).
+
+Long, case-sensitive names get 8.3 names as on a host folder; UTF-8
+characters code page 437 hasn't are shown as `{U+XXXX}` (and taken back);
+dot files are hidden; symbolic links are followed. Writes go through the
+journal, one transaction per DOS call, with no write-back cache: after a
+power-off Linux replays the journal. A file system Linux didn't unmount
+cleanly isn't mounted read-only (its journal would need replaying);
+`/RW` replays it. lwext4 has no inline data, encryption, casefolding,
+large_dir or bigalloc: such a file system isn't mounted. Times are
+UTC; `ext4tz=-0500` says the PC's clock is five hours behind UTC.
+LVM and LUKS volumes aren't read.
+
+e2fsck, mke2fs and resize2fs, e2fsprogs 1.47.4 built with DJGPP
+(`third_party/e2fsprogs`, `tools/build-e2fsprogs.sh`), are in
+C:\VMDOS\EXT4: `e2fsck -fy LX1`, `mke2fs -L DATA LX2`, `resize2fs LX1 20G`,
+under the kernel shell and FreeDOS alike. Their names are Linux's where DOS
+has long names (8.3 without: E2FSCK, MKE2FS, RESIZE2F: `mkdisk.py` makes
+the short name a long one truncates to, not `~1`), and the kernel shell's
+AUTOEXEC adds `mkfs.ext2/3/4` and `fsck.ext2/3/4` as ALIASes (an alias
+now keeps its redirection: `fsck.ext4 -fn LX1 > LOG`). The LXn devices are vmdos's (INT
+2Fh AX=5658h, `lx_api` in `src/kdos_host.c`): ext2/3/4 partitions and empty
+Linux-typed ones (for MKE2FS) on any disk, the one with C: too, and nothing
+else on a disk. While one is in an EXT4 drive, vmdos refuses writes to it
+from these and from INT 13h. INT 13h's extended reads and writes
+(AH=42h/43h) take 64-bit sector numbers now (disks past 2 TiB).
+
 ### Host folders: VMDOSNET (9P: QEMU's virtio-9p, or a server on the network)
 
 A folder as a DOS drive, over 9P2000.L: one QEMU shares (virtio-9p), or a
@@ -1263,6 +1300,8 @@ with Linux's own structures; not yet on a real Hyper-V host.
 | `src/cd.c`, `dos/vmcd.asm`, `dos/vmcdtool.asm` | CD-ROM: ISO and CUE/BIN images, real SATA/IDE/USB drives, CD audio (monitor side), VMCD.SYS driver, VMCD.COM |
 | `src/atapi.c` | the guest's IDE channel with ATAPI CD drives (cd.c's units), for Windows' own CD driver |
 | `third_party/shsucd/` | SHSUCDX by Jason Hood (unmodified, zlib-style license) |
+| `third_party/lwext4/` | lwext4 (BSD-3-Clause; two files GPL-2.0): ext2/3/4 for the shell=kernel Linux drives; with metadata_csum_seed and Linux's "not clean" mount state added (marked `vmdos:`; upstream commit in UPSTREAM) |
+| `third_party/e2fsprogs/` | e2fsprogs 1.47.4 (DJGPP; GPL-2.0, its libraries LGPL-2.0, BSD and MIT): E2FSCK, MKE2FS and RESIZE2F for C:\VMDOS\EXT4, with the LXn devices (vmdos's Linux partitions) in `dos/lxdev.c` and a small patch with upstream's inode-time fix (built from e2fsprogs' git by make, into `deps/`: `tools/build-e2fsprogs.sh`; notes in its README.vmdos) |
 | `dos/edit/`, `dos/tree/`, `dos/zcopy/`, `dos/bin/` | EDIT, vmdos's text editor, TREE and ZCOPY (C, Open Watcom; prebuilt in `dos/bin`, `tools/build-tools.sh`) |
 | `third_party/dosutils/`, `dos/subst.asm` | MORE, LESS, FIND, SORT, ATTRIB, XCOPY, MOVE, DELTREE, LABEL, MEM, FORMAT, FDISK, CHOICE, MKEYB, NANSI, ZIP, UNZIP (prebuilt; sources, licenses and vmdos's few fixes in its README.vmdos; `tools/build-dosutils.sh`); SUBST |
 | `third_party/openssh/` | OpenSSH's ssh, sftp and scp (DJGPP, on vmdos's TCP) with their DOS glue, sockets, terminal and OpenSSH patch (prebuilt; licenses, notes in its README.vmdos; `tools/build-openssh.sh`) |
