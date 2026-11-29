@@ -58,6 +58,7 @@ int kh_lx_get(int i, int *dev, int *num, uint64_t *start, uint64_t *size, char *
 uint32_t kh_lx_gen(int dev);
 int kh_lx_rw(int dev, uint32_t gen, uint64_t lba, uint32_t n, void *buf, int write);
 void kh_lx_mounted(int dev, uint64_t start, uint64_t size, int letter, int rw);
+int kh_lx_in_drive(int dev, uint64_t start);
 const char *kh_cmdline(void);
 }
 extern int lfn_filefind_handle;
@@ -872,6 +873,7 @@ static bool lx_mount(int i, int l, bool rw, std::string &msg)
     if (g < 0) { msg = "no such Linux file system"; return false; }
     if (g > 0) { msg = "it has no file system yet (mkfs.ext4 makes one)"; return false; }
     if (lx_letter_of(dev, start) >= 0) { msg = "it is in a drive already"; return false; }
+    if (int v = kh_lx_in_drive(dev, start)) { msg = std::string("VMDOSNET has it in ") + (char)v + ":"; return false; }
     if (Drives[l]) { msg = "the drive letter is taken"; return false; }
     std::string why;
     ext4Drive *d = new ext4Drive((char)('A' + l), dev, start, size, rw, why);
@@ -974,6 +976,7 @@ public:
             int l = lx_letter_of(dev, start);
             if (g > 0) strcpy(where, "empty");
             else if (l >= 0) snprintf(where, sizeof where, "%c: %s", 'A' + l, Drives[l]->readonly ? "ro" : "rw");
+            else if (int v = kh_lx_in_drive(dev, start)) snprintf(where, sizeof where, "%c: 9P", v);
             else strcpy(where, "-");
             std::string lb = g ? std::string() : name_to_dos(label, strlen(label));
             char part[16], nm[8];

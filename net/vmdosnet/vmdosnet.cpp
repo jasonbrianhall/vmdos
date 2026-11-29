@@ -9,10 +9,15 @@
                                        a 9P2000.L server on the network
                                        (diod; port 564 by default), IPv4 or
                                        IPv6 ([2001:db8::1]:5640/srv/dos)
+     VMDOSNET V: LXn [/RW] [options]   a Linux file system (ext2/3/4) on one of
+                                       vmdos's disks, read through vmdos's own
+                                       lwext4 (VMDOSNET lists them): read-only
+                                       unless /RW
        /SFN     short names only: no long-name API (INT 21h 71xxh) on the
                 drive (long names are on by default; /LFN is still taken)
        /WT      write straight through (no gathering of writes)
        /RO      read-only
+       /RW      read-write (a Linux file system: through its journal)
        /C:kb    file cache size, KiB (default 4096; the first drive sets it)
        /T:ms    how long listings are trusted before checking (default 1000)
        /UID:n   the user to attach as on a network server (default 0)
@@ -58,7 +63,7 @@ struct Block {                     // as mount() in src/fs9p.cpp
   uint16_t sdaOff, sdaSeg, lolOff, lolSeg;
   uint8_t  drive, flags;
   uint16_t cacheKb, ttl;
-  uint8_t  kind;                   // 0 virtio-9p, 1 TCP
+  uint8_t  kind;                   // 0 virtio-9p, 1 TCP, 2 Linux file system LXn
   uint32_t uid;
   char     tag[32];
   NetCfg   net;
@@ -109,6 +114,11 @@ static const char *errText( uint16_t e ) {
     case 10: return "the server didn't answer (address, port, firewall?)";
     case 11: return "the server refused the connection (nothing listening on that port?)";
     case 12: return "too many shares";
+    case 13: return "no such Linux file system (VMDOSNET lists them)";
+    case 14: return "that Linux file system is in another drive already (EXT4, or read-only in VMDOSNET)";
+    case 15: return "vmdos can't read that file system (features lwext4 hasn't? its log says)";
+    case 16: return "Linux didn't shut down cleanly: its journal needs replaying (/RW replays it)";
+    case 17: return "that partition has no file system yet (MKE2FS makes one)";
   }
   return "failed";
 }
@@ -117,10 +127,11 @@ static void usage( void ) {
   puts( "VMDOSNET: a folder shared over 9P as a DOS drive\n\n"
         "  VMDOSNET V: [share] [opts]           QEMU's virtio-9p share (its mount tag)\n"
         "  VMDOSNET V: host[:port][/export] [opts]   a 9P server (diod), port 564\n"
+        "  VMDOSNET V: LXn [/RW] [opts]        a Linux ext2/3/4 file system of vmdos's disks\n"
         "  VMDOSNET V: /D    take it out     VMDOSNET /F    write out now\n"
         "  VMDOSNET          list\n\n"
         "  /SFN short names only (long names are the default)  /WT write-through\n"
-        "  /RO read-only  /C:kb cache  /T:ms listings trusted\n"
+        "  /RO read-only  /RW read-write (LXn)  /C:kb cache  /T:ms listings trusted\n"
         "  /UID:n user on a network server\n"
         "  e.g. VMDOSNET V: 192.168.1.10/home/jason/dos" );
   exit( 1 );
@@ -214,6 +225,7 @@ int main( int argc, char *argv[] ) {
     else if ( !stricmp( o, "/SFN" ) ) blk.flags &= (uint8_t)~1;
     else if ( !stricmp( o, "/WT" ) ) blk.flags |= 2;
     else if ( !stricmp( o, "/RO" ) ) blk.flags |= 4;
+    else if ( !stricmp( o, "/RW" ) ) blk.flags |= 8;
     else if ( v && toupper( o[1] ) == 'C' && v == o + 2 ) blk.cacheKb = (uint16_t)atoi( v + 1 );
     else if ( v && toupper( o[1] ) == 'T' && v == o + 2 ) blk.ttl = (uint16_t)atoi( v + 1 );
     else if ( v && !strnicmp( o, "/UID:", 5 ) ) blk.uid = (uint32_t)atol( v + 1 );
@@ -224,6 +236,17 @@ int main( int argc, char *argv[] ) {
     uint16_t e = api( 2, (void __far *)listBuf, blk.drive, NULL );
     if ( e ) { printf( "VMDOSNET: %s\n", errText( e ) ); return 1; }
     printf( "%c: disconnected.\n", a[0] );
+    return 0;
+  }
+
+  // A Linux file system of vmdos's disks: LX and its number (as EXT4 names them)
+  if ( target && toupper( target[0] ) == 'L' && toupper( target[1] ) == 'X' && isdigit( target[2] ) &&
+       strspn( target + 2, "0123456789" ) == strlen( target + 2 ) ) {
+    blk.kind = 2;
+    strncpy( blk.tag, target, 31 );
+    uint16_t e = mountIt( );
+    if ( e ) { printf( "VMDOSNET: %s\n", errText( e ) ); return 1; }
+    showList( );
     return 0;
   }
 

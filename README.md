@@ -80,7 +80,7 @@ FreeDOS's kernel and FreeCOM run **unmodified**. So do your games.
   LESS, ZIP/UNZIP, XCOPY, DELTREE, TREE, MEM, MKEYB keyboard layouts, CuteMouse, DOSLFN long file names,
   and **ZCOPY**, an XCOPY with long names and a progress bar.
 - **Linux file systems**: ext2/3/4 partitions as drives in the vmdos shell (EXT4, read-write through the journal),
-  and Linux's own **e2fsck, mke2fs (mkfs.ext4) and resize2fs** (e2fsprogs 1.47.4) in C:\VMDOS\EXT4.
+  and under FreeDOS too, in VMHV as well (`VMDOSNET L: LX1 /RW`: vmdos serves them as 9P shares), and Linux's own **e2fsck, mke2fs (mkfs.ext4) and resize2fs** (e2fsprogs 1.47.4) in C:\VMDOS\EXT4.
 
 **🧪 And for the stubborn ones: VMHV**
 Some software insists on owning the CPU: HIMEM/EMM386, Windows 3.x/95/98/ME, DOS extenders' raw kernels.
