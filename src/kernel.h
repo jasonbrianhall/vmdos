@@ -384,6 +384,7 @@ int fs9p_kopen(const char *path, u32 *size);  /* "X:\\FILE" on a share, for read
 int fs9p_kread(int h, u32 off, u32 len, void *buf);   /* 0, or -1 */
 void fs9p_kclose(int h);
 void fs9p_idle(void);                         /* DOS idle: gathered writes out */
+void lx9p_quiesce(void);                      /* lx9p.c: VMDOSNET's Linux file systems' journals stopped (power-off) */
 
 /* ---- net.cpp: the PC's Ethernet card for VMPKT.COM (INT 2Fh AX=564Eh) ---- */
 extern int net_ready;

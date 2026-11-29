@@ -22,6 +22,10 @@
 // when it is opened), read ahead when reading straight through; writes are
 // gathered per file and sent on close, commit, a seek elsewhere, after
 // 500 ms or when DOS is idle (/WT: written straight through).
+//
+// A third transport: Linux file systems on vmdos's own disks (VMDOSNET V:
+// LX2 [/RW]), served by vmdos itself through lwext4 (lx9p.c), each request
+// answered at once in post().
 #include "virtio.hpp"
 #include "tcp9p.hpp"
 
@@ -35,6 +39,12 @@ void fs9p_kclose(int h);
 void fs9p_lfn_done(struct regs* r);
 void fs9p_flush_all(void);
 void fs9p_idle(void);
+int lx9p_open(int n, int rw, int letter, int* rw_out, char* name, int name_n);
+void lx9p_close(int h);
+void lx9p_serve(int h, const u8* tx, u8* rx, u32 cap);
+int kh_lx_scan(void);
+int kh_lx_get(int i, int* dev, int* num, u64* start, u64* size, char* label, char* disk, int disk_n);
+int kh_lx_in_drive(int dev, u64 start);
 }
 
 namespace {
@@ -113,6 +123,9 @@ struct Dev {
     int npend;
     u16 pend_tag[NSLOT + 1];
     int pend_slot[NSLOT + 1];
+    // a Linux file system of vmdos's disks (VMDOSNET V: LXn): lx9p.c's handle
+    bool local, lx_rw;
+    int lxh, lxn;
 };
 Dev devs[MAXDEV];
 int ndev;
@@ -128,6 +141,10 @@ void post(Dev& d, int s)
     int di = s < 0 ? 2 * NSLOT : 2 * s;
     u8 *tx = txp(d, s), *rx = rxp(d, s);
     rx[4] = 0;
+    if (d.local) {                             // answered here and now
+        if (!d.broken) lx9p_serve(d.lxh, tx, rx, s < 0 ? MSIZE : SLOT);   // (the buffers' sizes)
+        return;
+    }
     if (d.tcp) {
         if (d.broken) return;
         if (d.npend <= NSLOT) { d.pend_tag[d.npend] = g16(tx + 5); d.pend_slot[d.npend++] = s; }
@@ -184,6 +201,7 @@ bool run_tcp(Dev& d, int n)
 
 bool run(Dev& d, int n)                       // the n requests posted: send, wait for all
 {
+    if (d.local) return !d.broken;
     if (d.tcp) {
         if (d.broken) { d.npend = 0; return false; }
         return run_tcp(d, n);
@@ -400,7 +418,7 @@ void probe_all()
 }
 
 // ---- the drives
-enum { MF_LFN = 1, MF_WT = 2, MF_RO = 4 };
+enum { MF_LFN = 1, MF_WT = 2, MF_RO = 4, MF_RW = 8 };   // MF_RW: asked for (LXn), not kept
 struct Mount {
     bool used;
     u8 dev, flags;
@@ -2238,6 +2256,23 @@ void list(u32 out)
         n += snprintf(b + n, sizeof b - n, "\r\n");
         if (n > 900) break;
     }
+    // the Linux file systems of vmdos's disks, for VMDOSNET V: LXn
+    int nlx = kh_lx_scan(), lxs = 0;
+    for (int i = 0; i < nlx && n < 900; i++) {
+        int dev, num;
+        u64 start, size;
+        char label[17], disk[64];
+        if (kh_lx_get(i, &dev, &num, &start, &size, label, disk, sizeof disk)) continue;   // empty (MKE2FS's)
+        if (!lxs++) n += snprintf(b + n, sizeof b - n, "Linux file systems (VMDOSNET V: LXn [/RW]):\r\n");
+        u32 mb = (u32)div64(size, 2048);
+        for (char* c = label; *c; c++) if ((u8)*c < 0x20 || (u8)*c >= 0x7F) *c = '?';
+        n += snprintf(b + n, sizeof b - n, "  LX%-3d %5u %s %s%s%s%s%s", i + 1, mb >= 10240 ? mb / 1024 : mb,
+                      mb >= 10240 ? "GB" : "MB", label[0] ? "\"" : "", label, label[0] ? "\"" : "", label[0] ? " " : "", disk);
+        if (num) n += snprintf(b + n, sizeof b - n, " part %d", num);
+        if (int l = kh_lx_in_drive(dev, start)) n += snprintf(b + n, sizeof b - n, " - in %c:", l);
+        n += snprintf(b + n, sizeof b - n, "\r\n");
+    }
+    if (n > 1000) n = 1000;
     if (nblk) n += snprintf(b + n, sizeof b - n, "File cache %u KiB\r\n", nblk * BLK / 1024);
     b[n++] = '$';
     for (int i = 0; i < n; i++) wr8(out + i, (u8)b[i]);
@@ -2280,7 +2315,7 @@ int tcp_dev(const Tcp9pCfg& net, const char* name, const char* aname, u32 uid)
             !memcmp(d.net.server, net.server, 16) && !strncmp(d.aname, aname, 128) && d.uid == uid) return i;
     }
     int dv = -1;
-    for (int i = 0; i < ndev; i++) if (devs[i].tcp && devs[i].gone) { dv = i; break; }
+    for (int i = 0; i < ndev; i++) if ((devs[i].tcp || devs[i].local) && devs[i].gone) { dv = i; break; }
     if (dv < 0) { if (ndev == MAXDEV) return -12; dv = ndev; }
     Dev& d = devs[dv];
     u8 *btx = d.btx, *brx = d.brx, *stx = d.stx, *srx = d.srx;
@@ -2313,11 +2348,76 @@ bool dev_in_use(int dv)
     return false;
 }
 
+// a TCP connection or a Linux file system no drive has any more: let go
+void dev_release(int dv)
+{
+    Dev& d = devs[dv];
+    if (d.gone || dev_in_use(dv)) return;
+    if (d.tcp) tcp9p_close(d.conn);
+    else if (d.local) lx9p_close(d.lxh);
+    else return;
+    d.gone = true;
+    d.up = false;
+}
+
+// "LX2" (any case): 2; else 0
+int lx_tag(const char* t)
+{
+    if (up(t[0]) != 'L' || up(t[1]) != 'X' || t[2] < '1' || t[2] > '9') return 0;
+    int n = 0;
+    for (t += 2; *t; t++) {
+        if (*t < '0' || *t > '9' || n > 99) return 0;
+        n = n * 10 + (*t - '0');
+    }
+    return n;
+}
+
+// Linux file system LXn of vmdos's disks (kind 2, or kind 0 with tag LXn),
+// served by lx9p.c: its device, or -(an error as mount's). *rw: read-write?
+int lx_dev(int n, bool want_rw, int letter, bool* rw)
+{
+    int rwo = 0;
+    char name[48];
+    int h = lx9p_open(n, want_rw, letter, &rwo, name, sizeof name);
+    if (h < 0) return h;
+    *rw = rwo != 0;
+    for (int i = 0; i < ndev; i++)
+        if (devs[i].local && !devs[i].gone && devs[i].lxh == h) {   // a drive has it already: the same device
+            lx9p_close(h);
+            return i;
+        }
+    int dv = -1;
+    for (int i = 0; i < ndev; i++) if ((devs[i].tcp || devs[i].local) && devs[i].gone) { dv = i; break; }
+    if (dv < 0) { if (ndev == MAXDEV) { lx9p_close(h); return -12; } dv = ndev; }
+    Dev& d = devs[dv];
+    u8 *btx = d.btx, *brx = d.brx, *stx = d.stx, *srx = d.srx;
+    memset(&d, 0, sizeof d);
+    d.btx = btx ? btx : (u8*)phys_try_alloc(MSIZE); d.brx = brx ? brx : (u8*)phys_try_alloc(MSIZE);
+    d.stx = stx ? stx : (u8*)phys_try_alloc(NSLOT * SLOT); d.srx = srx ? srx : (u8*)phys_try_alloc(NSLOT * SLOT);
+    if (!d.btx || !d.brx || !d.stx || !d.srx) { lx9p_close(h); return -5; }
+    d.local = true;
+    d.lxh = h;
+    d.lxn = n;
+    d.lx_rw = rwo != 0;
+    memcpy(d.tag, name, sizeof name);
+    d.tag[sizeof d.tag - 1] = 0;
+    if (dv == ndev) ndev++;
+    if (!dev_attach(d)) {
+        lx9p_close(h);
+        d.gone = true;
+        return -4;
+    }
+    return dv;
+}
+
 // INT 2Fh AX=5652h BX=1, ES:DI:
 //   00 dw SDA off, seg; 04 dw list of lists off, seg;
 //   08 db drive (0 = A:), flags (1 long names, 2 write-through, 4 read-only);
 //   0A dw cache KiB (0: 4096), ttl ms (0: 1000);
-//   0E db kind: 0 a virtio-9p share, 1 a 9P server over TCP; 0F dd uid to attach as
+//   (8: read-write, for LXn: they are read-only without it)
+//   0E db kind: 0 a virtio-9p share, 1 a 9P server over TCP, 2 a Linux file system
+//      of vmdos's disks, tag "LXn" (kind 0 with such a tag too: VMDOSNET.EXE before it
+//      knew them); 0F dd uid to attach as
 //   13 db tag (32, ASCIIZ: virtio: the mount tag, "": the first; TCP: the name shown)
 //   33 Tcp9pCfg (TCP: the addresses VMDOSNET.EXE found); then db aname (128: the export)
 const u32 MB_KIND = 0x0E, MB_UID = 0x0F, MB_TAG = 0x13, MB_NET = 0x33, MB_ANAME = MB_NET + sizeof(Tcp9pCfg);
@@ -2360,7 +2460,15 @@ int mount(struct regs* r)
     if (mnts[dr].used) for (int i = 0; i < NOF; i++) if (ofs[i].used && ofs[i].drive == dr) return 8;
     if (!alloc_caches(kb ? kb : 4096)) return 5;
     int dv = -1;
-    if (rd8(pb + MB_KIND) == 1) {
+    u8 kind = rd8(pb + MB_KIND);
+    int lxn = lx_tag(tag);
+    if (kind == 2 || (kind == 0 && lxn)) {
+        if (!lxn) return 13;
+        bool rw = false;
+        dv = lx_dev(lxn, (flags & MF_RW) != 0, 'A' + dr, &rw);
+        if (dv < 0) return -dv;
+        if (!rw || !(flags & MF_RW)) flags |= MF_RO;   // read-only unless asked and granted
+    } else if (kind == 1) {
         Tcp9pCfg net;
         memcpy(&net, gptr(pb + MB_NET), sizeof net);
         char aname[128];
@@ -2370,9 +2478,9 @@ int mount(struct regs* r)
     } else {
         probe_all();
         for (int i = 0; i < ndev; i++)
-            if (!devs[i].tcp && (!tag[0] || ieq(tag, (int)strlen(tag), devs[i].tag, (int)strlen(devs[i].tag)))) { dv = i; break; }
+            if (!devs[i].tcp && !devs[i].local && (!tag[0] || ieq(tag, (int)strlen(tag), devs[i].tag, (int)strlen(devs[i].tag)))) { dv = i; break; }
         if (dv < 0) {
-            for (int i = 0; i < ndev; i++) if (!devs[i].tcp) return 2;
+            for (int i = 0; i < ndev; i++) if (!devs[i].tcp && !devs[i].local) return 2;
             return 1;
         }
     }
@@ -2389,6 +2497,7 @@ int mount(struct regs* r)
     if (!m.used) nmnt++;
     m.used = true;
     m.dev = (u8)dv;
+    flags &= (u8)~MF_RW;
     m.flags = flags;
     m.ttl = ttl ? ttl : 1000;
     m.sda = sda;
@@ -2402,7 +2511,7 @@ int mount(struct regs* r)
     wr16(cds + 0x4D, 0xFFFF);
     wr16(cds + 0x4F, 2);
     for (int i = 0; i < NDIR; i++) if (dirs[i].used && dirs[i].dev == dv) dir_drop(&dirs[i]);
-    if (old >= 0 && old != dv && devs[old].tcp && !dev_in_use(old)) { tcp9p_close(devs[old].conn); devs[old].gone = true; }
+    if (old >= 0 && old != dv) dev_release(old);
     kprintf("9p: \"%s\" in %c:%s%s%s, cache %u KiB\n", d.tag, 'A' + dr, flags & MF_LFN ? ", long names" : "",
             flags & MF_WT ? ", write-through" : "", flags & MF_RO ? ", read-only" : "", nblk * BLK / 1024);
     return 0;
@@ -2423,10 +2532,9 @@ int unmount(int dr)
     m->used = false;
     nmnt--;
     int dv = m->dev;
-    if (devs[dv].tcp && !dev_in_use(dv)) {     // the last drive on that connection
+    if (!dev_in_use(dv)) {                     // the last drive on that connection or file system
         for (int i = 0; i < NKF; i++) if (kfs[i].used && kfs[i].dev == dv) return 0;   // VMCD still reads from it
-        tcp9p_close(devs[dv].conn);
-        devs[dv].gone = true;
+        dev_release(dv);
     }
     return 0;
 }

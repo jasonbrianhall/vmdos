@@ -10,6 +10,7 @@ REM wanted? Put REM in front of the LH line. (VMDOSNET drives have their own.)
 LH A:\VMDOS\DOSLFN.COM >NUL
 REM A folder QEMU shares (make run SHARE=dir) as drive V:, with long names:
 REM VMDOSNET V: share
+REM A Linux ext2/3/4 partition (VMDOSNET lists them): VMDOSNET L: LX1 /RW
 LH A:\VMDOS\CTMOUSE.COM >NUL
 ECHO.
 ECHO FreeDOS on vmdos, from the built-in floppy (A:)
