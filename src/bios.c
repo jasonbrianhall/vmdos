@@ -827,6 +827,8 @@ int bios_soft_boot(struct regs *r, void (*reset)(void))
     if (d >= 0 && fd_boot_sector(d, sec)) { boot_menu_key = 0; return -1; }
     kprintf("soft restart: DOS again from %c: (the PC isn't reset)\n", d >= 0 ? 'A' + d : 'C');
     fs9p_flush_all();
+    fs9p_dos_gone();                             /* its drives go with it: Linux ones unmounted, clean */
+    kh_ext4_down(1);
     (reset ? reset : guest_reset)();
     memset(r, 0, sizeof *r);
     if (d >= 0) { boot_floppy(r, d); boot_menu_key = 0; }

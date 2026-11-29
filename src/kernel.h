@@ -385,6 +385,9 @@ int fs9p_kread(int h, u32 off, u32 len, void *buf);   /* 0, or -1 */
 void fs9p_kclose(int h);
 void fs9p_idle(void);                         /* DOS idle: gathered writes out */
 void lx9p_quiesce(void);                      /* lx9p.c: VMDOSNET's Linux file systems' journals stopped (power-off) */
+void fs9p_dos_gone(void);                     /* DOS starting again: its 9P drives dropped (Linux ones unmounted) */
+void kh_ext4_down(int gone);                  /* kdos_host.c: the shell's EXT4 drives' journals stopped (gone: unmounted) */
+void kh_ext4_resume(void);                    /* ... and started again (the power-off failed) */
 
 /* ---- net.cpp: the PC's Ethernet card for VMPKT.COM (INT 2Fh AX=564Eh) ---- */
 extern int net_ready;
