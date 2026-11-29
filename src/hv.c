@@ -1111,6 +1111,10 @@ static void hv_soft_boot(void)
     u8 key = boot_menu_key;
     boot_menu_key = 0;                                            /* VMHV types it itself (menu_key) */
     if (kdos_on && !key) {                                        /* shell=kernel: it starts again (no FreeDOS menu) */
+        soft_boot_req = 0;                                        /* (bios_soft_boot's job, not called here) */
+        fs9p_flush_all();
+        fs9p_dos_gone();                                          /* the old DOS's drives: unmounted, clean */
+        kh_ext4_down(1);
         vm_reset_machine();
         memset(&r0, 0, sizeof r0);
         kdos_boot(&r0.cs, &r0.eip, &r0.ss, &r0.esp);

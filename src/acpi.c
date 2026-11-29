@@ -100,6 +100,7 @@ int acpi_poweroff(void)
     kprintf("acpi: powering off\n");
     fs9p_flush_all();
     lx9p_quiesce();
+    kh_ext4_down(0);
     disk_flush();
     u32 fl;
     __asm__ volatile("pushf; pop %0; cli" : "=r"(fl) :: "memory");
@@ -115,6 +116,7 @@ int acpi_poweroff(void)
         kdelay_us(200000);
     }
     if (fl & 0x200) sti();
+    kh_ext4_resume();                                 /* (VMDOSNET's start again by themselves) */
     kprintf("acpi: the machine didn't turn off\n");
     return -1;
 }

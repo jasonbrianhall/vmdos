@@ -410,8 +410,10 @@ void lx9p_close(int h)
 
 /* Power-off, reboot: the journals stopped, so Linux finds the file systems
    clean. Should the machine stay on, the next change starts one again. */
+static int serving;                                   /* in lx9p_serve (a reboot from a timer tick) */
 void lx9p_quiesce(void)
 {
+    if (serving) { kprintf("9p: in the middle of a request: the journals left for Linux to replay\n"); return; }
     for (int i = 0; i < NFS; i++)
         if (fss[i].used && fss[i].rw && fss[i].journal && !fss[i].jstopped) {
             ext4_journal_stop(fss[i].mp);
@@ -652,6 +654,7 @@ void lx9p_serve(int h, const u8 *tx, u8 *rx, u32 cap)
     u16 tag = g16(tx + 5);
     struct out o = { rx, 7, cap, false };
     int e = 0;
+    serving++;
     struct fs *f = h >= 0 && h < NFS && fss[h].used ? &fss[h] : NULL;
     if (!f || len < 7 || cap < 64) { e = E_IO; goto fail; }
     if (f->jstopped && type != Tread && type != Treaddir && type != Tgetattr && type != Twalk && type != Tclunk &&
@@ -975,9 +978,11 @@ void lx9p_serve(int h, const u8 *tx, u8 *rx, u32 cap)
     }
     if (!e && !o.over) {
         p32(rx, o.n); rx[4] = (u8)(type + 1); p16(rx + 5, tag);
+        serving--;
         return;
     }
     if (!e) e = E_IO;
 fail:
     p32(rx, 11); rx[4] = Rlerror; p16(rx + 5, tag); p32(rx + 7, (u32)e);
+    serving--;
 }

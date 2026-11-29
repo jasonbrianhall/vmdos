@@ -59,6 +59,7 @@ uint32_t kh_lx_gen(int dev);
 int kh_lx_rw(int dev, uint32_t gen, uint64_t lba, uint32_t n, void *buf, int write);
 void kh_lx_mounted(int dev, uint64_t start, uint64_t size, int letter, int rw);
 int kh_lx_in_drive(int dev, uint64_t start);
+void kh_log(const char *s);
 const char *kh_cmdline(void);
 }
 extern int lfn_filefind_handle;
@@ -201,7 +202,7 @@ class ext4Drive : public DOS_Drive {
 public:
     ext4Drive(char letter_, int dev, uint64_t start, uint64_t size, bool rw, std::string &err);
     ~ext4Drive();
-    bool ok = false, journal = false;
+    bool ok = false, journal = false, jstopped = false;
     int lx_dev; uint64_t lx_start, lx_size; char letter;
     std::vector<ext4File *> open_files;
 
@@ -434,7 +435,7 @@ ext4Drive::~ext4Drive()
 {
     for (auto *f : open_files) if (f->open) f->close_now();
     if (sb) {
-        if (!readonly && journal) ext4_journal_stop(mp);
+        if (!readonly && journal && !jstopped) ext4_journal_stop(mp);
         ext4_umount(mp);
     }
     if (ok) kh_lx_mounted(lx_dev, lx_start, lx_size, 0, 0);
@@ -883,6 +884,36 @@ static bool lx_mount(int i, int l, bool rw, std::string &msg)
     msg = why;                                                      /* a note (read-only after all) or nothing */
     LOG_MSG("%c: is %s on %s, partition %d%s%s", 'A' + l, d->GetInfo(), disk, num, why.empty() ? "" : ": ", why.c_str());
     return true;
+}
+
+/* The PC restarting or turning off, or DOS starting again (kdos_host.c
+   kh_ext4_down): the Linux drives' journals stopped, so Linux finds them
+   clean. gone (a restart): the drives unmounted, their partitions free again
+   (DOS's files on them go with the DOS that had them); else (power-off,
+   which can fail) kdos_ext4_resume starts the journals again. */
+extern "C" void kdos_ext4_down(int gone)
+{
+    for (int l = 0; l < DOS_DRIVES; l++) {
+        ext4Drive *d = Drives[l] ? dynamic_cast<ext4Drive *>(Drives[l]) : nullptr;
+        if (!d) continue;
+        if (gone) {
+            char b[40];
+            snprintf(b, sizeof b, "EXT4: %c: unmounted\n", 'A' + l);
+            kh_log(b);
+            Drives[l] = nullptr;
+            delete d;
+        } else if (!d->readonly && d->journal && d->sb && !d->jstopped) {
+            ext4_journal_stop(d->mp);
+            d->jstopped = true;
+        }
+    }
+}
+extern "C" void kdos_ext4_resume(void)
+{
+    for (int l = 0; l < DOS_DRIVES; l++) {
+        ext4Drive *d = Drives[l] ? dynamic_cast<ext4Drive *>(Drives[l]) : nullptr;
+        if (d && d->jstopped && ext4_journal_start(d->mp) == EOK) d->jstopped = false;
+    }
 }
 
 static bool lx_unmount(int l, std::string &msg)

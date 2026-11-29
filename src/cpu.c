@@ -630,6 +630,7 @@ void reboot(void)
 {
     fs9p_flush_all();
     lx9p_quiesce();
+    kh_ext4_down(1);
     disk_flush();
     cli();
     usb_shutdown();                   /* hand USB back to the firmware, devices off the bus */
