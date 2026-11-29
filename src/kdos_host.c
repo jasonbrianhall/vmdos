@@ -222,8 +222,9 @@ int kh_lx_rw(int dev, u32 gen, u64 lba, u32 n, void *buf, int write)
     return disk_dev_rw(dev, lba, n, buf, write);
 }
 
-/* The ones in drives (the shell's EXT4): E2FSCK and MKE2FS can't write
-   there, nor anything through INT 13h (hd.c), while lwext4 has it. */
+/* The ones in drives (the shell's EXT4, or VMDOSNET's LXn: lx9p.c): E2FSCK
+   and MKE2FS can't write there, nor anything through INT 13h (hd.c), while
+   lwext4 has it, and neither can have it while the other does. */
 static struct { int dev; u64 start, size; u32 gen; char letter; u8 rw; } lxm[LX_MAX];
 void kh_lx_mounted(int dev, u64 start, u64 size, int letter, int rw)
 {
@@ -247,6 +248,8 @@ static int lx_mounted_at(int dev, u64 lba, u64 n, int *rw)
         }
     return 0;
 }
+/* the drive letter (A: = 'A') a file system is in, EXT4's or VMDOSNET's (lx9p.c), or 0 */
+int kh_lx_in_drive(int dev, u64 start) { return lx_mounted_at(dev, start, 1, 0); }
 /* hd.c: a write of INT 13h to sectors a Linux drive has: refused */
 int lx_write_refused(int dev, u64 lba, u32 n) { return lx_mounted_at(dev, lba, n, 0) != 0; }
 

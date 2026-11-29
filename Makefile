@@ -114,6 +114,24 @@ $(BUILD)/kdos.o: $(KDOS_OBJS) $(KDOS_RT) $(LWEXT4_OBJS)
 	        --redefine-sym labs=kdos_labs --redefine-sym machine=kdos_machine $@
 OBJS += $(BUILD)/kdos_host.o $(BUILD)/kdos.o
 
+# lx9p (src/lx9p.c): ext2/3/4 partitions as 9P shares for VMDOSNET under
+# FreeDOS (fs9p.cpp serves them from here). kdos.o's lwext4 is in pages that
+# are the heap's without shell=kernel, so this is a second copy, built the
+# same way and linked into one object with the server; only lx9p_* stay
+# global (its malloc, qsort... are its own, not kdos's).
+LX9P_LW := $(patsubst third_party/lwext4/src/%.c,$(BUILD)/lx9p/%.o,$(LWEXT4_SRCS))
+$(BUILD)/lx9p/%.o: third_party/lwext4/src/%.c | $(BUILD)
+	@mkdir -p $(BUILD)/lx9p
+	$(CC) $(LWEXT4_CFLAGS) -c $< -o $@
+$(BUILD)/lx9p/server.o: src/lx9p.c | $(BUILD)
+	@mkdir -p $(BUILD)/lx9p
+	$(CC) $(LWEXT4_CFLAGS) -fno-builtin -Wall -Wno-unused-parameter -c $< -o $@
+$(BUILD)/lx9p.o: $(BUILD)/lx9p/server.o $(LX9P_LW)
+	ld -m elf_i386 -r -o $@ $^
+	objcopy --keep-global-symbol=lx9p_open --keep-global-symbol=lx9p_close --keep-global-symbol=lx9p_serve \
+	        --keep-global-symbol=lx9p_quiesce $@
+OBJS += $(BUILD)/lx9p.o
+
 # SBPRO's FM synth: dbopl's one-time table setup uses the x87 (opl_init saves
 # and restores the FPU around it); everything that runs later is integer.
 FPFLAGS  := $(filter-out -mgeneral-regs-only,$(CFLAGS)) -mfpmath=387 -mno-sse -mno-mmx

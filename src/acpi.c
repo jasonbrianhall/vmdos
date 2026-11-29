@@ -99,6 +99,7 @@ int acpi_poweroff(void)
 {
     kprintf("acpi: powering off\n");
     fs9p_flush_all();
+    lx9p_quiesce();
     disk_flush();
     u32 fl;
     __asm__ volatile("pushf; pop %0; cli" : "=r"(fl) :: "memory");

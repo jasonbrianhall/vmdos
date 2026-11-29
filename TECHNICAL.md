@@ -1081,6 +1081,20 @@ large_dir or bigalloc: such a file system isn't mounted. Times are
 UTC; `ext4tz=-0500` says the PC's clock is five hours behind UTC.
 LVM and LUKS volumes aren't read.
 
+Under FreeDOS (in virtual-8086 mode and in VMHV's virtual machine alike)
+the same file systems are drives through VMDOSNET: vmdos serves them to its
+own 9P client as shares (`src/lx9p.c`, below), so `VMDOSNET` lists them
+(LX1, LX2 ... as EXT4 numbers them) and `VMDOSNET L: LX1` puts one in L:,
+read-only, or read-write with `/RW`. They behave as EXT4's drives do: the
+journal (one transaction per request, replayed by `/RW` if Linux left it
+dirty, refused read-only), the code page 437 / `{U+XXXX}` names, symbolic
+links followed, dot files hidden, new files with their directory's owner,
+`ext4tz=`. At power-off and reboot vmdos closes their journals, so Linux
+finds them clean. A file system is in one drive at a time: EXT4's (the
+kernel shell) or VMDOSNET's, and EXT4 lists the ones VMDOSNET has
+(`L: 9P`). The 8.3 names are VMDOSNET's (`LONG~K3Q.TXT`), not EXT4's, and
+in VMHV's virtual machine the drive has short names only, as any share.
+
 e2fsck, mke2fs and resize2fs, e2fsprogs 1.47.4 built with DJGPP
 (`third_party/e2fsprogs`, `tools/build-e2fsprogs.sh`), are in
 C:\VMDOS\EXT4: `e2fsck -fy LX1`, `mke2fs -L DATA LX2`, `resize2fs LX1 20G`,
@@ -1108,7 +1122,9 @@ A folder as a DOS drive, over 9P2000.L: one QEMU shares (virtio-9p), or a
     VMDOSNET V: fileserver:5640/home/me/dos                    # a name, another port
     VMDOSNET V: [2001:db8::10]:5640/home/me/dos                # IPv6
 
-`VMDOSNET V: target [/SFN] [/WT] [/RO] [/C:kb] [/T:ms] [/UID:n]`,
+    VMDOSNET L: LX1 /RW                  # a Linux ext2/3/4 file system of vmdos's disks (above)
+
+`VMDOSNET V: target [/SFN] [/WT] [/RO] [/RW] [/C:kb] [/T:ms] [/UID:n]`,
 `VMDOSNET V: /D`, `VMDOSNET` lists. vmdos answers DOS's redirector calls
 (INT 2Fh AH=11h) for the drive itself (`src/fs9p.cpp`); nothing stays
 resident. For a network server VMDOSNET.EXE uses the TCP/IP settings (DHCP's)
@@ -1281,6 +1297,7 @@ with Linux's own structures; not yet on a real Hyper-V host.
 | `src/mouse.c` | PS/2 + USB mouse, INT 33h |
 | `src/net.cpp`, `src/net.hpp`, `src/ne2k.c` | network: the receive queue, the card in use, the INT 2Fh interface for VMPKT; the emulated NE2000 |
 | `net/`, `third_party/mtcp/` | TCP/IP for DOS (VMTCP, DHCP, PING, NSLOOKUP) with IPv6, and VMIPXBOX, on mTCP (GPL-3.0-or-later); prebuilt in `net/bin` |
+| `src/lx9p.c` | A 9P2000.L server in vmdos over its own copy of lwext4 (`build/lx9p.o`, only `lx9p_*` global): Linux file systems as VMDOSNET shares under FreeDOS (`VMDOSNET L: LX1`), fs9p's third transport |
 | `src/fs9p.cpp`, `src/tcp9p.cpp`, `net/vmdosnet/` | 9P folders as DOS drives: virtio-9p and TCP transports, DOS redirector, long-name API, caches; VMDOSNET.EXE (on mTCP); tcp9p's connections and DNS for DOS programs too (INT 2Fh AX=564Eh BL=13-18: SSH) |
 | `src/ipxnet.cpp` | IPXNET: DOSBox's IPX over UDP (server or client), run under DOS; set up by VMIPXBOX |
 | `src/nic_*.cpp` | network card drivers: e1000/e1000e/ICH-PCH, igb, igc, RTL8139, r8169 (RTL8111/8125/8169), tg3 (Broadcom), alx and atl1c (Atheros/Killer), virtio-net, DEC 21140 Tulip, NE2000 (RTL8029), Hyper-V netvsc, USB (CDC-ECM, CDC-NCM and RNDIS: the protocols in `src/usb.cpp`, their framing in `src/usbnet_frame.h`, tested by `tests/usbnet`) |
@@ -1300,7 +1317,7 @@ with Linux's own structures; not yet on a real Hyper-V host.
 | `src/cd.c`, `dos/vmcd.asm`, `dos/vmcdtool.asm` | CD-ROM: ISO and CUE/BIN images, real SATA/IDE/USB drives, CD audio (monitor side), VMCD.SYS driver, VMCD.COM |
 | `src/atapi.c` | the guest's IDE channel with ATAPI CD drives (cd.c's units), for Windows' own CD driver |
 | `third_party/shsucd/` | SHSUCDX by Jason Hood (unmodified, zlib-style license) |
-| `third_party/lwext4/` | lwext4 (BSD-3-Clause; two files GPL-2.0): ext2/3/4 for the shell=kernel Linux drives; with metadata_csum_seed and Linux's "not clean" mount state added (marked `vmdos:`; upstream commit in UPSTREAM) |
+| `third_party/lwext4/` | lwext4 (BSD-3-Clause; two files GPL-2.0): ext2/3/4 for the shell=kernel Linux drives and, built a second time into `lx9p.o`, VMDOSNET's; with metadata_csum_seed and Linux's "not clean" mount state added (marked `vmdos:`; upstream commit in UPSTREAM) |
 | `third_party/e2fsprogs/` | e2fsprogs 1.47.4 (DJGPP; GPL-2.0, its libraries LGPL-2.0, BSD and MIT): E2FSCK, MKE2FS and RESIZE2F for C:\VMDOS\EXT4, with the LXn devices (vmdos's Linux partitions) in `dos/lxdev.c` and a small patch with upstream's inode-time fix (built from e2fsprogs' git by make, into `deps/`: `tools/build-e2fsprogs.sh`; notes in its README.vmdos) |
 | `dos/edit/`, `dos/tree/`, `dos/zcopy/`, `dos/bin/` | EDIT, vmdos's text editor, TREE and ZCOPY (C, Open Watcom; prebuilt in `dos/bin`, `tools/build-tools.sh`) |
 | `third_party/dosutils/`, `dos/subst.asm` | MORE, LESS, FIND, SORT, ATTRIB, XCOPY, MOVE, DELTREE, LABEL, MEM, FORMAT, FDISK, CHOICE, MKEYB, NANSI, ZIP, UNZIP (prebuilt; sources, licenses and vmdos's few fixes in its README.vmdos; `tools/build-dosutils.sh`); SUBST |
