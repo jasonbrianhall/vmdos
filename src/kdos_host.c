@@ -12,6 +12,21 @@
 #include "kernel.h"
 
 int kdos_on;                                   /* shell=kernel: no FreeDOS */
+static int kh_depth;                           /* in one of kdos's callbacks */
+
+/* The PC restarting or off, or DOS again (cpu.c, acpi.c, bios.c, hv.c): the
+   shell's EXT4 drives' journals stopped (gone: unmounted too), so Linux finds
+   them clean; not from the middle of a kdos call (a timer tick's reboot):
+   lwext4 isn't reentrant, Linux replays the journal then. */
+void kdos_ext4_down(int gone);
+void kdos_ext4_resume(void);
+void kh_ext4_down(int gone)
+{
+    if (!kdos_on) return;
+    if (kh_depth) { kprintf("EXT4: in the middle of a DOS call: the drives' journals left for Linux to replay\n"); return; }
+    kdos_ext4_down(gone);
+}
+void kh_ext4_resume(void) { if (kdos_on && !kh_depth) kdos_ext4_resume(); }
 struct regs;
 struct regs *kdos_trap(struct regs *r);        /* glue.cpp */
 
@@ -36,7 +51,9 @@ int kdos_ud(struct regs *r)
     if (!kdos_on) return 0;
     u32 a = LIN(r->cs, IP(r));
     if (rd8(a) != 0xFE || rd8(a + 1) != 0x38) return 0;
+    kh_depth++;
     kdos_trap(r);
+    kh_depth--;
     return 1;
 }
 
@@ -94,7 +111,9 @@ int kdos_hv_ud(struct regs *r)
     u32 a = LIN(r->cs, IP(r));
     if (rd8(a) != 0xFE || rd8(a + 1) != 0x38) return 0;
     hv_trap_r = r;
+    kh_depth++;
     kdos_trap(r);
+    kh_depth--;
     hv_trap_r = 0;
     return 1;
 }

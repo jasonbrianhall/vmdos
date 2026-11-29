@@ -1073,8 +1073,11 @@ EXT4 on Z: lists them (`EXT4`), puts one in a drive (`EXT4 E: 2`,
 Long, case-sensitive names get 8.3 names as on a host folder; UTF-8
 characters code page 437 hasn't are shown as `{U+XXXX}` (and taken back);
 dot files are hidden; symbolic links are followed. Writes go through the
-journal, one transaction per DOS call, with no write-back cache: after a
-power-off Linux replays the journal. A file system Linux didn't unmount
+journal, one transaction per DOS call, with no write-back cache. Power-off
+(POWEROFF, the power button), a reboot (Ctrl+Alt+Del, REBOOT) and a soft
+restart (Ctrl+Shift+Del) close the journal first, so Linux finds the file
+system clean (a soft restart unmounts it: the next DOS mounts it again);
+after a power cut Linux replays the journal. A file system Linux didn't unmount
 cleanly isn't mounted read-only (its journal would need replaying);
 `/RW` replays it. lwext4 has no inline data, encryption, casefolding,
 large_dir or bigalloc: such a file system isn't mounted. Times are
@@ -1090,7 +1093,9 @@ journal (one transaction per request, replayed by `/RW` if Linux left it
 dirty, refused read-only), the code page 437 / `{U+XXXX}` names, symbolic
 links followed, dot files hidden, new files with their directory's owner,
 `ext4tz=`. At power-off and reboot vmdos closes their journals, so Linux
-finds them clean. A file system is in one drive at a time: EXT4's (the
+finds them clean; a soft restart (Ctrl+Shift+Del) drops every VMDOSNET drive
+with the DOS that had it, a Linux one unmounted, for the next DOS's
+VMDOSNET to mount again. A file system is in one drive at a time: EXT4's (the
 kernel shell) or VMDOSNET's, and EXT4 lists the ones VMDOSNET has
 (`L: 9P`). The 8.3 names are VMDOSNET's (`LONG~K3Q.TXT`), not EXT4's, and
 in VMHV's virtual machine the drive has short names only, as any share.

@@ -39,6 +39,7 @@ void fs9p_kclose(int h);
 void fs9p_lfn_done(struct regs* r);
 void fs9p_flush_all(void);
 void fs9p_idle(void);
+void fs9p_dos_gone(void);
 int lx9p_open(int n, int rw, int letter, int* rw_out, char* name, int name_n);
 void lx9p_close(int h);
 void lx9p_serve(int h, const u8* tx, u8* rx, u32 cap);
@@ -2729,6 +2730,31 @@ void fs9p_lfn_done(struct regs* r)
         lfn_saved.on = false;
     }
     pending.on = false;
+}
+
+// DOS starting again (a soft restart: bios.c, hv.c): its drives went with
+// it. Their files closed (what was gathered written out), the drives dropped,
+// and each TCP connection or Linux file system (lx9p.c) no drive has any more
+// let go, so a Linux one is unmounted with its journal closed, free for the
+// next DOS (or EXT4) to mount again. VMCD's images on a share stay.
+void fs9p_dos_gone(void)
+{
+    if (in9p || !nmnt) return;
+    in9p++;
+    tick_poll_begin();
+    for (int i = 0; i < NOF; i++) if (ofs[i].used) file_close(ofs[i], 0);
+    for (int i = 0; i < NSRCH; i++) srch[i].used = false;
+    for (int dr = 0; dr < 26; dr++)
+        if (mnts[dr].used) { mnts[dr].used = false; nmnt--; kprintf("9p: %c: dropped (DOS restarting)\n", 'A' + dr); }
+    for (int dv = 0; dv < ndev; dv++) {
+        bool vmcd = false;
+        for (int i = 0; i < NKF; i++) if (kfs[i].used && kfs[i].dev == dv) vmcd = true;
+        if (vmcd) continue;
+        for (int i = 0; i < NDIR; i++) if (dirs[i].used && dirs[i].dev == dv) dir_drop(&dirs[i]);
+        dev_release(dv);
+    }
+    tick_poll_end();
+    in9p--;
 }
 
 void fs9p_flush_all(void)
