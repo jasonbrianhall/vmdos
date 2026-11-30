@@ -1109,7 +1109,6 @@ static void hv_soft_boot(void)
 {
     static struct regs r0;
     u8 key = boot_menu_key;
-    boot_menu_key = 0;                                            /* VMHV types it itself (menu_key) */
     if (kdos_on && !key) {                                        /* shell=kernel: it starts again (no FreeDOS menu) */
         soft_boot_req = 0;                                        /* (bios_soft_boot's job, not called here) */
         fs9p_flush_all();
@@ -1122,7 +1121,9 @@ static void hv_soft_boot(void)
         vm_go(&r0);
         return;
     }
-    if (bios_soft_boot(&r0, vm_reset_machine)) { video_osd("Soft restart: that floppy drive is empty"); return; }
+    int e = bios_soft_boot(&r0, vm_reset_machine);               /* sees key: FreeDOS, not kdos, for a menu choice */
+    boot_menu_key = 0;                                            /* VMHV types it itself (menu_key) */
+    if (e) { video_osd("Soft restart: that floppy drive is empty"); return; }
     menu_t0 = 0;
     menu_wait = !key;
     menu_key = key;

@@ -818,7 +818,10 @@ void soft_boot_hotkey(void)
 
 /* What the guest restarts at, in r (real mode), after reset (0: guest_reset;
    VMHV passes its own). -1: the floppy drive asked for is empty (nothing
-   changed). */
+   changed). shell=kernel: DOSBox-X's DOS and shell again, not FreeDOS,
+   unless a FreeDOS menu choice was asked for (as VMHV's hv_soft_boot). */
+extern int kdos_on;
+void kdos_boot(u32 *cs, u32 *eip, u32 *ss, u32 *esp);
 int bios_soft_boot(struct regs *r, void (*reset)(void))
 {
     static u8 sec[512];
@@ -832,6 +835,7 @@ int bios_soft_boot(struct regs *r, void (*reset)(void))
     (reset ? reset : guest_reset)();
     memset(r, 0, sizeof *r);
     if (d >= 0) { boot_floppy(r, d); boot_menu_key = 0; }
+    else if (kdos_on && !boot_menu_key) { guest_from_floppy = 0; kdos_boot(&r->cs, &r->eip, &r->ss, &r->esp); }
     else { guest_from_floppy = 0; bios_boot(r); }
     r->eflags = EFL_VM | EFL_IF | 2;
     vif = 1;
