@@ -4866,6 +4866,7 @@ public:
 
 		DOS_SetupPrograms();
 		DOS_SetupMisc();							/* Some additional dos interrupts */
+		{ void VMDOS_SetupEMS(void); VMDOS_SetupEMS(); }	/* vmdos: the monitor's EMS (dos_devices.cpp) */
 		ZDRIVE_NUM = 25;
 		DOS_SDA(DOS_SDA_SEG,DOS_SDA_OFS).SetDrive(25); /* Else the next call gives a warning. */
 		DOS_SetDefaultDrive(25);

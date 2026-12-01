@@ -1027,6 +1027,38 @@ void DOS_SetupDevices(void) {
 #endif
 }
 
+/* vmdos: the monitor's EMS (src/ems.c), made known as VMEMS.SYS does under
+   FreeDOS: a device EMMXXXX0 that opens (the IOCTL check), and INT 67h
+   pointing at a segment with that name at 000Ah (the vector check),
+   jumping on to the monitor's trap in F000h. Master of Magic wants it. */
+extern "C" uint32_t kh_ems_pages(uint16_t *trap_off);
+class device_EMM : public DOS_Device {
+public:
+	device_EMM() { SetName("EMMXXXX0"); }
+	bool Read(uint8_t *data, uint16_t *size) override { (void)data; *size = 0; return true; }
+	bool Write(const uint8_t *data, uint16_t *size) override { (void)data; (void)size; return true; }
+	bool Seek(uint32_t *pos, uint32_t type) override { (void)type; *pos = 0; return true; }
+	bool Close() override { return true; }
+	uint16_t GetInformation(void) override { return 0xC080; }   /* device, IOCTL */
+	bool ReadFromControlChannel(PhysPt bufptr, uint16_t size, uint16_t *retcode) override { (void)bufptr; (void)size; (void)retcode; return false; }
+	bool WriteToControlChannel(PhysPt bufptr, uint16_t size, uint16_t *retcode) override { (void)bufptr; (void)size; (void)retcode; return false; }
+	uint8_t GetStatus(bool input_flag) override { (void)input_flag; return 0xFF; }   /* ready */
+};
+
+void VMDOS_SetupEMS(void) {
+	uint16_t trap = 0;
+	if (!kh_ems_pages(&trap)) return;                      /* ems=0, or none here */
+	const uint16_t seg = DOS_GetMemory(2, "EMS (EMMXXXX0)");
+	for (unsigned i = 0; i < 0x20; i++) real_writeb(seg, i, 0);
+	const char *name = "EMMXXXX0";
+	for (unsigned i = 0; i < 8; i++) real_writeb(seg, 0x0A + i, (uint8_t)name[i]);
+	real_writeb(seg, 0x12, 0xEA);                          /* JMP F000:trap */
+	real_writew(seg, 0x13, trap);
+	real_writew(seg, 0x15, 0xF000);
+	RealSetVec(0x67, RealMake(seg, 0x12));
+	DOS_AddDevice(new device_EMM());
+}
+
 /* PC-98 INT DC CL=0x10 AH=0x00 DL=cjar */
 void PC98_INTDC_WriteChar(unsigned char b) {
     if (DOS_CON != NULL) {

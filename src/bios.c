@@ -631,10 +631,14 @@ int bios_service(struct regs *r, int id, int via_stub)
 /* ---------------- setup ---------------- */
 void bios_init(void)
 {
-    if (v3_on || vga_native) {                           /* voodoo3, video=vbe: A0000h-BFFFFh are the card's */
-        memset(gptr(0), 0, 0xA0000);
-        memset(gptr(0xC0000), 0, GUEST_TOP - 0xC0000);
-    } else memset(gptr(0), 0, GUEST_TOP);
+    memset(gptr(0), 0, 0xA0000);
+    memset(gptr(0xC0000), 0, GUEST_TOP - 0xC0000);
+    /* A0000h-BFFFFh through the window's own memory, not the guest's
+       mapping: a soft restart from a 16-color or unchained screen finds
+       A0000h unmapped (trapped for the planar emulation, video.c), and the
+       kernel faulted on its own memset (Caveman Ugh-lympics, Ctrl+Shift+Del).
+       voodoo3, video=vbe: the window is the card's, left alone. */
+    if (!v3_on && !vga_native) memset((void *)(uintptr_t)guest_phys(0xA0000), 0, 0x20000);
     memcpy(gptr(BIOS_LIN), bios_bin, bios_bin_end - bios_bin);
     memcpy(gptr(BIOS_LIN + FONT16_OFF), vga_font16, 4096);
     memcpy(gptr(BIOS_LIN + FONT8_OFF), vga_font8, 2048);

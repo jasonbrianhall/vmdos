@@ -118,6 +118,19 @@ int kdos_hv_ud(struct regs *r)
     return 1;
 }
 int kh_a20(void) { return a20_on; }
+/* The monitor's EMS (ems.c), for kdos's EMMXXXX0 (dos_devices.cpp): pages
+   (0: none, ems=0) and the INT 67h trap's offset in F000h, as VMEMS.SYS
+   asks for them under FreeDOS */
+u32 kh_ems_pages(u16 *trap_off)
+{
+    struct regs q;
+    memset(&q, 0, sizeof q);
+    q.eax = 0x5645;
+    ems_query(&q);
+    if (q.eax & 0xFFFF) return 0;
+    *trap_off = rd16(0xF0000u + 0x22E);
+    return q.ebx & 0xFFFF;
+}
 void kh_set_a20(int on) { guest_a20(on); }
 const char *kh_cmdline(void) { return cmdline; }
 
