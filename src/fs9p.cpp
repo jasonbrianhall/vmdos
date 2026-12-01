@@ -584,7 +584,7 @@ bool ieq(const char* a, int n, const char* b, int m)
     return true;
 }
 // Wildcards on long names, as Windows: * any run, ? one character, any case;
-// "*.*" is everything
+// "*.*" is everything, a trailing ".*" also a name with no extension
 bool glob(const char* p, const char* s)
 {
     if (!strncmp(p, "*.*", 4)) return true;
@@ -595,7 +595,10 @@ bool glob(const char* p, const char* s)
         if (!bp) return false;
         p = bp; s = ++bs;
     }
-    while (*p == '*' || (*p == '.' && !p[1])) p++;
+    // the name is used up: what's left of the pattern may match nothing,
+    // "*", or a trailing "." or ".*" (no extension: "su*.*" finds "subdir",
+    // as tab completion in shell=kernel's shell asks)
+    while (*p == '*' || (*p == '.' && (!p[1] || p[1] == '*'))) p++;
     return !*p;
 }
 

@@ -33,7 +33,7 @@
 #include "cpu.h"
 #include "menu.h"
 #include "crc32.h"
-#if defined(OSFREE)
+#if 1 /* vmdos: EXEPACK unpacking below */
 #include "exepack.h"
 #include "exepackv1.h"
 #include "exepackv2.h"
@@ -46,7 +46,7 @@ extern bool xms_init;
 extern bool a20_off_if_loading_low;
 #endif
 
-#if defined(OSFREE)
+#if 1 /* vmdos: stubs.cpp */
 Bitu XMS_EnableA20(bool enable);
 Bitu XMS_GetEnabledA20(void);
 #endif
@@ -523,7 +523,10 @@ bool DOS_Execute(const char* name, PhysPt block_pt, uint16_t flags) {
 		}
 	}
 
-#if defined(OSFREE)
+/* vmdos: unpack EXEPACK here (the default, exepack_handling = EXEPACK_UNPACK):
+   its own unpacker says "Packed file is corrupt" when the program loads in
+   the first 64 KB with A20 on, which it does under shell=kernel. */
+#if 1
 	/* is this executable EXEPACK compressed (v1 check)? */
 	/* NTS: The reason for the "versions" is that I anticipate finding variations of EXEPACK in the wild
 	 *      depending on when the EXE was made and which version of the Microsoft linker was used, etc.

@@ -816,6 +816,11 @@ void soft_boot_hotkey(void)
     power_req = 2;                               /* v86.c: reboot() at a quiet tick */
 }
 
+/* The monitor's XMS entry point (seg << 16 | off), as INT 2Fh AX=4310h
+   gives it, or 0 with noxms. For kdos's own INT 2Fh handler: under
+   shell=kernel there is no VMXMS.SYS in the guest's INT 2Fh chain. */
+u32 kh_xms_entry(void) { return xms_hidden ? 0 : (u32)BIOS_SEG << 16 | rd16(BIOS_LIN + 0x206); }
+
 /* What the guest restarts at, in r (real mode), after reset (0: guest_reset;
    VMHV passes its own). -1: the floppy drive asked for is empty (nothing
    changed). shell=kernel: DOSBox-X's DOS and shell again, not FreeDOS,

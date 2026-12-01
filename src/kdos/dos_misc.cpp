@@ -306,6 +306,19 @@ RealPt Get_EMS_vm86control();
 
 // INT 2F
 char regpath[CROSS_LEN+1]="C:\\WINDOWS\\SYSTEM.DAT";
+/* vmdos: the monitor's XMS driver (src/xms.c), as VMXMS.SYS makes it known
+   under FreeDOS. v86.c answers an INT 2Fh instruction itself, but a call
+   that reaches DOS's INT 2Fh another way (reflected from a DPMI client,
+   or a TSR's pushf / call far down the chain) lands here. */
+extern "C" uint32_t kh_xms_entry(void);
+static bool VMDOS_XMS_Multiplex(void) {
+	const uint32_t e = kh_xms_entry();
+	if (!e) return false;
+	if (reg_ax == 0x4300) { reg_al = 0x80; return true; }
+	if (reg_ax == 0x4310) { SegSet16(es, (uint16_t)(e >> 16)); reg_bx = (uint16_t)e; return true; }
+	return false;
+}
+
 static bool DOS_MultiplexFunctions(void) {
     char name[256];
 	switch (reg_ax) {
@@ -968,6 +981,7 @@ void DOS_SetupMisc(void) {
 	CALLBACK_Setup(call_int2f,&INT2F_Handler,CB_IRET,"DOS Int 2f");
 	RealSetVec(0x2f,CALLBACK_RealPointer(call_int2f));
 	DOS_AddMultiplexHandler(DOS_MultiplexFunctions);
+	DOS_AddMultiplexHandler(VMDOS_XMS_Multiplex);
 	/* Setup the dos network interrupt */
 	call_int2a=CALLBACK_Allocate();
 	CALLBACK_Setup(call_int2a,&INT2A_Handler,CB_IRET,"DOS Int 2a");
