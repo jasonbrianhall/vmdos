@@ -14,8 +14,11 @@ static Bit32s buf[2 * OPL_MAX_FRAMES];
 
 extern "C" void gm_tables_init(int opl_rate_x100);   /* gmsynth tables, uses the FPU */
 
+static int opl_rate;
+
 extern "C" void opl_init(int rate)
 {
+    opl_rate = rate;
     /* Table setup uses the FPU once; keep whatever state the machine had. */
     alignas(4) unsigned char fpu_state[108];
     __asm__ volatile("fnsave %0\n\tfninit" : "=m"(fpu_state));
@@ -50,6 +53,20 @@ extern "C" void opl_write(uint32_t reg, uint8_t val)
     oplq[oq_tail].reg = (uint16_t)reg;
     oplq[oq_tail].val = val;
     oq_tail = next;
+}
+
+/* A soft restart: the game's chip as at power-on (no key on, so a note the
+   old DOS's program was holding stops), its queued writes dropped. Under
+   the sound lock (guest_reset), so no render is in the middle of it. */
+extern "C" void opl_silence(void)
+{
+    if (!chips[0]) return;
+    alignas(4) unsigned char fpu_state[108];
+    __asm__ volatile("fnsave %0\n\tfninit" : "=m"(fpu_state));
+    chips[0] = new (handler_mem[0]) DBOPL::Handler();
+    chips[0]->Init((Bitu)opl_rate);
+    __asm__ volatile("frstor %0" : : "m"(fpu_state));
+    oq_head = oq_tail = 0;
 }
 
 extern "C" void midi_opl_write(int chip, uint32_t reg, uint8_t val)

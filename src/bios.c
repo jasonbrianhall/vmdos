@@ -744,6 +744,8 @@ int bios_restarted;                              /* set by bios_restart_floppy: 
    a soft restart): the disks' write caches out, sound stopped, the mouse,
    EMS, XMS, the PIC and timer reset, the BIOS rebuilt. */
 void net_restart(void);
+void opl_silence(void);
+void gm_reset(void);
 static void guest_reset(void)
 {
     disk_flush();
@@ -751,6 +753,8 @@ static void guest_reset(void)
     cdaudio_stop();
     sb_out_stop();
     gus_stop();
+    opl_silence();                               /* FM: a note held when the old DOS went keeps sounding */
+    gm_reset();                                  /* the MIDI synth (MPU-401): likewise */
     rlock_drop(&sound_lock);
     mouse_restart();
     ems_restart();
