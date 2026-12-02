@@ -79,7 +79,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: deps
-          key: deps-${{ hashFiles('tools/get-djgpp.sh', 'tools/build-bash.sh', 'tools/build-sbase.sh', 'tools/build-gawk.sh', 'third_party/bash/**', 'third_party/sbase/**', 'third_party/gawk/**') }}
+          key: deps-${{ hashFiles('tools/get-djgpp.sh', 'tools/build-bash.sh', 'tools/build-sbase.sh', 'tools/build-gawk.sh', 'tools/build-gzip.sh', 'tools/build-bzip2.sh', 'tools/build-xz.sh', 'third_party/bash/**', 'third_party/sbase/**', 'third_party/gawk/**', 'third_party/gzip/**', 'third_party/bzip2/**', 'third_party/xz/**') }}
           restore-keys: deps-     # an older one: keeps the compiler, make rebuilds the rest
 
       - name: deps/ is current

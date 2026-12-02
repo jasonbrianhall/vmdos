@@ -235,6 +235,122 @@ index f6ff434..97328c5 100644
 +#endif
  	return (fshut(stdout, "<stdout>") | ret);
  }
+diff --git a/tar.c b/tar.c
+index e97662c..e93284f 100644
+--- a/tar.c
++++ b/tar.c
+@@ -16,6 +16,9 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <unistd.h>
++#ifdef __DJGPP__
++#include <process.h>
++#endif
+ 
+ #include "fs.h"
+ #include "util.h"
+@@ -96,6 +99,93 @@ popdirtime(void)
+ 	return NULL;
+ }
+ 
++#ifdef __DJGPP__
++/* DOS runs one program at a time: no pipe to the compressor.  It goes
++   through a temporary file: decomp runs the tool on the whole archive
++   before tar reads it, and what comp gets is compressed when tar is done. */
++static char comptmp[FILENAME_MAX];
++static const char *comptool, *compflags;
++static int compfd = -1, compout = -1;
++
++/* TOOL FLAGS < IN > OUT: its exit status */
++static int
++filter(int in, int out, const char *tool, const char *flags)
++{
++	int sin = dup(0), sout = dup(1), r;
++
++	dup2(in, 0);
++	dup2(out, 1);
++	r = spawnlp(P_WAIT, tool, tool, flags, (char *)NULL);
++	dup2(sin, 0);
++	dup2(sout, 1);
++	close(sin);
++	close(sout);
++	if (r == -1)
++		eprintf("%s:", tool);
++	return r;
++}
++
++static int
++tmpopen(void)
++{
++	const char *t = getenv("TMP");
++	int fd;
++
++	if (!t || !*t)
++		t = getenv("TEMP");
++	snprintf(comptmp, sizeof(comptmp), "%s/tarXXXXXX", t && *t ? t : ".");
++	_fixpath(comptmp, comptmp);	/* tar changes directory (-C) */
++	if ((fd = mkstemp(comptmp)) < 0)
++		eprintf("mkstemp %s:", comptmp);
++	return fd;
++}
++
++static void
++compdone(void)
++{
++	int r;
++
++	lseek(compfd, 0, SEEK_SET);
++	r = filter(compfd, compout, comptool, compflags);
++	close(compfd);
++	remove(comptmp);
++	if (r) {
++		weprintf("%s: exit status %d\n", comptool, r);
++		_exit(1);
++	}
++}
++
++static int
++comp(int fd, const char *tool, const char *flags)
++{
++	comptool = tool;
++	compflags = flags;
++	compout = fd;
++	compfd = tmpopen();
++	atexit(compdone);
++	return compfd;
++}
++
++static void
++decompdone(void)
++{
++	close(compfd);
++	remove(comptmp);
++}
++
++static int
++decomp(int fd, const char *tool, const char *flags)
++{
++	int r;
++
++	compfd = tmpopen();
++	atexit(decompdone);
++	if ((r = filter(fd, compfd, tool, flags)))
++		eprintf("%s: exit status %d\n", tool, r);
++	lseek(compfd, 0, SEEK_SET);
++	return compfd;
++}
++#else
+ static int
+ comp(int fd, const char *tool, const char *flags)
+ {
+@@ -145,6 +235,7 @@ decomp(int fd, const char *tool, const char *flags)
+ 	close(fds[1]);
+ 	return fds[0];
+ }
++#endif
+ 
+ static ssize_t
+ eread(int fd, void *buf, size_t n)
 diff --git a/touch.c b/touch.c
 index 637a7d5..67dc777 100644
 --- a/touch.c

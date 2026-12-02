@@ -1,0 +1,31 @@
+XZ Utils 5.8.4 for DOS (DJGPP), in C:\BIN as XZ.EXE, UNXZ.EXE and XZCAT.EXE
+(the same program: xz goes by its name; C: only). All of xz: .xz and .lzma
+(xz -F lzma, and --format=lzma to read), .lz (lzip) to read, -c -d -k -l -t
+-v, -0 to -9 and -e, filters (--x86, --delta, ...).
+
+  bash-5.3$ xz -k disk.img                  # disk.img.xz, keep disk.img
+  bash-5.3$ xz -l disk.img.xz
+  bash-5.3$ xzcat notes.xz | less
+  bash-5.3$ tar -cJf src.tar.xz src         # tar -J uses xz
+  bash-5.3$ tar -xJf src.tar.xz
+
+xz has its own DOS support: with long names (DOSLFN, which AUTOEXEC.BAT
+loads) it's as on Unix, foo.tar -> foo.tar.xz; without, foo.tar -> foo.txz
+(xz's dos/README.txt). Memory: -6, the default, takes about 94 MB to
+compress (vmdos's DPMI gives it), -9 about 674 MB; decompressing far less.
+One thread.
+
+  dos/xz-dos.c, xz-dos.h
+                   futimes, for the new file's time on the open file (INT
+                   21h 5701h): xz's DJGPP build sets it with utimes, by name
+                   before the file is closed, which DOS then undoes (and
+                   DJGPP's utimes goes through DOSLFN's call, which fails)
+  COPYING, COPYING.0BSD
+                   xz's licenses: the xz program and liblzma are 0BSD; the
+                   getopt it's built with is LGPL 2.1
+
+Nothing prebuilt is kept: make builds deps/xz/*.EXE with tools/build-xz.sh
+(xz's dos/Makefile with the DJGPP cross compiler, gcc 12, -O2 -march=i486;
+UPX --best) from xz's git at the v5.8.4 tag (the Tukaani project's GitHub;
+the commit is checked), with the DJGPP cross compiler from tools/get-djgpp.sh
+unless one is on PATH. xz's sources are compiled unchanged.

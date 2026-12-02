@@ -334,6 +334,13 @@ C_ONLY_MAP   += $(foreach f,$(SBASE_BIN),$(f)=BIN/$(notdir $(f)))
 GAWK_BIN     := $(if $(UNIX),deps/gawk/GAWK.EXE deps/gawk/AWK.EXE)
 C_ONLY_DEPS  += $(GAWK_BIN)
 C_ONLY_MAP   += $(foreach f,$(GAWK_BIN),$(f)=BIN/$(notdir $(f)))
+# gzip, bzip2 and xz (DJGPP), each with its gunzip/zcat names, in C:\BIN too;
+# tar -z, -j and -J use them: third_party/gzip, bzip2 and xz/README.vmdos
+COMPRESS_BIN := $(if $(UNIX),$(addprefix deps/gzip/,GZIP.EXE GUNZIP.EXE ZCAT.EXE) \
+                  $(addprefix deps/bzip2/,BZIP2.EXE BUNZIP2.EXE BZCAT.EXE) \
+                  $(addprefix deps/xz/,XZ.EXE UNXZ.EXE XZCAT.EXE))
+C_ONLY_DEPS  += $(COMPRESS_BIN)
+C_ONLY_MAP   += $(foreach f,$(COMPRESS_BIN),$(f)=BIN/$(notdir $(f)))
 # e2fsprogs (DJGPP): E2FSCK, MKE2FS and RESIZE2F (resize2fs) for the Linux file
 # systems on vmdos's disks (LX1, LX2 ... as EXT4 lists them), in C:\VMDOS\EXT4
 # (on the PATH): third_party/e2fsprogs/README.vmdos. EXT4TOOLS= leaves them out.
@@ -719,7 +726,8 @@ run-usb: esp.img
 	    -drive if=none,id=stick,format=raw,file=esp.img -device usb-storage,bus=xhci.0,drive=stick,bootindex=0 $(QEMU_ARGS)
 
 # bash and the Unix tools are built from pinned sources (GNU's and suckless's
-# git; gawk from GNU's; e2fsprogs from kernel.org's), with the DJGPP cross compiler: one on PATH or in $(DJGPP), else
+# git; gawk and gzip from GNU's; bzip2 from sourceware's, xz from Tukaani's;
+# e2fsprogs from kernel.org's), with the DJGPP cross compiler: one on PATH or in $(DJGPP), else
 # tools/get-djgpp.sh fetches one into deps/djgpp. deps/ is kept by make clean
 # (rm -rf deps rebuilds it all).
 DJGPP_GCC := $(if $(DJGPP)$(shell command -v i586-pc-msdosdjgpp-gcc 2>/dev/null),,deps/djgpp/bin/i586-pc-msdosdjgpp-gcc)
@@ -733,6 +741,12 @@ deps/sbase/.built: tools/build-sbase.sh third_party/sbase/sbase-dos.patch third_
 deps/gawk/.built: tools/build-gawk.sh third_party/gawk/gawk-dos.patch \
 		$(wildcard third_party/gawk/dos/* third_party/gawk/dos/include/*) | $(DJGPP_GCC)
 	sh tools/build-gawk.sh && touch $@
+deps/gzip/.built: tools/build-gzip.sh $(wildcard third_party/gzip/dos/* third_party/gzip/dos/include/*) | $(DJGPP_GCC)
+	sh tools/build-gzip.sh && touch $@
+deps/bzip2/.built: tools/build-bzip2.sh third_party/bzip2/dos/bzip2-dos.c | $(DJGPP_GCC)
+	sh tools/build-bzip2.sh && touch $@
+deps/xz/.built: tools/build-xz.sh $(wildcard third_party/xz/dos/*) | $(DJGPP_GCC)
+	sh tools/build-xz.sh && touch $@
 deps/e2fsprogs/.built: tools/build-e2fsprogs.sh third_party/e2fsprogs/e2fsprogs-dos.patch \
 		$(wildcard third_party/e2fsprogs/dos/* third_party/e2fsprogs/dos/include/* third_party/e2fsprogs/dos/include/arpa/*) | $(DJGPP_GCC)
 	sh tools/build-e2fsprogs.sh && touch $@
@@ -742,6 +756,9 @@ endif
 ifneq ($(UNIX),)
 $(SBASE_BIN): deps/sbase/.built ;
 $(GAWK_BIN): deps/gawk/.built ;
+$(filter deps/gzip/%,$(COMPRESS_BIN)): deps/gzip/.built ;
+$(filter deps/bzip2/%,$(COMPRESS_BIN)): deps/bzip2/.built ;
+$(filter deps/xz/%,$(COMPRESS_BIN)): deps/xz/.built ;
 endif
 
 clean:

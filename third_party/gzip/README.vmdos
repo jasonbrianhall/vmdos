@@ -1,0 +1,40 @@
+GNU gzip 1.15 for DOS (DJGPP), in C:\BIN as GZIP.EXE, GUNZIP.EXE and ZCAT.EXE
+(the same program: as gunzip it decompresses, as zcat it decompresses to
+stdout; C: only). All of gzip: -c -d -k -l -r -t -v -n -N -S, levels -1 to -9,
+--rsyncable, and .Z (compress), pack and zip-with-one-file archives to unpack.
+
+  bash-5.3$ gzip notes.txt                  # notes.txt.gz, notes.txt goes
+  bash-5.3$ gzip -dk notes.txt.gz           # keep the .gz
+  bash-5.3$ zcat log.gz | grep ERROR
+  bash-5.3$ tar -czf src.tar.gz src         # tar -z uses gzip, as -j bzip2
+  bash-5.3$ tar -xzf src.tar.gz             # and -J xz
+
+It is the Unix gzip, with long names: foo.tar becomes foo.tar.gz, which takes
+DOSLFN (AUTOEXEC.BAT loads it). Without long names, write to a name of your
+own: gzip -c foo.tar > foo.tgz. Files are binary; on the screen and keyboard
+stdin and stdout are text. Times are DOS's (to 2 seconds); the file's
+modification time goes to the new file, as gzip does elsewhere. DOS files
+have only a read-only attribute, so there are no modes or owners to keep.
+Files up to 2 GB (DJGPP's off_t).
+
+  dos/config.h     what configure would find, by hand: gzip is built
+                   without configure or gnulib (gzip's git has neither
+                   configure nor gnulib's files; its bootstrap needs both)
+  dos/gzip-dos.h, gzip-dos.c, include/
+                   the gnulib calls gzip makes, small: getopt_long (GNU's
+                   argument order: gzip file -v), last_component, crc32,
+                   quoting names in messages, streamsavedir for -r, stdopen,
+                   yesno, xmalloc, and fdutimens on the open file (INT 21h
+                   5701h: DJGPP's utime goes through DOSLFN's call, which
+                   fails); struct timespec, which DJGPP lacks
+  COPYING          gzip's license, GPL version 3
+
+GNU_STANDARD is 0 (config.h): gzip goes by its name, as gzip did before
+gunzip and zcat became shell scripts; DOS has no links, so the three are
+copies. gzip's other scripts (zgrep, zless, zdiff, ...) aren't here.
+
+Nothing prebuilt is kept: make builds deps/gzip/*.EXE with tools/build-gzip.sh
+(DJGPP gcc 12, -O2 -march=i486, UPX --best) from gzip's git at the v1.15 tag
+(GNU's savannah, or a mirror; the commit is checked), with the DJGPP cross
+compiler from tools/get-djgpp.sh unless one is on PATH. gzip's own sources
+are compiled unchanged.

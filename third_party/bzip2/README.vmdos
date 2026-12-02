@@ -1,0 +1,28 @@
+bzip2 1.0.8 for DOS (DJGPP), in C:\BIN as BZIP2.EXE, BUNZIP2.EXE and BZCAT.EXE
+(the same program: bzip2 goes by its name; C: only). All of bzip2: -c -d -k
+-f -t -v -s, -1 to -9.
+
+  bash-5.3$ bzip2 big.log                   # big.log.bz2
+  bash-5.3$ bzcat big.log.bz2 | tail
+  bash-5.3$ tar -cjf src.tar.bz2 src        # tar -j uses bzip2
+  bash-5.3$ tar -xjf src.tar.bz2
+
+It is the Unix bzip2 (BZ_UNIX), with long names: foo.tar becomes foo.tar.bz2,
+which takes DOSLFN (AUTOEXEC.BAT loads it); without, bzip2 -c foo.tar > foo.tbz.
+Files are binary; on the screen and keyboard stdin and stdout are text.
+
+  dos/bzip2-dos.c  binary files, stdin and stdout; "bzip2:", not
+                   "bzip2.exe:", in messages; and the two calls with which
+                   bzip2 gives the new file the old one's mode and time,
+                   which fail on DOS and stop bzip2 with an I/O error:
+                   fchmod (DOS has no modes: nothing to do) and utime
+                   (INT 21h 5701h, where DJGPP's goes through DOSLFN's call)
+  LICENSE          bzip2's license (BSD-style)
+
+bzip2recover and the bzgrep, bzmore and bzdiff scripts aren't here.
+
+Nothing prebuilt is kept: make builds deps/bzip2/*.EXE with
+tools/build-bzip2.sh (DJGPP gcc 12, -O2 -march=i486, UPX --best) from bzip2's
+git at the bzip2-1.0.8 tag (sourceware, or libarchive's GitHub mirror; the
+commit is checked), with the DJGPP cross compiler from tools/get-djgpp.sh
+unless one is on PATH. bzip2's sources are compiled unchanged.

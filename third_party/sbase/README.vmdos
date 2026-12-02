@@ -22,6 +22,11 @@ updated; bash adds C:\BIN by itself either way.)
                    ls      on the screen, names in columns (the BIOS's width),
                            as GNU's and BSD's ls do; -1 and -l, and pipes,
                            one per line
+                   tar     -z, -j and -J (gzip, bzip2, xz in C:\BIN): DOS
+                           has no pipes, so the archive goes through a
+                           temporary file in %TMP% (or %TEMP%, else the
+                           current directory): tar -xzf runs gzip -d on it
+                           first, tar -czf compresses it when tar is done
                    which   DOS's PATH (C:\BIN;C:\DOS) and .EXE/.COM/.BAT
                    bc      dc runs on bc's output when bc's input ends (DOS
                            runs one program at a time): echo 2^64 | bc
