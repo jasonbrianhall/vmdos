@@ -50,7 +50,7 @@ FreeDOS's kernel and FreeCOM run **unmodified**. So do your games.
 - **VGA, Mode X, EGA planar and VESA 3.0** up to 1920x1080, with **sharp, smooth or xBRZ pixel-art
   scaling** onto any panel and `Ctrl+Shift+F8` to cycle the modes live.
 - An emulated **3dfx Voodoo 3** (86Box's code, its JIT, spread over extra CPU cores) for Glide and Direct3D.
-- **USB gamepads become the PC game port**, with spare buttons mappable to keys.
+- **USB gamepads become the PC game port**, with spare buttons mappable to keys, or a **Gravis GamePad Pro** (GrIP) for all ten buttons.
 - **CD images (ISO and CUE/BIN with CD audio tracks)**, floppy images, and **booter games** that start from
   their own disk. Swap discs mid-game with the media console.
 - **Too fast?** `VMSPEED 5` or `Ctrl+Shift+F11` slows the machine down, as MoSlo does.

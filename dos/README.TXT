@@ -143,6 +143,10 @@ BOOT OPTIONS
     diskcache=MB          C: cache (0 turns it off)
     wcache=MB             C: write-back cache (default 4, 0: write through)
     usb=off  ide=off  ehci=off  c=ram
+  Gamepads
+    gravis=A       Joystick A a Gravis GamePad Pro (GrIP: all ten buttons
+                   in games that support it); gravis=AB for B too. VMJOY's
+                   G key and VMJOY GRAVIS=AB change it at the DOS prompt.
   Trouble
     debug=1|2|3    More in the log
     mouselog       Log the mouse driver's calls

@@ -259,6 +259,8 @@ extern int disk_on_a;                          /* no C:: the RAM disk is in A: a
 /* ---- joy.c: game port, USB gamepads ---- */
 void joy_set(int pad, int on, int x, int y, int buttons);
 int joy_present(void);
+void joy_grip(int pad, int on);                /* joystick A/B a Gravis GamePad Pro (GrIP) */
+int joy_grip_mode(int pad);
 u8 joy_port_in(void);
 void joy_port_out(void);
 int joy_bios(struct regs *r);

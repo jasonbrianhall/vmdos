@@ -6,12 +6,16 @@
 ;
 ;   VMJOY                 the mapping screen: press a pad button or push a
 ;                         direction, then the key for it (the same again: no
-;                         key). Tab: the next joystick's page. S saves to
-;                         C:\VMDOS\VMJOY.CFG, C clears all, Esc quits.
+;                         key). Tab: the next joystick's page. G: this
+;                         joystick (A, B) a Gravis GamePad Pro or not. S
+;                         saves to C:\VMDOS\VMJOY.CFG, C clears all, Esc quits.
 ;   VMJOY /L [file]       load the saved keys (AUTOEXEC.BAT does at boot)
 ;   VMJOY A5=39 CUP=11    set keys: joystick A-D, button 1-32 or UP, DOWN,
 ;                         LEFT, RIGHT; a set-1 scancode in hex (1xx:
 ;                         E0-prefixed; 0: none)
+;   VMJOY GRAVIS=AB       joysticks A and B Gravis GamePad Pros (GrIP: all
+;                         ten buttons reach games that know it; A: only A,
+;                         -: neither). The file keeps it too.
 ;   VMJOY /C              no keys for anything
 ;   VMJOY file            the mapping screen, saving to another file
 ;
@@ -19,7 +23,8 @@
 ; replaces every key. INT 2Fh AX=564Ah (usb.cpp, joy_api): BH = pad 0-3;
 ; BL=0 AX = buttons (0: no pad), DX:CX pressed, SI directions; BL=1 CL
 ; (0-31 button, 32-35 up down left right) presses key DX; BL=2 AX = CL's
-; key; BL=3 CL=1 no keys while mapping; BL=4 clear all. BX = 'VM' on return.
+; key; BL=3 CL=1 no keys while mapping; BL=4 clear all; BL=6 CL=0/1 analog
+; or GrIP, FFh ask (AX = 4700h + mode; A, B). BX = 'VM' on return.
         org 100h
 
 start:  cld
@@ -45,8 +50,11 @@ start:  cld
         call find_eq                    ; A5=39?
         jc .file
         call check_vm
+        call parse_gravis               ; GRAVIS=AB? (CF: not that)
+        jnc .set
         call parse_map                  ; SI past it; CF bad
         jc usage
+.set:
         mov byte [f_set], 1
         jmp .tok
 .file:  mov di, cfgname                 ; another file name
@@ -173,6 +181,78 @@ parse_map:
 .bad:   stc
         ret
 
+; GRAVIS=AB at SI: joysticks A, B GrIP or not (the letters there; '-': none).
+; SI past it. CF: not GRAVIS= (SI as it was).
+parse_gravis:
+        push si
+        mov di, s_gravis
+.c:     mov al, [di]
+        or al, al
+        jz .val
+        mov ah, [si]
+        or ax, 2020h                    ; either case ('=' stays '=')
+        cmp ah, al
+        jne .no
+        inc si
+        inc di
+        jmp .c
+.no:    pop si
+        stc
+        ret
+.val:   pop ax                          ; (the old SI)
+        xor dl, dl                      ; DL: bit 0 A, bit 1 B
+.v:     lodsb
+        cmp al, ' '
+        jbe .end
+        or al, 20h
+        cmp al, 'a'
+        jne .vb
+        or dl, 1
+.vb:    cmp al, 'b'
+        jne .v
+        or dl, 2
+        jmp .v
+.end:   dec si
+        mov cl, dl
+        and cl, 1
+        xor bh, bh
+        call grip_set
+        mov cl, dl
+        shr cl, 1
+        mov bh, 1
+        call grip_set
+        clc
+        ret
+
+; Joystick BH (0, 1) GrIP: CL=1, analog: CL=0.
+grip_set:
+        push dx
+        push si
+        mov bl, 6
+        call api
+        pop si
+        pop dx
+        ret
+
+; Joystick BH a GrIP pad? AL = 1 yes, 0 no (or C, D; or an older vmdos).
+grip_get:
+        push bx
+        push cx
+        push dx
+        push si
+        mov bl, 6
+        mov cl, 0FFh
+        call api
+        cmp ah, 'G'
+        je .r
+        xor al, al
+.r:     and al, 1
+        pop si
+        pop dx
+        pop cx
+        pop bx
+        ret
+
 hexval: cmp al, '0'                     ; AL a hex digit -> 0-15, CF: not one
         jb .no
         cmp al, '9'
@@ -252,6 +332,8 @@ load_file:
         dec si
         call find_eq
         jc .skip
+        call parse_gravis
+        jnc .line
         call parse_map
         jnc .line
 .skip:  lodsb                           ; not one of ours: to the next blank
@@ -274,6 +356,26 @@ save_file:
         mov di, fbuf
         mov si, s_head
         call strcpy
+        mov si, s_gravis                ; GRAVIS=AB (- none)
+        call strcpy
+        xor bh, bh
+        xor cl, cl                      ; CL: any
+.g:     call grip_get
+        or al, al
+        jz .g1
+        mov al, 'A'
+        add al, bh
+        stosb
+        inc cl
+.g1:    inc bh
+        cmp bh, 2
+        jb .g
+        or cl, cl
+        jnz .g2
+        mov al, '-'
+        stosb
+.g2:    mov ax, 0A0Dh
+        stosw
         xor bx, bx                      ; BH pad, BL button
 .b:     push bx
         mov cl, bl
@@ -488,7 +590,24 @@ ui:     mov ah, 0Fh                     ; columns and rows
         mov word [status], m_cleared
         mov byte [dirty], 1
         jmp .idle
-.k2:    cmp al, 's'
+.k2:    cmp al, 'g'                     ; G: this joystick a Gravis pad or not
+        jne .k4
+        mov bh, [page]
+        cmp bh, 2
+        jae .idle                       ; C, D: keys only
+        call grip_get
+        xor al, 1
+        mov cl, al
+        push ax
+        call grip_set
+        pop ax
+        mov word [status], m_g_off
+        or al, al
+        jz .k5
+        mov word [status], m_g_on
+.k5:    mov byte [dirty], 1
+        jmp .idle
+.k4:    cmp al, 's'
         jne .idle
         call save_file
         mov word [status], m_saved
@@ -788,8 +907,15 @@ draw:   mov ax, 0600h
         mov al, 'A'
         add ax, bp
         call putc
+        mov bx, bp                      ; a Gravis pad?
+        mov bh, bl
+        call grip_get
+        mov [pgrip], al
         mov si, m_gameport
-        cmp bp, 2
+        or al, al
+        jz .an
+        mov si, m_gravis
+.an:    cmp bp, 2
         jb .what
         mov si, m_keysonly
 .what:  call puts
@@ -864,7 +990,26 @@ draw:   mov ax, 0600h
         mov si, m_dash                  ; none: A and B's still the game port's
         cmp bp, 2
         jae .p
-        mov si, m_port
+        cmp byte [pgrip], 0
+        je .port
+        mov si, m_dpad                  ; a Gravis pad: its D-pad, buttons 1-10
+        cmp cl, 32
+        jae .p
+        mov si, m_dash
+        cmp cl, 10
+        jae .p
+        mov si, gpp_names
+        mov al, cl
+.gn:    or al, al
+        jz .p
+.gs:    cmp byte [si], 0
+        je .gx
+        inc si
+        jmp .gs
+.gx:    inc si
+        dec al
+        jmp .gn
+.port:  mov si, m_port
         cmp cl, 4
         jb .p
         mov si, m_stick
@@ -1027,6 +1172,12 @@ m_joy   db 'Joystick ',0
 m_nopad db ': not connected',0
 m_none_pad db 'none',0
 m_gameport db " (the game port's)",0
+m_gravis db " (the game port's: a Gravis GamePad Pro)",0
+m_dpad  db '(D-pad)',0
+gpp_names db '(A)',0,'(B)',0,'(X)',0,'(Y)',0,'(L1)',0,'(R1)',0,'(L2)',0,'(R2)',0
+        db '(Select)',0,'(Start)',0
+m_g_on  db 'A Gravis GamePad Pro now (GrIP: all ten buttons, for games that know it).',0
+m_g_off db 'An analog stick now (four buttons).',0
 m_keysonly db ' (keys only: DOS sees its keys)',0
 m_stick db '(stick)',0
 dirlabels db 'Up ',0,'Dn ',0,'Lt ',0,'Rt ',0
@@ -1037,7 +1188,7 @@ m_port  db '(game port)',0
 m_dash  db '-',0
 m_presskey db ': press its key (the same again: no key)',0
 m_main  db 'Press a button or push a direction on a pad to give it a key.',0
-m_help  db 'S save   C clear all   Tab next joystick   Esc quit',0
+m_help  db 'S save   C clear all   Tab next joystick   G Gravis pad   Esc quit',0
 m_help2 db 'Any key, Shift, Ctrl and Alt too.',0
 m_none  db 'No key for it now.',0
 m_cleared db 'Every key cleared (S saves that too).',0
@@ -1049,11 +1200,14 @@ m_usage db 'VMJOY: gamepad buttons and directions as keys (pads C, D: keys only)
         db '  VMJOY /L [file]      load the saved keys', 13, 10
         db '  VMJOY A5=39 CUP=11   joystick A-D, button 1-32 or UP DOWN LEFT RIGHT,', 13, 10
         db '                       set-1 scancode in hex (0: none)', 13, 10
+        db '  VMJOY GRAVIS=AB      joysticks A, B Gravis GamePad Pros (all ten buttons;', 13, 10
+        db '                       GRAVIS=- neither)', 13, 10
         db '  VMJOY /C             no keys for anything', 13, 10, '$'
 m_novm  db 'VMJOY: not running under vmdos (or an older one)', 13, 10, '$'
 m_noload db "VMJOY: can't read that file", 13, 10, '$'
 m_small db 'VMJOY: needs a screen of 80x25 or more', 13, 10, '$'
 s_head  db '; VMJOY: gamepad buttons as keys (VMJOY /L loads this)', 13, 10, 0
+s_gravis db 'GRAVIS=', 0
 
 cfgname db 'C:\VMDOS\VMJOY.CFG', 0
         times 80 db 0
@@ -1074,6 +1228,7 @@ count   db 0, 0, 0, 0
 pressed dd 0, 0, 0, 0
 dirs    db 0, 0, 0, 0
 page    db 0
+pgrip   db 0                            ; this page's joystick a Gravis pad
 tbuf    times 16 db 0
 
 FBUF_MAX equ 2048

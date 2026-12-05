@@ -473,6 +473,8 @@ static bool hid_parse(const volatile uint8_t* d, int n, PadLayout& L) {
 // the kernel command line (hex) sets buttons 5, 6, 9, 10 of A and B, e.g.
 // joykeys=39,2A,01,1C for Space, Left Shift, Esc, Enter; VMJOY.COM sets any
 // (INT 2Fh AX=564Ah, joy_api below) and saves them to reload at boot.
+// gravis=A (or AB) makes joystick A (and B) a Gravis GamePad Pro in GrIP
+// mode (joy.c): buttons 1-10 all reach games that know it, not just 1-4.
 enum { NPAD = 4, NBTN = 32, NKEY = NBTN + 4 };   // 32-35: up, down, left, right
 static uint16_t padmap[NPAD][NKEY];
 static uint64_t padheld[NPAD];             // what has its key down now
@@ -480,6 +482,9 @@ static uint64_t padraw[NPAD];              // pressed now: buttons, directions (
 static uint8_t padcount[NPAD];             // buttons the pad has, 0: no pad
 static bool padquiet;                      // VMJOY is mapping: no keys
 static void pad_keys_option(const char* cmdline) {
+    if (const char* g = cmdline ? strstr(cmdline, "gravis=") : nullptr)
+        for (g += 7; *g > ' ' && *g != ','; g++)
+            if ((*g | 32) == 'a' || (*g | 32) == 'b') joy_grip((*g | 32) - 'a', 1);
     const char* o = cmdline ? strstr(cmdline, "joykeys=") : nullptr;
     if (!o) return;
     o += 8;
@@ -517,7 +522,7 @@ static void pad_buttons(int pad, int x, int y, uint32_t raw, int count) {
     if (x > 191) all |= 1ull << 35;
     padraw[pad] = all;
     padcount[pad] = (uint8_t)(count < 1 ? 1 : count > NBTN ? NBTN : count);
-    if (pad < 2) joy_set(pad, 1, x, y, (int)(raw & 15 & ~(uint32_t)pad_mapped(pad)));
+    if (pad < 2) joy_set(pad, 1, x, y, (int)(raw & 0x3FF & ~(uint32_t)pad_mapped(pad)));   // 1-4 (GrIP: 1-10)
     pad_keys(pad, all);
 }
 
@@ -529,6 +534,8 @@ static void pad_buttons(int pad, int x, int y, uint32_t raw, int count) {
 //  BL=3  CL = 1: no keys from the pads (VMJOY mapping), 0: keys again
 //  BL=4  no keys for anything (every pad)
 //  BL=5  AX = the pads there are (4: A-D; A and B the game port's)
+//  BL=6  CL = 0: an analog stick, 1: a Gravis GamePad Pro (GrIP), FFh: ask;
+//        AX = 4700h + the mode ('G' in AH: there is a GrIP mode; A and B only)
 extern "C" void joy_api(struct regs* r) {
     int fn = BL(r), pad = (r->ebx >> 8 & 0xFF) & (NPAD - 1), b = CL(r);
     if (b >= NKEY) b = NKEY - 1;
@@ -552,6 +559,11 @@ extern "C" void joy_api(struct regs* r) {
         AX(r) = 0;
         break;
     case 5: AX(r) = NPAD; break;
+    case 6:
+        if (pad >= 2) { AX(r) = 0; break; }                 // C, D: keys only
+        if (CL(r) != 0xFF) joy_grip(pad, CL(r) != 0);
+        AX(r) = (uint16_t)(0x4700 | joy_grip_mode(pad));
+        break;
     default: AX(r) = 1;
     }
 }

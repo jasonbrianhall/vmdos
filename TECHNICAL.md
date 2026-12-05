@@ -710,6 +710,18 @@ dos.img.gz and place it in one piece, or it stops with "out of memory". Ctrl+Alt
   `VMJOY /C` clears them; INT 2Fh AX=564Ah (usb.cpp, `joy_api`) is its
   call. `joykeys=39,2A,01,1C` on the kernel command line (vmdos.cfg)
   still sets buttons 5, 6, 9, 10 of A and B.
+- Gravis GamePad Pro: joystick A or B can instead be a GamePad Pro in
+  GrIP mode, so games with Gravis support (and Gravis's own GrIP drivers)
+  get all ten buttons and the D-pad, digitally, instead of an analog stick
+  and four buttons. `gravis=A` (or `gravis=AB`) on the command line,
+  `G` on VMJOY's page for that joystick, or `VMJOY GRAVIS=AB`
+  (`GRAVIS=-`: neither); VMJOY's S saves it in VMJOY.CFG with the keys.
+  The pad's 24-bit packet streams on its two button lines (A: port bits
+  4 clock, 5 data; B: 6, 7), a bit about every 84 us, read when the clock
+  falls, as Linux's `grip.c` does (`src/joy.c` has the layout). USB
+  buttons 1-10 are A B X Y L1 R1 L2 R2 Select Start; a button with a
+  VMJOY key is still a key only. The analog axes read as not there.
+  INT 2Fh AX=564Ah BL=6 (CL 0, 1, FFh: ask) sets or reads it.
 - Mouse: PS/2 and USB mice behind an INT 33h driver in the monitor (no
   MOUSE.COM): position, buttons, ranges, mickeys, press/release counts and
   the program's event handler (0Ch/14h; for DOS extenders' programs too,
