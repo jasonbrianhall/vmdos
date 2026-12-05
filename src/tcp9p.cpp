@@ -102,6 +102,9 @@ bool nb_find(int fam, const u8* ip, u8* mac)
 
 // A UDP answer awaited (sock_api's DNS question)
 struct UdpWait { bool on, done; int fam; u8 src[16]; u16 sport, dport; u8* buf; u32 room, len; } uw;
+// While it's asked: its addresses, which ARP and neighbor solicitations get
+// answers for (the server's answer can't reach us if its router can't find us)
+const Tcp9pCfg* udp_cfg;
 inline u32 g32(const u8* p) { return (u32)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
 inline void p32(u8* p, u32 v) { p[0] = (u8)(v >> 24); p[1] = (u8)(v >> 16); p[2] = (u8)(v >> 8); p[3] = (u8)v; }
 inline int sdiff(u32 a, u32 b) { return (int)(a - b); }
@@ -240,6 +243,7 @@ void neighbors(const u8* f, unsigned len)
         if (f[20] != 0 || f[21] != 1) return;
         const u8* my = 0;
         for (auto& k : conns) if (k.state != CLOSED && k.c.family == 4 && !memcmp(f + 38, k.c.my4, 4)) my = k.c.my4;
+        if (!my && udp_cfg && !memcmp(f + 38, udp_cfg->my4, 4) && !zero(udp_cfg->my4, 4)) my = udp_cfg->my4;
         static u8 dos4[4];
         if (!my && listen_port && dos_addr(dos4) && !memcmp(f + 38, dos4, 4)) my = dos4;   // listening: DOS's address
         if (!my) return;
@@ -275,6 +279,8 @@ void neighbors(const u8* f, unsigned len)
         for (auto& k : conns)
             if (k.state != CLOSED && k.c.family == 6 &&
                 ((!zero(k.c.my6, 16) && !memcmp(target, k.c.my6, 16)) || !memcmp(target, k.c.my6ll, 16))) mine = true;
+        if (udp_cfg && ((!zero(udp_cfg->my6, 16) && !memcmp(target, udp_cfg->my6, 16)) ||
+                        (!zero(udp_cfg->my6ll, 16) && !memcmp(target, udp_cfg->my6ll, 16)))) mine = true;
         if (!mine) return;
         memcpy(o, f + 6, 6); memcpy(o + 6, me, 6);
         o[12] = 0x86; o[13] = 0xDD;
@@ -765,10 +771,15 @@ int udp_ask(Tcp9pCfg c, const u8* q, unsigned qn, u8* ans, unsigned room, u32 ms
     if (!rxq || qn > 1400) return -1;
     nactive++;                                 // frames to tcp9p_rx meanwhile
     net_keep_rx(true);
+    udp_cfg = &c;
     int fam = c.family, ret = -1;
     const u8* hop = fam == 4 ? c.hop4 : c.hop6;
     u32 start = ticks, asked = 0;
     bool first = true;
+    // Ask for the next hop every time, even when we know its MAC: that tells
+    // it ours, so its answer needn't wait on an ARP or ND that nothing answered
+    // while no connection was open (its cache of us runs out after minutes).
+    ask_hop(c);
     while (zero(c.hop_mac, 6) && !nb_find(fam, hop, c.hop_mac) && (u32)(ticks - start) < 1500) {
         if (first || (u32)(ticks - asked) >= 300) { ask_hop(c); asked = ticks; first = false; }
         net_poll(); process(); tick_poll();
@@ -830,6 +841,7 @@ int udp_ask(Tcp9pCfg c, const u8* q, unsigned qn, u8* ans, unsigned room, u32 ms
         tlog("udp: %s\n", uw.done ? "answered" : "no answer");
     }
 out:
+    udp_cfg = 0;
     if (!--nactive) net_keep_rx(false);
     return ret;
 }
