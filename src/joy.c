@@ -12,8 +12,12 @@
    gravis=AB on the command line, VMJOY's G): all ten buttons reach DOS,
    digitally. The pad sends a 24-bit packet over and over on its two button
    lines (A: bits 4, 5; B: bits 6, 7): the first is a clock, the second the
-   data, read when the clock falls (as Gravis's GrIP drivers and Linux's
-   grip.c do). The packet, bit 0 first (1 = pressed):
+   data, read when the clock falls (as Gravis's GrIP drivers, ZSNES and
+   Linux's grip.c do). The stream moves on with each read of the port,
+   not with time: readers look for the clock's edges read by read (ZSNES
+   gives up after 255 reads without a change), and a trapped IN can be
+   slow (more so with vmdos itself in a virtual machine), so a timed
+   stream would go by between reads and scramble the bits. The packet, bit 0 first (1 = pressed):
      0 Start  1 Select  2 R2  3 Y  4 0  5 L2  6 A  7 B  8 X  9 0  10 L1
      11 R1  12 up  13 down  14 0  15 right  16 left  17 0  18-22 1  23 0
    USB buttons 1-10 are A B X Y L1 R1 L2 R2 Select Start. Its axes aren't
@@ -51,9 +55,9 @@ void joy_grip(int pad, int on)
 
 int joy_grip_mode(int pad) { return pad >= 0 && pad <= 1 && pads[pad].grip; }
 
-/* GrIP: a bit every GRIP_BIT PIT clocks (about 84 us; Linux allows 200),
-   the clock high its first half. */
-#define GRIP_BIT 100
+/* GrIP: half a bit (the clock high, then low) every GRIP_READS reads. */
+#define GRIP_READS 2
+static u32 grip_step;                     /* reads of the port so far */
 static u32 grip_packet(const struct pad *p)
 {
     static const u8 at[10] = { 6, 7, 8, 3, 10, 11, 5, 2, 1, 0 };   /* USB button n+1's bit */
@@ -65,12 +69,12 @@ static u32 grip_packet(const struct pad *p)
     if (p->x < 64) d |= 1u << 16;
     return d;
 }
-/* Its two lines now: bit 0 the clock, bit 1 the data. */
-static u8 grip_lines(const struct pad *p)
+/* Its two lines at step n: bit 0 the clock, bit 1 the data. */
+static u8 grip_lines(const struct pad *p, u32 n)
 {
-    u32 t = pit_clock(), cell = t / GRIP_BIT;
-    u8 clk = (t % GRIP_BIT) < GRIP_BIT / 2;
-    u8 dat = (u8)(grip_packet(p) >> (cell % 24) & 1);
+    u32 half = n / GRIP_READS;
+    u8 clk = !(half & 1);
+    u8 dat = (u8)(grip_packet(p) >> (half / 2 % 24) & 1);
     return (u8)(clk | dat << 1);
 }
 
@@ -90,11 +94,14 @@ static u8 buttons(void)
 static u8 port_buttons(void)
 {
     u8 v = (u8)((~buttons() & 15) << 4);
+    int any = 0;
     for (int i = 0; i < 2; i++)
         if (pads[i].on && pads[i].grip) {
             v &= (u8)~(3 << (4 + 2 * i));
-            v |= (u8)(grip_lines(&pads[i]) << (4 + 2 * i));
+            v |= (u8)(grip_lines(&pads[i], grip_step) << (4 + 2 * i));
+            any = 1;
         }
+    if (any) grip_step++;
     return v;
 }
 

@@ -717,8 +717,9 @@ dos.img.gz and place it in one piece, or it stops with "out of memory". Ctrl+Alt
   `G` on VMJOY's page for that joystick, or `VMJOY GRAVIS=AB`
   (`GRAVIS=-`: neither); VMJOY's S saves it in VMJOY.CFG with the keys.
   The pad's 24-bit packet streams on its two button lines (A: port bits
-  4 clock, 5 data; B: 6, 7), a bit about every 84 us, read when the clock
-  falls, as Linux's `grip.c` does (`src/joy.c` has the layout). USB
+  4 clock, 5 data; B: 6, 7), a bit every four reads of the port (not
+  timed: trapped reads are too slow for a real pad's rate), read when the
+  clock falls, as ZSNES and Linux's `grip.c` do (`src/joy.c` has the layout). USB
   buttons 1-10 are A B X Y L1 R1 L2 R2 Select Start; a button with a
   VMJOY key is still a key only. The analog axes read as not there.
   INT 2Fh AX=564Ah BL=6 (CL 0, 1, FFh: ask) sets or reads it.
