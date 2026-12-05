@@ -1,21 +1,25 @@
-; VMJOY.COM: gamepad buttons as keys. vmdos's game port has four buttons;
-; the rest of a USB pad's (shoulders, Select, Start, ...) do nothing until
-; they are given keys here, and any button (1-4 too) can press a key.
+; VMJOY.COM: gamepad buttons and directions as keys. vmdos's game port
+; has two sticks (joysticks A and B) and four buttons; the rest of a USB
+; pad's buttons (shoulders, Select, Start, ...) do nothing until they are
+; given keys here. A third and fourth pad (C, D) reach DOS only as keys:
+; map their directions and buttons to the keys a game's players 3 and 4 use.
 ;
-;   VMJOY                 the mapping screen: press a pad button, then the
-;                         key for it (the button again: no key). S saves to
+;   VMJOY                 the mapping screen: press a pad button or push a
+;                         direction, then the key for it (the same again: no
+;                         key). Tab: the next joystick's page. S saves to
 ;                         C:\VMDOS\VMJOY.CFG, C clears all, Esc quits.
 ;   VMJOY /L [file]       load the saved keys (AUTOEXEC.BAT does at boot)
-;   VMJOY A5=39 B10=1C    set keys: joystick, button 1-32, set-1 scancode
-;                         in hex (1xx: E0-prefixed; 0: none)
-;   VMJOY /C              no keys for any button
+;   VMJOY A5=39 CUP=11    set keys: joystick A-D, button 1-32 or UP, DOWN,
+;                         LEFT, RIGHT; a set-1 scancode in hex (1xx:
+;                         E0-prefixed; 0: none)
+;   VMJOY /C              no keys for anything
 ;   VMJOY file            the mapping screen, saving to another file
 ;
 ; The file is text, one A5=39 per line (';' starts a comment): loading it
-; replaces every key. INT 2Fh AX=564Ah (usb.cpp, joy_api): BH = pad;
-; BL=0 AX = buttons (0: no pad), DX:CX pressed; BL=1 button CL presses key
-; DX; BL=2 AX = button CL's key; BL=3 CL=1 no keys while mapping; BL=4
-; clear all. BX = 'VM' on return.
+; replaces every key. INT 2Fh AX=564Ah (usb.cpp, joy_api): BH = pad 0-3;
+; BL=0 AX = buttons (0: no pad), DX:CX pressed, SI directions; BL=1 CL
+; (0-31 button, 32-35 up down left right) presses key DX; BL=2 AX = CL's
+; key; BL=3 CL=1 no keys while mapping; BL=4 clear all. BX = 'VM' on return.
         org 100h
 
 start:  cld
@@ -107,9 +111,23 @@ parse_map:
         lodsb
         or al, 20h
         sub al, 'a'
-        cmp al, 1
+        cmp al, 3
         ja .bad
         mov [p_pad], al
+        mov al, [si]                    ; UP, DOWN, LEFT, RIGHT?
+        or al, 20h
+        mov cl, 32
+        cmp al, 'u'
+        je .dir
+        inc cl
+        cmp al, 'd'
+        je .dir
+        inc cl
+        cmp al, 'l'
+        je .dir
+        inc cl
+        cmp al, 'r'
+        je .dir
         xor cx, cx                      ; the button, decimal
 .d:     lodsb
         cmp al, '='
@@ -127,7 +145,7 @@ parse_map:
         cmp cx, 32
         ja .bad
         dec cx
-        mov [p_btn], cl
+.setb:  mov [p_btn], cl
         xor dx, dx                      ; the key, hex
         xor di, di
 .h:     lodsb
@@ -147,6 +165,11 @@ parse_map:
         call api
         clc
         ret
+.dir:   lodsb                           ; the rest of the word, to the '='
+        cmp al, '='
+        je .setb
+        cmp al, ' '
+        ja .dir
 .bad:   stc
         ret
 
@@ -264,20 +287,27 @@ save_file:
         add al, bh
         stosb
         mov al, bl
-        inc al
+        cmp al, 32
+        jb .num
+        push si
+        call dirname                    ; UP, DOWN ...
+        call strcpy
+        pop si
+        jmp .eq
+.num:   inc al
         call dec_to_di
-        mov al, '='
+.eq:    mov al, '='
         stosb
         pop ax
         call hex_to_di
         mov ax, 0A0Dh
         stosw
 .next:  inc bl
-        cmp bl, 32
+        cmp bl, 36
         jb .b
         xor bl, bl
         inc bh
-        cmp bh, 2
+        cmp bh, 4
         jb .b
         mov dx, cfgname
         xor cx, cx
@@ -345,6 +375,8 @@ hex_to_di:                              ; AX in hex, two digits at least
 
 ; ---------------------------------------------------------------- the screen
 
+NPAD    equ 4
+
 ui:     mov ah, 0Fh                     ; columns and rows
         int 10h
         cmp ah, 80
@@ -366,18 +398,29 @@ ui:     mov ah, 0Fh                     ; columns and rows
         mov ax, 4C01h
         int 21h
 .wide:  mov [rows], al
-        mov bl, 3                       ; no keys from the buttons meanwhile
+        mov bl, 3                       ; no keys from the pads meanwhile
         mov cl, 1
         call api
         mov word [msg], m_main
         mov byte [dirty], 1
         mov byte [sel], 0FFh
+        call poll_pads                  ; the first page: the first pad there
+        mov byte [dirty], 1
+        xor bx, bx
+.first: cmp byte [count + bx], 0
+        jne .pg
+        inc bx
+        cmp bx, NPAD
+        jb .first
+        xor bx, bx
+.pg:    mov [page], bl
 
-.loop:  call poll_pads                  ; CF: a button newly pressed (AL pad, AH button)
+.loop:  call poll_pads                  ; CF: something newly pressed (AL pad, AH 0-35)
         jnc .nopress
+        mov [page], al
         cmp byte [sel], 0FFh
         je .pick
-        cmp al, [sel]                   ; the same button again: no key
+        cmp al, [sel]                   ; the same again: no key
         jne .pick
         cmp ah, [sel + 1]
         jne .pick
@@ -427,7 +470,15 @@ ui:     mov ah, 0Fh                     ; columns and rows
         int 16h
         cmp al, 27
         je .quit
-        or al, 20h
+        cmp al, 9                       ; Tab: the next joystick
+        jne .k0
+        mov al, [page]
+        inc al
+        and al, NPAD - 1
+        mov [page], al
+        mov byte [dirty], 1
+        jmp .idle
+.k0:    or al, 20h
         cmp al, 'q'
         je .quit
         cmp al, 'c'
@@ -464,51 +515,68 @@ ui:     mov ah, 0Fh                     ; columns and rows
         mov ax, 4C00h
         int 21h
 
-; Both pads' state; dirty if it changed. CF and AL pad, AH button (0-31):
-; a button newly pressed (the first one).
+; Every pad's state; dirty if it changed. CF and AL pad, AH what (0-31 a
+; button, 32-35 up down left right): something newly pressed (the first).
 poll_pads:
         xor bp, bp                      ; BP: pad
         mov word [newp], 0FFFFh
 .p:     mov bx, bp
         mov bh, bl
         xor bl, bl
-        call api                        ; AX buttons, DX:CX pressed
-        mov si, bp
-        cmp al, [count + si]
+        call api                        ; AX buttons, DX:CX pressed, SI directions
+        cmp al, [count + bp]
         je .c
-        mov [count + si], al
+        mov [count + bp], al
         mov byte [dirty], 1
-.c:     shl si, 2
-        mov di, cx                      ; newly pressed: DX:DI & ~old
-        mov ax, [pressed + si]
-        not ax
-        and di, ax
-        mov ax, [pressed + si + 2]
-        not ax
-        and ax, dx
-        cmp cx, [pressed + si]
+.c:     mov ax, si
+        and al, 15
+        mov ah, [dirs + bp]
+        cmp al, ah
+        je .ds
+        mov [dirs + bp], al
+        mov byte [dirty], 1
+.ds:    not ah
+        and ah, al                      ; AH: directions newly pushed
+        mov di, bp
+        shl di, 2
+        mov bx, [pressed + di]          ; buttons newly pressed: BX:(stack)
+        not bx
+        and bx, cx
+        push bx
+        mov bx, [pressed + di + 2]
+        not bx
+        and bx, dx
+        cmp cx, [pressed + di]
         jne .ch
-        cmp dx, [pressed + si + 2]
+        cmp dx, [pressed + di + 2]
         je .n
-.ch:    mov [pressed + si], cx
-        mov [pressed + si + 2], dx
+.ch:    mov [pressed + di], cx
+        mov [pressed + di + 2], dx
         mov byte [dirty], 1
-.n:     cmp word [newp], 0FFFFh
+.n:     pop di                          ; BX:DI new buttons
+        cmp word [newp], 0FFFFh
         jne .next
-        xor cx, cx                      ; the lowest new one
+        mov cl, 32                      ; a direction first
+        mov al, ah
+.dbit:  shr al, 1
+        jc .found
+        inc cl
+        cmp cl, 36
+        jb .dbit
+        xor cx, cx                      ; else the lowest button
 .bit:   test di, 1
         jnz .found
-        shr ax, 1
+        shr bx, 1
         rcr di, 1
         inc cx
         cmp cx, 32
         jb .bit
         jmp .next
-.found: mov bx, bp
-        mov [newp], bl
+.found: mov ax, bp
+        mov [newp], al
         mov [newp + 1], cl
 .next:  inc bp
-        cmp bp, 2
+        cmp bp, NPAD
         jb .p
         mov ax, [newp]
         cmp ax, 0FFFFh
@@ -623,6 +691,47 @@ puttbuf:
         mov si, tbuf
         jmp puts
 
+; AL = 32-35: SI = UP, DOWN, LEFT, RIGHT
+dirname:
+        push ax
+        mov si, d_up
+        sub al, 32
+        jz .r
+.s:     cmp byte [si], 0
+        je .n
+        inc si
+        jmp .s
+.n:     inc si
+        dec al
+        jnz .s
+.r:     pop ax
+        ret
+
+; Pad BP, CL (0-35) pressed now? CF: yes.
+is_pressed:
+        push ax
+        push cx
+        push si
+        cmp cl, 32
+        jb .b
+        sub cl, 32
+        mov al, [dirs + bp]
+        shr al, cl
+        jmp .t
+.b:     mov si, bp
+        shl si, 2
+        mov ax, [pressed + si]
+        cmp cl, 16
+        jb .lo
+        mov ax, [pressed + si + 2]
+        sub cl, 16
+.lo:    shr ax, cl
+.t:     shr al, 1                       ; CF: the bit
+        pop si
+        pop cx
+        pop ax
+        ret
+
 draw:   mov ax, 0600h
         mov bh, 07h
         xor cx, cx
@@ -633,15 +742,19 @@ draw:   mov ax, 0600h
         call gotoxy
         mov si, m_title
         call puts
-        xor bp, bp                      ; pad
-.pad:   mov dh, 2
+        xor bp, bp                      ; the pads, a line: >A: 12 buttons
+.tab:   mov dh, 2
         mov ax, bp
-        mov dl, 40
+        mov dl, 20
         mul dl
         mov dl, al
         call gotoxy
-        mov si, m_joy
-        call puts
+        mov al, ' '
+        mov cx, bp
+        cmp cl, [page]
+        jne .t1
+        mov al, '>'
+.t1:    call putc
         mov al, 'A'
         add ax, bp
         call putc
@@ -651,51 +764,83 @@ draw:   mov ax, 0600h
         call putc
         mov al, [count + bp]
         or al, al
-        jnz .has
-        mov si, m_nopad
+        jnz .t2
+        mov si, m_none_pad
         call puts
-        jmp .nextpad
-.has:   mov di, tbuf
+        jmp .t3
+.t2:    mov di, tbuf
         call dec_to_di
         call puttbuf
         mov si, m_buttons
         call puts
-        xor bx, bx                      ; button
-.btn:   cmp bl, [count + bp]
-        jae .nextpad
-        mov dh, bl                      ; row 4 + n%16, column pad*40 + n/16*20
-        and dh, 15
-        add dh, 4
-        mov ax, bp
-        mov dl, 40
-        mul dl
+.t3:    inc bp
+        cmp bp, NPAD
+        jb .tab
+
+        mov al, [page]                  ; this page's pad
+        cbw
+        mov bp, ax
+        mov dh, 4
+        xor dl, dl
+        call gotoxy
+        mov si, m_joy
+        call puts
+        mov al, 'A'
+        add ax, bp
+        call putc
+        mov si, m_gameport
+        cmp bp, 2
+        jb .what
+        mov si, m_keysonly
+.what:  call puts
+        cmp byte [count + bp], 0
+        jne .list
+        mov si, m_nopad
+        call puts
+        jmp .foot
+.list:  mov bl, [count + bp]            ; BL: entries, BH: this one
+        add bl, 4
+        xor bh, bh
+.ent:   cmp bh, bl
+        jae .foot
+        mov al, bh                      ; row 6 + e%10, column e/10*20
+        xor ah, ah
+        mov dl, 10
+        div dl
+        mov dh, ah
+        add dh, 6
+        mov ah, 20
+        mul ah
         mov dl, al
-        test bl, 16
-        jz .col
-        add dl, 20
-.col:   call gotoxy
-        mov si, bp                      ; '*' pressed, '>' chosen, else ' '
-        shl si, 2
-        mov ax, [pressed + si]
-        mov dx, [pressed + si + 2]
-        mov cl, bl
-        cmp cl, 16
-        jb .lo
-        mov ax, dx
-        sub cl, 16
-.lo:    shr ax, cl
-        test al, 1
-        mov al, ' '
-        jz .sel
+        call gotoxy
+        mov cl, bh                      ; CL: what (directions first)
+        sub cl, 4
+        cmp bh, 4
+        jae .what2
+        mov cl, bh
+        add cl, 32
+.what2: mov al, ' '                     ; '>' chosen, '*' pressed
+        call is_pressed
+        jnc .m1
         mov al, '*'
-.sel:   mov cx, bp
-        cmp cl, [sel]
-        jne .mk
-        cmp bl, [sel + 1]
-        jne .mk
+.m1:    mov dx, bp
+        cmp dl, [sel]
+        jne .m2
+        cmp cl, [sel + 1]
+        jne .m2
         mov al, '>'
-.mk:    call putc
-        mov al, bl
+.m2:    call putc
+        cmp cl, 32
+        jb .num
+        mov si, dirlabels               ; "Up ", "Dn " ...
+        mov al, cl
+        sub al, 32
+        shl al, 2
+        xor ah, ah
+        add si, ax
+        call puts
+        jmp .key
+.num:   mov al, cl
         inc al
         mov di, tbuf
         cmp al, 10
@@ -706,22 +851,29 @@ draw:   mov ax, 0600h
         mov al, ' '
         stosb
         call puttbuf
-        push bx                         ; its key
-        mov cl, bl
+.key:   push bx                         ; its key
+        push cx
         mov bx, bp
         mov bh, bl
         mov bl, 2
         call api
+        pop cx
         pop bx
         or ax, ax
-        jnz .key
+        jnz .has
+        mov si, m_dash                  ; none: A and B's still the game port's
+        cmp bp, 2
+        jae .p
         mov si, m_port
-        cmp bl, 4
+        cmp cl, 4
         jb .p
+        mov si, m_stick
+        cmp cl, 32
+        jae .p
         mov si, m_dash
 .p:     call puts
-        jmp .nextbtn
-.key:   push ax
+        jmp .nexte
+.has:   push ax
         call keyname
         or si, si
         jz .noname
@@ -733,33 +885,36 @@ draw:   mov ax, 0600h
         mov di, tbuf
         call hex_to_di
         call puttbuf
-.nextbtn:
-        inc bl
-        jmp .btn
-.nextpad:
-        inc bp
-        cmp bp, 2
-        jb .pad
+.nexte: inc bh
+        jmp .ent
 
-        mov dh, 21                      ; the prompt
+.foot:  mov dh, 21                      ; the prompt
         xor dl, dl
         call gotoxy
         mov si, [msg]
         or si, si
         jnz .msg
-        mov si, m_joy                   ; "Joystick A button 5: press the key ..."
+        mov si, m_joy                   ; "Joystick A button 5: press its key ..."
         call puts
         mov al, 'A'
         add al, [sel]
         call putc
-        mov si, m_button
+        mov al, ' '
+        call putc
+        mov al, [sel + 1]
+        cmp al, 32
+        jb .bn
+        call dirname
+        call puts
+        jmp .pk
+.bn:    mov si, m_button
         call puts
         mov al, [sel + 1]
         inc al
         mov di, tbuf
         call dec_to_di
         call puttbuf
-        mov si, m_presskey
+.pk:    mov si, m_presskey
 .msg:   call puts
         mov dh, 22
         xor dl, dl
@@ -867,27 +1022,34 @@ xnames  dw 11Ch
         db 'Menu',0
         dw 0
 
-m_title db 'VMJOY: gamepad buttons as keys   (* pressed)',0
+m_title db 'VMJOY: gamepad buttons and directions as keys   (* pressed)',0
 m_joy   db 'Joystick ',0
-m_nopad db 'not connected',0
+m_nopad db ': not connected',0
+m_none_pad db 'none',0
+m_gameport db " (the game port's)",0
+m_keysonly db ' (keys only: DOS sees its keys)',0
+m_stick db '(stick)',0
+dirlabels db 'Up ',0,'Dn ',0,'Lt ',0,'Rt ',0
+d_up    db 'UP',0,'DOWN',0,'LEFT',0,'RIGHT',0
 m_buttons db ' buttons',0
-m_button db ' button ',0
+m_button db 'button ',0
 m_port  db '(game port)',0
 m_dash  db '-',0
-m_presskey db ': press its key (the button again: no key)',0
-m_main  db 'Press a button on the pad to give it a key.',0
-m_help  db 'S save   C clear all   Esc quit',0
+m_presskey db ': press its key (the same again: no key)',0
+m_main  db 'Press a button or push a direction on a pad to give it a key.',0
+m_help  db 'S save   C clear all   Tab next joystick   Esc quit',0
 m_help2 db 'Any key, Shift, Ctrl and Alt too.',0
 m_none  db 'No key for it now.',0
 m_cleared db 'Every key cleared (S saves that too).',0
 m_saved db 'Saved in ',0
 m_saved_end equ m_saved + 10            ; (puts leaves SI past the 0)
 m_nosave db "Couldn't save the file.",0
-m_usage db 'VMJOY: gamepad buttons as keys.', 13, 10
+m_usage db 'VMJOY: gamepad buttons and directions as keys (pads C, D: keys only).', 13, 10
         db '  VMJOY                the mapping screen (S saves to C:\VMDOS\VMJOY.CFG)', 13, 10
         db '  VMJOY /L [file]      load the saved keys', 13, 10
-        db '  VMJOY A5=39 B10=1C   joystick, button, set-1 scancode in hex (0: none)', 13, 10
-        db '  VMJOY /C             no keys for any button', 13, 10, '$'
+        db '  VMJOY A5=39 CUP=11   joystick A-D, button 1-32 or UP DOWN LEFT RIGHT,', 13, 10
+        db '                       set-1 scancode in hex (0: none)', 13, 10
+        db '  VMJOY /C             no keys for anything', 13, 10, '$'
 m_novm  db 'VMJOY: not running under vmdos (or an older one)', 13, 10, '$'
 m_noload db "VMJOY: can't read that file", 13, 10, '$'
 m_small db 'VMJOY: needs a screen of 80x25 or more', 13, 10, '$'
@@ -908,8 +1070,10 @@ sel     dw 0FFFFh                       ; pad, button chosen (FFh: none)
 newp    dw 0
 msg     dw 0
 status  dw 0
-count   db 0, 0
-pressed dd 0, 0
+count   db 0, 0, 0, 0
+pressed dd 0, 0, 0, 0
+dirs    db 0, 0, 0, 0
+page    db 0
 tbuf    times 16 db 0
 
 FBUF_MAX equ 2048

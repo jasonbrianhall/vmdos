@@ -463,16 +463,21 @@ static bool hid_parse(const volatile uint8_t* d, int n, PadLayout& L) {
 }
 
 // Buttons as keys. Each pad's buttons (1-32, as its report numbers them;
-// the DragonRise SNES clones: B A Y X L R, Select 9, Start 10) can press a
-// key: set-1 scancodes, 1xx for E0-prefixed ones, 0 none. A button 1-4 with
-// a key is a key only (not a game port button). joykeys=L,R,SELECT,START on
-// the kernel command line (hex) sets buttons 5, 6, 9, 10 of both pads, e.g.
+// the DragonRise SNES clones: B A Y X L R, Select 9, Start 10) and its four
+// directions (stick or D-pad: up, down, left, right) can press a key: set-1
+// scancodes, 1xx for E0-prefixed ones, 0 none. A button 1-4 of joystick A
+// or B with a key is a key only (not a game port button); their directions
+// move the game port's stick as well. A third and fourth pad (C, D) are
+// keys only: the game port has two sticks, so they reach DOS as keyboard
+// players (four-player games that take keys). joykeys=L,R,SELECT,START on
+// the kernel command line (hex) sets buttons 5, 6, 9, 10 of A and B, e.g.
 // joykeys=39,2A,01,1C for Space, Left Shift, Esc, Enter; VMJOY.COM sets any
 // (INT 2Fh AX=564Ah, joy_api below) and saves them to reload at boot.
-static uint16_t padmap[2][32];
-static uint32_t padheld[2];                // buttons whose key is down now
-static uint32_t padraw[2];                 // buttons pressed now (for VMJOY)
-static uint8_t padcount[2];                // buttons the pad has, 0: no pad
+enum { NPAD = 4, NBTN = 32, NKEY = NBTN + 4 };   // 32-35: up, down, left, right
+static uint16_t padmap[NPAD][NKEY];
+static uint64_t padheld[NPAD];             // what has its key down now
+static uint64_t padraw[NPAD];              // pressed now: buttons, directions (for VMJOY)
+static uint8_t padcount[NPAD];             // buttons the pad has, 0: no pad
 static bool padquiet;                      // VMJOY is mapping: no keys
 static void pad_keys_option(const char* cmdline) {
     const char* o = cmdline ? strstr(cmdline, "joykeys=") : nullptr;
@@ -488,51 +493,65 @@ static void pad_keys_option(const char* cmdline) {
         o++;
     }
 }
-static uint32_t pad_mapped(int pad) {
-    uint32_t m = 0;
-    for (int i = 0; i < 32; i++) if (padmap[pad][i]) m |= 1u << i;
+static uint64_t pad_mapped(int pad) {
+    uint64_t m = 0;
+    for (int i = 0; i < NKEY; i++) if (padmap[pad][i]) m |= 1ull << i;
     return m;
 }
-// Press and release the keys of the buttons in want (the rest up).
-static void pad_keys(int pad, uint32_t want) {
+// Press and release the keys of what is in want (the rest up).
+static void pad_keys(int pad, uint64_t want) {
     if (padquiet) want = 0;
     want &= pad_mapped(pad);
-    uint32_t chg = want ^ padheld[pad];
-    for (int i = 0; i < 32; i++)
+    uint64_t chg = want ^ padheld[pad];
+    for (int i = 0; i < NKEY; i++)
         if (chg >> i & 1) emit(padmap[pad][i], want >> i & 1);
     padheld[pad] = want;
 }
-// The pad's state from its buttons (raw: bit n = button n+1).
+// The pad's state: X, Y 0-255, its buttons (bit n = button n+1).
 static void pad_buttons(int pad, int x, int y, uint32_t raw, int count) {
-    padraw[pad] = raw;
-    padcount[pad] = (uint8_t)(count < 1 ? 1 : count > 32 ? 32 : count);
-    joy_set(pad, 1, x, y, (int)(raw & 15 & ~pad_mapped(pad)));
-    pad_keys(pad, raw);
+    if (pad < 0 || pad >= NPAD) return;
+    uint64_t all = raw;
+    if (y < 64) all |= 1ull << 32;                             // a quarter of the way: a direction
+    if (y > 191) all |= 1ull << 33;
+    if (x < 64) all |= 1ull << 34;
+    if (x > 191) all |= 1ull << 35;
+    padraw[pad] = all;
+    padcount[pad] = (uint8_t)(count < 1 ? 1 : count > NBTN ? NBTN : count);
+    if (pad < 2) joy_set(pad, 1, x, y, (int)(raw & 15 & ~(uint32_t)pad_mapped(pad)));
+    pad_keys(pad, all);
 }
 
-// INT 2Fh AX=564Ah (VMJOY.COM), BH = pad (0 A, 1 B), BX = 'VM' on return:
-//  BL=0  AX = its buttons (0: no pad), DX:CX = those pressed (bit n: n+1)
-//  BL=1  button CL (0-31) presses key DX (0: none)
-//  BL=2  AX = button CL's key
-//  BL=3  CL = 1: no keys from the buttons (VMJOY mapping), 0: keys again
-//  BL=4  no keys for any button (both pads)
+// INT 2Fh AX=564Ah (VMJOY.COM), BH = pad (0-3: A-D), BX = 'VM' on return:
+//  BL=0  AX = its buttons (0: no pad), DX:CX = those pressed (bit n: n+1),
+//        SI = its directions (bit 0 up, 1 down, 2 left, 3 right)
+//  BL=1  CL (0-31 a button, 32-35 up, down, left, right) presses key DX (0: none)
+//  BL=2  AX = CL's key
+//  BL=3  CL = 1: no keys from the pads (VMJOY mapping), 0: keys again
+//  BL=4  no keys for anything (every pad)
+//  BL=5  AX = the pads there are (4: A-D; A and B the game port's)
 extern "C" void joy_api(struct regs* r) {
-    int fn = BL(r), pad = (r->ebx >> 8 & 0xFF) & 1, b = CL(r) & 31;
+    int fn = BL(r), pad = (r->ebx >> 8 & 0xFF) & (NPAD - 1), b = CL(r);
+    if (b >= NKEY) b = NKEY - 1;
     BX(r) = 0x564D;
     switch (fn) {
-    case 0: AX(r) = padcount[pad]; CX(r) = (uint16_t)padraw[pad]; DX(r) = (uint16_t)(padraw[pad] >> 16); break;
+    case 0:
+        AX(r) = padcount[pad];
+        CX(r) = (uint16_t)padraw[pad]; DX(r) = (uint16_t)(padraw[pad] >> 16);
+        SI(r) = (uint16_t)(padraw[pad] >> 32 & 15);
+        break;
     case 1:
-        if (padheld[pad] >> b & 1) { emit(padmap[pad][b], false); padheld[pad] &= ~(1u << b); }
+        if (padheld[pad] >> b & 1) { emit(padmap[pad][b], false); padheld[pad] &= ~(1ull << b); }
         padmap[pad][b] = DX(r) & 0x17F;
         AX(r) = 0;
         break;
     case 2: AX(r) = padmap[pad][b]; break;
-    case 3: padquiet = CL(r) != 0; pad_keys(0, padraw[0]); pad_keys(1, padraw[1]); AX(r) = 0; break;
+    case 3: padquiet = CL(r) != 0; for (int p = 0; p < NPAD; p++) pad_keys(p, padraw[p]); AX(r) = 0; break;
     case 4:
-        pad_keys(0, 0); pad_keys(1, 0);
+        for (int p = 0; p < NPAD; p++) pad_keys(p, 0);
         memset(padmap, 0, sizeof padmap);
         AX(r) = 0;
         break;
+    case 5: AX(r) = NPAD; break;
     default: AX(r) = 1;
     }
 }
@@ -616,7 +635,11 @@ static void queue_report(Keyboard& k) {
 
 static void release_all(Keyboard& k) {
     if (k.kind == JOY && k.lay.tablet) { mouse_push(0, 0, 0, 0); return; }
-    if (k.kind == JOY) { joy_set(k.pad, 0, 128, 128, 0); pad_keys(k.pad, 0); padraw[k.pad] = 0; padcount[k.pad] = 0; return; }
+    if (k.kind == JOY) {
+        if (k.pad < 2) joy_set(k.pad, 0, 128, 128, 0);
+        if (k.pad >= 0 && k.pad < NPAD) { pad_keys(k.pad, 0); padraw[k.pad] = 0; padcount[k.pad] = 0; }
+        return;
+    }
     if (k.mouse) { mouse_push(0, 0, 0, 0); return; }
     uint8_t empty[8] = {0};
     handle_report(k, empty);
@@ -2603,12 +2626,12 @@ static bool setup_slot(Keyboard& k, int ki) {
             return true;
         }
         int slot = -1;
-        for (int s2 = 0; s2 < 2 && slot < 0; s2++) {
+        for (int s2 = 0; s2 < NPAD && slot < 0; s2++) {   // C, D: keys only (VMJOY)
             bool used = false;
             for (auto& o : kbds) used |= o.active && o.kind == JOY && !o.lay.tablet && o.pad == s2;
             if (!used) slot = s2;
         }
-        if (slot < 0) { printf("USB: %s: a third gamepad (the game port has two)\n", k.where); return false; }
+        if (slot < 0) { printf("USB: %s: a fifth gamepad (vmdos takes four)\n", k.where); return false; }
         control(k, 0x21, 0x0A, 0, hid_iface, 0, nullptr);                  // SET_IDLE 0: reports on changes (may stall)
         k.rsize = hid_mps < 8 ? 8 : hid_mps > REPORT_MAX ? REPORT_MAX : hid_mps;
         if (!configure_intr(k, hid_ep, hid_mps, hid_interval)) return false;
@@ -2617,11 +2640,11 @@ static bool setup_slot(Keyboard& k, int ki) {
         k.active = true;
         for (int i = 0; i < 8; i++) queue_report(k);
         if (H->type == HC_XHCI) H->db[k.slot] = k.dci;
-        joy_set(slot, 1, 128, 128, 0);
+        if (slot < 2) joy_set(slot, 1, 128, 128, 0);
         padraw[slot] = 0;
         padcount[slot] = (uint8_t)(k.lay.dragonrise ? 10 : k.lay.btn_count < 1 ? 1 : k.lay.btn_count > 32 ? 32 : k.lay.btn_count);
-        printf("USB: gamepad %04x:%04x on %s: joystick %c (%s, slot %d, %s speed)\n", vid, pid, k.where, 'A' + slot,
-               k.lay.dragonrise ? "SNES layout" : k.lay.hat.bit >= 0 && k.lay.x.bit < 0 ? "hat" : "X/Y", k.slot, speed_name(k.speed));
+        printf("USB: gamepad %04x:%04x on %s: joystick %c%s (%s, slot %d, %s speed)\n", vid, pid, k.where, 'A' + slot,
+               slot >= 2 ? ", keys only (VMJOY)" : "", k.lay.dragonrise ? "SNES layout" : k.lay.hat.bit >= 0 && k.lay.x.bit < 0 ? "hat" : "X/Y", k.slot, speed_name(k.speed));
         return true;
     }
     if ((iface < 0 || !ep_addr) && !hub && un_probe(k, ki, desc, total, nconf, vid, pid)) return true;   // USB Ethernet?
@@ -3364,7 +3387,7 @@ extern "C" int usb_list(char* buf, int max, int verbose)
                 case MOUSE: o.add(", mouse"); break;
                 case HUB: o.add(", hub, %d ports", k.nports); break;
                 case MSD: o.add(", %s: %s", k.bsize == 2048 ? "CD/DVD drive" : "disk", k.model); break;
-                case JOY: if (k.lay.tablet) o.add(", tablet: the mouse"); else o.add(", gamepad: joystick %c", 'A' + k.pad); break;
+                case JOY: if (k.lay.tablet) o.add(", tablet: the mouse"); else o.add(", gamepad: joystick %c%s", 'A' + k.pad, k.pad >= 2 ? " (keys)" : ""); break;
                 case AUDIO: {
                     int ki = (int)(&k - kbds);
                     bool out = ua.dev == ki, mic = um.dev == ki;

@@ -694,16 +694,22 @@ dos.img.gz and place it in one piece, or it stops with "out of memory". Ctrl+Alt
   clones (0079:0011) by their own layout: D-pad, B = button 1, A = 2,
   Y = 3, X = 4. Games calibrate as with any analog stick. The game port
   has four buttons, so the rest (L, R, Select, Start ...) do nothing
-  until they're given keys. `VMJOY` (C:\VMDOS) is a screen for that:
-  press a pad button, then its key (Shift, Ctrl and Alt too; the button
-  again for none), S saves to C:\VMDOS\VMJOY.CFG, which AUTOEXEC.BAT's
-  `VMJOY /L` loads at boot. Any button 1-32 of either pad can have a key
-  (1-4 too: then it's a key, not a game port button); the SNES clones
-  number theirs B A Y X L R, Select 9, Start 10. `VMJOY A5=39 B10=1C`
-  sets keys from the command line (set-1 scancodes in hex, 1xx for
-  E0-prefixed ones, 0 none), `VMJOY /C` clears them; INT 2Fh AX=564Ah
-  (usb.cpp, `joy_api`) is its call. `joykeys=39,2A,01,1C` on the kernel
-  command line (vmdos.cfg) still sets buttons 5, 6, 9, 10 of both pads.
+  until they're given keys. A third and fourth pad (C, D) are keys only:
+  the port has two sticks, so they reach DOS as keyboard players, for
+  four-player games that take keys. `VMJOY` (C:\VMDOS) is a screen for
+  that: press a pad button or push a direction, then its key (Shift,
+  Ctrl and Alt too; the same again for none; Tab for the next pad's
+  page), S saves to C:\VMDOS\VMJOY.CFG, which AUTOEXEC.BAT's `VMJOY /L`
+  loads at boot. Any button 1-32 and the four directions (stick or
+  D-pad) of any pad can have a key; on A and B a button 1-4 with a key
+  is a key, not a game port button, and directions move the stick too.
+  The SNES clones number their buttons B A Y X L R, Select 9, Start 10.
+  Pads take A-D in the order they're found (a pad plugged back in takes
+  the first free one). `VMJOY A5=39 CUP=11` sets keys from the command
+  line (set-1 scancodes in hex, 1xx for E0-prefixed ones, 0 none),
+  `VMJOY /C` clears them; INT 2Fh AX=564Ah (usb.cpp, `joy_api`) is its
+  call. `joykeys=39,2A,01,1C` on the kernel command line (vmdos.cfg)
+  still sets buttons 5, 6, 9, 10 of A and B.
 - Mouse: PS/2 and USB mice behind an INT 33h driver in the monitor (no
   MOUSE.COM): position, buttons, ranges, mickeys, press/release counts and
   the program's event handler (0Ch/14h; for DOS extenders' programs too,
