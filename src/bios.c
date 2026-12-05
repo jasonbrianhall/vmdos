@@ -599,6 +599,7 @@ int bios_service(struct regs *r, int id, int via_stub)
             if (bios_restarted) { bios_restarted = 0; return BIOS_SWITCH; }   /* /BOOT: new registers, no IRET */
         }
         else if (AX(r) == 0x5647) hd_api(r);                    /* VMHD.SYS / VMHD.COM: likewise */
+        else if (AX(r) == 0x564A) joy_api(r);                   /* VMJOY.COM: likewise */
         else if (xms_hidden) ;                                  /* noxms: none here */
         else if (AX(r) == 0x4300) AL(r) = 0x80;                /* XMS driver installed */
         else if (AX(r) == 0x4310) { r->v86_es = BIOS_SEG; BX(r) = rd16(BIOS_LIN + 0x206); }

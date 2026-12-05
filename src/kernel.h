@@ -262,6 +262,7 @@ int joy_present(void);
 u8 joy_port_in(void);
 void joy_port_out(void);
 int joy_bios(struct regs *r);
+void joy_api(struct regs *r);                 /* INT 2Fh AX=564Ah: VMJOY.COM (usb.cpp) */
 
 /* ---- hd.c: VMHD, other disks' partitions as DOS drives ---- */
 void hd_api(struct regs *r);
