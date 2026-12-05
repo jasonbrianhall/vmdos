@@ -18,9 +18,11 @@
    gives up after 255 reads without a change), and a trapped IN can be
    slow (more so with vmdos itself in a virtual machine), so a timed
    stream would go by between reads and scramble the bits. The packet, bit 0 first (1 = pressed):
-     0 Start  1 Select  2 R2  3 Y  4 0  5 L2  6 A  7 B  8 X  9 0  10 L1
+     0 Select  1 Start  2 R2  3 Y  4 0  5 L2  6 A  7 B  8 X  9 0  10 L1
      11 R1  12 up  13 down  14 0  15 right  16 left  17 0  18-22 1  23 0
-   USB buttons 1-10 are A B X Y L1 R1 L2 R2 Select Start. Its axes aren't
+   USB buttons 1-10 are A B X Y L1 R1 L2 R2 Select Start. (Select first,
+   then Start: as ZSNES and GRiP-duino, which reads a real pad, have them;
+   Linux's grip.c names the two the other way round.) Its axes aren't
    driven (a digital pad), so the analog stick reads as not there. */
 #include "kernel.h"
 
@@ -60,7 +62,7 @@ int joy_grip_mode(int pad) { return pad >= 0 && pad <= 1 && pads[pad].grip; }
 static u32 grip_step;                     /* reads of the port so far */
 static u32 grip_packet(const struct pad *p)
 {
-    static const u8 at[10] = { 6, 7, 8, 3, 10, 11, 5, 2, 1, 0 };   /* USB button n+1's bit */
+    static const u8 at[10] = { 6, 7, 8, 3, 10, 11, 5, 2, 0, 1 };   /* USB button n+1's bit */
     u32 d = 0x7C0000;                                              /* framing: 0 11111 0 */
     for (int i = 0; i < 10; i++) if (p->btn >> i & 1) d |= 1u << at[i];
     if (p->y < 64) d |= 1u << 12;
@@ -105,10 +107,19 @@ static u8 port_buttons(void)
     return v;
 }
 
+/* An analog stick there (one whose axes are timed)? */
+static int analog(void)
+{
+    return (pads[0].on && !pads[0].grip) || (pads[1].on && !pads[1].grip);
+}
+
+/* The clock only when an axis is timed: pit_clock is six legacy port
+   accesses (a microsecond or two each on a modern PC), and a GrIP reader
+   (ZSNES: some 200 reads a frame per pad) has no axes to time. */
 u8 joy_port_in(void)
 {
     if (!joy_present()) return 0xFF;
-    u32 e = pit_clock() - shot;
+    u32 e = analog() ? pit_clock() - shot : 0;
     u8 v = port_buttons();
     u8 ax[4] = { pads[0].x, pads[0].y, pads[1].x, pads[1].y };
     for (int i = 0; i < 4; i++) {
@@ -118,7 +129,7 @@ u8 joy_port_in(void)
     return v;
 }
 
-void joy_port_out(void) { shot = pit_clock(); }
+void joy_port_out(void) { if (analog()) shot = pit_clock(); }
 
 /* INT 15h AH=84h: DX=0 buttons in AL bits 4-7 (as the port), DX=1 the
    positions in AX, BX (A) and CX, DX (B), 0-255. CF: no joystick. */
