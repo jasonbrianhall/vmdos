@@ -1174,7 +1174,7 @@ m_none_pad db 'none',0
 m_gameport db " (the game port's)",0
 m_gravis db " (the game port's: a Gravis GamePad Pro)",0
 m_dpad  db '(D-pad)',0
-gpp_names db '(A)',0,'(B)',0,'(X)',0,'(Y)',0,'(L1)',0,'(R1)',0,'(L2)',0,'(R2)',0
+gpp_names db '(yellow)',0,'(green)',0,'(red)',0,'(blue)',0,'(L1)',0,'(R1)',0,'(L2)',0,'(R2)',0
         db '(Select)',0,'(Start)',0
 m_g_on  db 'A Gravis GamePad Pro now (GrIP: all ten buttons, for games that know it).',0
 m_g_off db 'An analog stick now (four buttons).',0

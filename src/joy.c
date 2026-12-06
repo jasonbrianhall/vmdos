@@ -18,9 +18,13 @@
    gives up after 255 reads without a change), and a trapped IN can be
    slow (more so with vmdos itself in a virtual machine), so a timed
    stream would go by between reads and scramble the bits. The packet, bit 0 first (1 = pressed):
-     0 Select  1 Start  2 R2  3 Y  4 0  5 L2  6 A  7 B  8 X  9 0  10 L1
+     0 Select  1 Start  2 R2  3 blue  4 0  5 L2  6 green  7 yellow  8 red
+     9 0  10 L1
      11 R1  12 up  13 down  14 0  15 right  16 left  17 0  18-22 1  23 0
-   USB buttons 1-10 are A B X Y L1 R1 L2 R2 Select Start. (Select first,
+   The face buttons go by where they sit, as ZSNES's GamePad Pro defaults
+   have them (SNES A green, B yellow, X blue, Y red): USB buttons 1-4
+   (bottom, right, left, top; a DragonRise SNES pad's B A Y X) are yellow,
+   green, red, blue; 5-10 are L1 R1 L2 R2 Select Start. (Select first,
    then Start: as ZSNES and GRiP-duino, which reads a real pad, have them;
    Linux's grip.c names the two the other way round.) Its axes aren't
    driven (a digital pad), so the analog stick reads as not there. */
@@ -62,7 +66,7 @@ int joy_grip_mode(int pad) { return pad >= 0 && pad <= 1 && pads[pad].grip; }
 static u32 grip_step;                     /* reads of the port so far */
 static u32 grip_packet(const struct pad *p)
 {
-    static const u8 at[10] = { 6, 7, 8, 3, 10, 11, 5, 2, 0, 1 };   /* USB button n+1's bit */
+    static const u8 at[10] = { 7, 6, 8, 3, 10, 11, 5, 2, 0, 1 };   /* USB button n+1's bit */
     u32 d = 0x7C0000;                                              /* framing: 0 11111 0 */
     for (int i = 0; i < 10; i++) if (p->btn >> i & 1) d |= 1u << at[i];
     if (p->y < 64) d |= 1u << 12;
