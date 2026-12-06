@@ -536,66 +536,75 @@ static void kq_put(u8 v)
 /* ---------------- slowdown, like MoSlo ----------------
    Old games time themselves by the CPU. After each 1 ms timer tick the
    monitor waits, so the guest runs only a slice of every millisecond:
-   speed= on the command line (percent of full speed, to 0.01%: speed=5,
-   speed=0.3, speed=0.05), Ctrl+Shift+F11 slower and Ctrl+Shift+F12 faster,
-   or VMSPEED.COM (INT 2Fh AX=5653h; BX = permille, 0 to ask, AX = permille
-   back; with CX = 'HP', BX and AX in hundredths of a percent). */
-static const u16 speed_steps[] = { 1, 2, 3, 5, 7, 10, 15, 20, 30, 50, 70, 100, 150, 200, 300, 500, 700,
-                                   1000, 1500, 2000, 3000, 5000, 7000, 10000 };   /* hundredths of a percent */
+   speed= on the command line (percent of full speed, to 0.001%: speed=5,
+   speed=0.3, speed=0.05, speed=0.002), Ctrl+Shift+F11 slower and
+   Ctrl+Shift+F12 faster, or VMSPEED.COM (INT 2Fh AX=5653h; BX = permille,
+   0 to ask, AX = permille back; with CX = 'HP', BX and AX in hundredths of
+   a percent; with CX = 'TP', EBX and EAX in thousandths).
+   Below 0.01% a slice that thin is all switching overhead, so the guest
+   gets a 0.01% slice only every Nth tick and none in between (0.002%:
+   one tick in 5). */
+static const u32 speed_steps[] = { 1, 2, 5, 10, 20, 30, 50, 70, 100, 150, 200, 300, 500, 700,
+                                   1000, 1500, 2000, 3000, 5000, 7000, 10000, 15000, 20000,
+                                   30000, 50000, 70000 };   /* thousandths of a percent; then full */
 #define N_SPEED (sizeof speed_steps / sizeof speed_steps[0])
-#define SPEED_FULL 10000u
-static u32 speed_u = SPEED_FULL;             /* hundredths of a percent */
+#define SPEED_FULL 100000u
+#define SPEED_SLICE 10u                      /* below this, skip ticks instead of thinning the slice */
+static u32 speed_m = SPEED_FULL;             /* thousandths of a percent */
 
-static void speed_set(u32 u, const char *why)
+static void speed_set(u32 m, const char *why)
 {
-    if (u < 1) u = 1;
-    if (u > SPEED_FULL) u = SPEED_FULL;
-    speed_u = u;
-    u32 ip = u / 100, fr = u % 100;
-    kprintf("speed: %u.%u%u%% of full (%s)\n", ip, fr / 10, fr % 10, why);
+    if (m < 1) m = 1;
+    if (m > SPEED_FULL) m = SPEED_FULL;
+    speed_m = m;
+    u32 ip = m / 1000, fr = m % 1000;
+    kprintf("speed: %u.%u%u%u%% of full (%s)\n", ip, fr / 100, fr / 10 % 10, fr % 10, why);
     char msg[32] = "Speed ";
     int n = 6;
     if (ip >= 100) msg[n++] = '0' + ip / 100;
     if (ip >= 10) msg[n++] = '0' + ip / 10 % 10;
     msg[n++] = '0' + ip % 10;
     if (fr) {
+        char d[3] = { '0' + fr / 100, '0' + fr / 10 % 10, '0' + fr % 10 };
+        int nd = d[2] != '0' ? 3 : d[1] != '0' ? 2 : 1;
         msg[n++] = '.';
-        msg[n++] = '0' + fr / 10;
-        if (fr % 10) msg[n++] = '0' + fr % 10;
+        for (int i = 0; i < nd; i++) msg[n++] = d[i];
     }
     msg[n++] = '%'; msg[n] = 0;
     video_osd(msg);
 }
 
-/* INT 2Fh AX=5653h: BX = speed to set (0: just ask); AX = current. In
-   permille, or with fine set (CX = 'HP') in hundredths of a percent. */
-u32 speed_api(u32 v, int fine)
+/* INT 2Fh AX=5653h: v = speed to set (0: just ask); returns the current.
+   unit 0: permille, 1: hundredths of a percent ('HP'), 2: thousandths ('TP'). */
+u32 speed_api(u32 v, int unit)
 {
-    if (v) speed_set(fine ? v : v * 10, "VMSPEED");
-    if (fine) return speed_u;
-    return speed_u >= 10 ? speed_u / 10 : 1;
+    static const u32 mul[3] = { 100, 10, 1 };
+    if (unit < 0 || unit > 2) unit = 0;
+    if (v) speed_set(v * mul[unit], "VMSPEED");
+    u32 r = speed_m / mul[unit];
+    return r ? r : 1;
 }
 
 void speed_init(void)
 {
     char *p = strstr(cmdline, "speed=");
     if (!p) return;
-    u32 v = 0, frac = 0;
+    u32 v = 0, frac = 0, scale = 100;
     for (p += 6; *p >= '0' && *p <= '9'; p++) v = v * 10 + (*p - '0');
-    if (*p == '.' && p[1] >= '0' && p[1] <= '9') {
-        frac = (p[1] - '0') * 10;
-        if (p[2] >= '0' && p[2] <= '9') frac += p[2] - '0';
-    }
-    speed_set(v * 100 + frac, "command line");
+    if (*p == '.')
+        for (p++; *p >= '0' && *p <= '9' && scale; p++, scale /= 10) frac += (*p - '0') * scale;
+    speed_set(v * 1000 + frac, "command line");
 }
 
 static void speed_step(int dir)
 {
     unsigned i = 0;
-    while (i < N_SPEED - 1 && speed_steps[i] < speed_u) i++;    /* nearest step at or above */
-    if (dir > 0 && speed_steps[i] == speed_u && i < N_SPEED - 1) i++;
-    else if (dir < 0 && i > 0) i--;
-    speed_set(speed_steps[i], dir > 0 ? "faster" : "slower");
+    if (speed_m >= SPEED_FULL) i = N_SPEED;                      /* full: one past the table */
+    else while (i < N_SPEED - 1 && speed_steps[i] < speed_m) i++; /* nearest step at or above */
+    if (dir > 0) {
+        if (i < N_SPEED && speed_steps[i] == speed_m) i++;
+    } else if (i > 0) i--;
+    speed_set(i >= N_SPEED ? SPEED_FULL : speed_steps[i], dir > 0 ? "faster" : "slower");
 }
 
 /* The TSC, for waits finer than the PIT's 0.84 us: at 0.1% the guest's
@@ -630,30 +639,74 @@ static void tsc_measure(void)                /* interrupts off, just after a tic
     kprintf("speed: TSC %u kHz\n", (u32)((u64)tsc_per_k * (PIT_HZ / 1000) >> 10));
 }
 
+/* tsc_per_k from one half-tick measurement can be off by a percent, and
+   over a whole tick that error is the guest's: ~10 us a millisecond, a
+   floor of ~1% that no lower setting gets under. So it's refined as the
+   throttle runs, over ~110 ms between two (TSC, PIT) readings: a PIT
+   clock's error in 131072 of them. A TSC that changes speed is followed. */
+static u64 cal_tsc;
+static u32 cal_pit;
+static int cal_set;
+
+static void tsc_refine(u64 t, u32 p)
+{
+    if (!cal_set) { cal_tsc = t; cal_pit = p; cal_set = 1; return; }
+    u32 n = p - cal_pit;
+    if (n < 131072) return;
+    u64 d64 = t - cal_tsc;
+    cal_tsc = t; cal_pit = p;
+    if (n > 4 * 131072 || d64 >> 32) return;   /* a long gap (full speed meanwhile): start over */
+    u32 d = (u32)d64;                          /* no 64-bit division: no libgcc */
+    u32 k = d / n * 1024 + d % n * 1024 / n;
+    if (k) tsc_per_k = k;
+}
+
 /* Called at the very end of a timer tick that interrupted the guest. The
    guest gets its share of every 1 ms tick, at the end of it: the monitor
    waits (interrupts on, so keyboard and sound go on) until that share
    before the next tick, then lets it run until the tick takes it back.
    So even at 0.01% it runs a little every millisecond, not in bursts:
-   a millisecond of a modern CPU is seconds of an 8088's work. */
+   a millisecond of a modern CPU is seconds of an 8088's work. Below
+   0.01% the monitor keeps the CPU through whole ticks (they come in
+   during the wait and do their work as usual) and gives the guest a
+   0.01% slice only at the end of every Nth: whatever the guest gets
+   beyond its slice each time is divided by N too. */
 void speed_throttle(void)
 {
-    if (speed_u >= SPEED_FULL) return;
+    if (speed_m >= SPEED_FULL) return;
     if (!tsc_state) tsc_measure();
+    u32 share = speed_m;                     /* the slice, thousandths of a percent */
+    if (speed_m < SPEED_SLICE) {
+        u32 every = (SPEED_SLICE + speed_m / 2) / speed_m;
+        share = SPEED_SLICE;
+        if (every > 1) {                     /* sit out every - 1 whole ticks */
+            u32 until = ticks + every - 1;
+            sti();
+            while ((int32_t)(ticks - until) < 0) __asm__ volatile("pause");
+            __asm__ volatile("cli");
+        }
+    }
     u32 next = (ticks + 1) * PIT_PER_TICK;   /* the next tick, on pit_clock's scale */
     u64 t0 = tsc_state > 0 ? rdtsc64() : 0;
     u32 now = pit_clock();
+    if (tsc_state > 0) tsc_refine(t0, now);
     int32_t left = (int32_t)(next - now);    /* PIT clocks to the next tick */
-    if (left <= 0 || left > (int32_t)PIT_PER_TICK) return;   /* already late: the tick's own work took it */
+    if (left > (int32_t)PIT_PER_TICK) return;
+    /* The tick's own work ran past the next tick (USB, video, a disk): don't
+       hand the guest the whole of the following one, throttle against it
+       instead (the pending tick comes in during the wait). Twice at most. */
+    int late = 0;
+    while (left <= 0 && late < 2) { left += PIT_PER_TICK; next += PIT_PER_TICK; late++; }
+    if (left <= 0) return;
     sti();
     if (tsc_state > 0) {
         u32 tick = (u32)((u64)tsc_per_k * PIT_PER_TICK >> 10);
-        u32 run = tick / SPEED_FULL * speed_u + tick % SPEED_FULL * speed_u / SPEED_FULL;   /* the guest's share, in TSC counts */
+        u32 run = tick / 1000 * share / 100;     /* the guest's share, in TSC counts (no 64-bit division: no libgcc) */
         u32 gap = (u32)((u64)(u32)left * tsc_per_k >> 10);
         u64 end = t0 + gap - (run < gap ? run : gap);
         while (rdtsc64() < end) __asm__ volatile("pause");
     } else {
-        u32 target = next - PIT_PER_TICK * speed_u / SPEED_FULL;
+        u32 target = next - PIT_PER_TICK * share / SPEED_FULL;
         while ((int32_t)(pit_clock() - target) < 0) __asm__ volatile("pause");
     }
     __asm__ volatile("cli");

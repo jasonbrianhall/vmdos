@@ -491,6 +491,15 @@ Slowdown for games that time themselves by the CPU (as MoSlo does):
 `VMSPEED` alone shows it), Ctrl+Shift+F11 / Ctrl+Shift+F12 step it slower /
 faster while a program runs (shown at the top right), and `speed=N` on the
 kernel command line sets it from boot (`KARGS="speed=2"` for the ISO).
+Down to 0.001%: below 0.01% the guest gets a 0.01% slice only every Nth
+1 ms tick (`VMSPEED 0.002`: one tick in 5), since a thinner slice would be
+all switching overhead. A tick whose own work (USB, video, disk) runs past
+the next one no longer hands the guest that whole next millisecond.
+The TSC rate the slice is timed by is refined every ~110 ms against the
+PIT: one half-tick measurement could be off by a percent, which over a
+tick was ~10 us of free running a millisecond, a floor under every setting.
+Below 0.01% the monitor keeps the CPU through the skipped ticks instead of
+returning to DOS for nothing, so any leftover is divided by N as well.
 
 Serial ports: by default COM1 carries vmdos's log and DOS gets every other
 UART (COM2 stays DOS's COM2; COM1 is left out of the BIOS data area).
