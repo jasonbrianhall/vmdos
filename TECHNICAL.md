@@ -517,7 +517,18 @@ Sound output: when vmdos finds more than one (speakers/headphones, HDMI or
 DisplayPort, a second card, AC'97, a Sound Blaster, the PC speaker),
 Ctrl+Shift+F2 switches to the next one; the new one is shown at the top right.
 Ctrl+Shift+F3 / Ctrl+Shift+F4 turn the volume down / up 10% and
-Ctrl+Shift+F5 mutes and unmutes.
+Ctrl+Shift+F5 mutes and unmutes. `VMVOLUME 40` sets it from DOS (in
+AUTOEXEC.BAT: every boot; `VMVOLUME MUTE`, `VMVOLUME ON`, `VMVOLUME`
+alone shows it), as does `volume=40` on the command line. VMVOLUME
+calls INT 2Fh AX=5642h BX=6: CX = volume 0-100 (FFFFh keeps it), DX = 1
+mute, 0 sound on (FFFFh keeps it); AX = the volume, CX = 1 if muted.
+
+Headphones: HD Audio plays through every analog output at once, so vmdos
+turns the speakers off while a headphone jack says something is plugged
+in, and back on when it's pulled out (checked every 500 ms; the log says
+"HDA: headphones plugged in: speakers off"), as Linux's auto-mute does.
+Some laptops' codecs do that themselves (Dells), others don't (Lenovos).
+`automute=off` leaves the speakers on.
 
 C:\README.TXT lists the shortcuts, vmdos's DOS commands and the main boot
 options (`dos/README.TXT`).

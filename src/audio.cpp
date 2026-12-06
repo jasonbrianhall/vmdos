@@ -635,6 +635,41 @@ static void hda_gpio(int cad, int fg) {
     printf(", %02x driven high (amplifier on)\n", bits);
 }
 
+// Auto-mute, as Linux's (snd_hda_gen "Auto-Mute Mode"): every analog
+// output plays at once, and many laptops (Lenovos) don't silence their
+// speakers themselves when headphones go in; others (Dells) do it in the
+// codec. So: while a headphone jack says something is plugged in (presence
+// detect), the speaker pins' outputs are off; back on when it comes out.
+// Looked at every 500 ms from the sound path, as the mic jacks are
+// (mic_src). automute=off: never.
+struct AmPin { uint8_t cad, nid, ctl, trig; };
+static AmPin am_spk[8], am_hp[8];
+static int am_nspk, am_nhp;
+static int am_state = -1;                             // -1 not yet looked, 0 out, 1 in
+static uint32_t am_checked;
+static bool am_off;
+extern "C" volatile uint32_t ticks;                   // milliseconds (cpu.c)
+static void am_add(AmPin* list, int& n, int cad, int nid, int ctl, uint32_t pcaps) {
+    if (n >= 8) return;
+    list[n].cad = (uint8_t)cad; list[n].nid = (uint8_t)nid; list[n].ctl = (uint8_t)ctl;
+    list[n].trig = (pcaps >> 1) & 1;                  // presence detect wants a trigger first
+    n++;
+}
+static void am_poll() {
+    if (am_off || driver != AUDIO_HDA || hda_mode != HDA_ANALOG || !am_nspk || !am_nhp) return;
+    if (am_state >= 0 && ticks - am_checked < 500) return;
+    am_checked = ticks;
+    int in = 0;
+    for (int i = 0; i < am_nhp; i++) {
+        if (am_hp[i].trig) verb(am_hp[i].cad, am_hp[i].nid, 0x709, 0);
+        if (verb(am_hp[i].cad, am_hp[i].nid, 0xF09, 0) & (1u << 31)) in = 1;
+    }
+    if (in == am_state) return;
+    am_state = in;
+    for (int i = 0; i < am_nspk; i++) verb(am_spk[i].cad, am_spk[i].nid, 0x707, in ? 0 : am_spk[i].ctl);
+    printf("HDA: headphones %s: speakers %s\n", in ? "plugged in" : "out", in ? "off" : "on");
+}
+
 static bool hda_setup_codec(int cad, uint8_t stream_tag, uint16_t fmt) {
     uint32_t sub = param(cad, 0, 0x04);
     int fg_start = (sub >> 16) & 0xFF, fg_count = sub & 0xFF;
@@ -723,7 +758,14 @@ static bool hda_setup_codec(int cad, uint8_t stream_tag, uint16_t fmt) {
                 int dac = route_to_dac(cad, n, 0);
                 if (dac < 0) continue;
                 // Headphone amp only where the pin has one (pin caps bit 3).
-                verb(cad, n, 0x707, dev == 0x2 && (pcaps & (1 << 3)) ? 0xC0 : 0x40);   // out enable
+                int ctl = dev == 0x2 && (pcaps & (1 << 3)) ? 0xC0 : 0x40;
+                verb(cad, n, 0x707, ctl);                                // out enable
+                if (hda_mode == HDA_ANALOG && !relax) {                  // for auto-mute
+                    int conn = cfg >> 30;
+                    if (dev == 0x1) am_add(am_spk, am_nspk, cad, n, ctl, pcaps);
+                    else if (dev == 0x2 && conn != 2 && (pcaps & (1 << 2)) && !((cfg >> 8) & 1))   // a jack that can tell
+                        am_add(am_hp, am_nhp, cad, n, ctl, pcaps);
+                }
                 if (pcaps & (1 << 16)) verb(cad, n, 0x70C, (verb(cad, n, 0xF0C, 0) & 0xFF) | 0x02);   // EAPD on
                 verb4(cad, dac, 0x2, fmt);                               // converter format
                 verb(cad, dac, 0x706, stream_tag << 4);                  // stream tag, channel 0
@@ -959,6 +1001,7 @@ static bool hda_try(const PciDevice& d, bool digital) {
     hda_mode = digital ? HDA_DIGITAL : HDA_ANALOG;
     cap_cad = -1; cap_on = false; cap_in = -1; nins = 0;
     cap_dev = d;
+    am_nspk = am_nhp = 0; am_state = -1;
     bool routed = false;
     for (int cad = 0; cad < 15 && !(digital && routed); cad++)
         if (codecs & (1 << cad)) routed |= hda_setup_codec(cad, tag, fmt);
@@ -1042,7 +1085,6 @@ static int mic_choice = -1;                            // -1 auto, else a MicSrc
 static int mic_cur = -1;                               // the one in use (cap_read is its)
 static uint32_t mic_usb_gen;
 static int usb_gain = 256;                             // USB mic: VMSB BOOST, 1/256ths
-extern "C" volatile uint32_t ticks;                    // milliseconds (cpu.c)
 static uint32_t in_checked;                            // when the jacks were last looked at
 static bool hda_mic_ok() { return cap_on && driver == AUDIO_HDA && cap_in >= 0; }
 static bool usb_mic_ok() {
@@ -1589,6 +1631,18 @@ AudioDriver audio_init(const char* cmdline) {
             if (v >= 5 && v <= 200) latency_ms = v;
         }
 
+    // automute=off: speakers stay on with headphones plugged in (see am_poll).
+    am_off = strstr(cmdline, "automute=off") != nullptr;
+
+    // volume=N (0..100 %): the volume to start at, as VMVOLUME N or
+    // Ctrl+Shift+F3/F4 would set it.
+    for (const char* p = cmdline; p && *p; p++)
+        if (!strncmp(p, "volume=", 7) && (p == cmdline || p[-1] == ' ')) {
+            int v = 0;
+            for (const char* q = p + 7; *q >= '0' && *q <= '9'; q++) v = v * 10 + (*q - '0');
+            audio_set_volume(v);
+        }
+
     // mic=usb|hda|off: the microphone to record from (VMMIC changes it).
     for (const char* p = cmdline; p && *p; p++)
         if (!strncmp(p, "mic=", 4))
@@ -1713,6 +1767,7 @@ int audio_frames_wanted(int nominal) {
     if (driver == AUDIO_USB) usb_audio_pump();
     log_gaps();
     if (driver == AUDIO_NONE || nominal <= 0) return nominal;
+    am_poll();
     if (driver == AUDIO_SB) return sb_frames_wanted(nominal, &underruns);
     uint32_t play = audio_play_pos();
     uint32_t ahead = (write_pos + RING_FRAMES - play) % RING_FRAMES;

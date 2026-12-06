@@ -340,6 +340,15 @@ static void do_int(struct regs *r, int n, u16 ip0)
         } else if (BX(r) == 5) {        /* VMMIC: use mic CX (0 none, n as listed, FFFF auto); AX = 1 ok */
             extern int audio_mic_choose(int c);
             AX(r) = (u16)audio_mic_choose((short)CX(r));
+        } else if (BX(r) == 6) {        /* VMVOLUME: CX volume 0-100 (FFFF: keep), DX 1 mute, 0 not */
+            extern int audio_vol(void);                                   /* (FFFF: keep); AX = volume, */
+            extern int audio_is_muted(void);                              /* CX = muted */
+            extern void audio_vol_set(int v);
+            extern void audio_mute_set(int m);
+            if (CX(r) != 0xFFFF) audio_vol_set(CX(r) > 100 ? 100 : CX(r));
+            if (DX(r) != 0xFFFF) audio_mute_set(DX(r) != 0);
+            AX(r) = (u16)audio_vol();
+            CX(r) = (u16)audio_is_muted();
         } else AX(r) = (u16)sound_sb_api(BX(r));
         BX(r) = 0x564D;
         return;

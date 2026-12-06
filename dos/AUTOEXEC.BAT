@@ -27,6 +27,9 @@ REM read-only, /RW to write): VMDOSNET L: LX1
 REM Mouse driver (CuteMouse): some games need it (Warcraft II), most don't,
 REM since vmdos has a mouse built in. Not needed? Put REM in front of the LH line.
 LH C:\VMDOS\CTMOUSE.COM
+REM Volume (100% otherwise; Ctrl+Shift+F3/F4 change it as you go): take
+REM the REM off and give yours.
+REM C:\VMDOS\VMVOLUME 40 >NUL
 REM Gamepad buttons as keys: VMJOY maps them and saves C:\VMDOS\VMJOY.CFG,
 REM which this loads (nothing happens if there is none).
 C:\VMDOS\VMJOY /L

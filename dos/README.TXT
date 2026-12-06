@@ -44,6 +44,8 @@ DOS COMMANDS (in C:\VMDOS, on the PATH)
                           (VMRES 80x50, VMRES 132x43, VMRES 25 goes back;
                           VMRES 1024x768 fills that resolution: 128x48)
   VMSPEED [percent]     Show or set the speed (VMSPEED 2, VMSPEED 0.05, VMSPEED 100)
+  VMVOLUME [percent]    Show or set the volume (VMVOLUME 40; VMVOLUME MUTE,
+                          VMVOLUME ON). In AUTOEXEC.BAT it's set every boot
   DMESG                 vmdos's log (DMESG > LOG.TXT, DMESG | MORE)
   DMESG /K              Make C:\VMDOS\VMDOS.LOG: vmdos saves its log there
                           when it stops, or on Ctrl+Shift+S in the log
@@ -143,6 +145,8 @@ BOOT OPTIONS
     diskcache=MB          C: cache (0 turns it off)
     wcache=MB             C: write-back cache (default 4, 0: write through)
     usb=off  ide=off  ehci=off  c=ram
+    volume=N              start at N% volume (as VMVOLUME N)
+    automute=off          laptop speakers stay on with headphones plugged in
   Gamepads
     gravis=A       Joystick A a Gravis GamePad Pro (GrIP: all ten buttons
                    in games that support it); gravis=AB for B too. VMJOY's
