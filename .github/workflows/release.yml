@@ -68,7 +68,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential gcc-multilib g++-multilib nasm python3 \
-            mtools dosfstools gnu-efi xz-utils grub-common grub-pc-bin grub-efi-amd64-bin syslinux-common \
+            mtools dosfstools zip gnu-efi xz-utils grub-common grub-pc-bin grub-efi-amd64-bin syslinux-common \
             bison upx-ucl   # bash and the Unix tools (DJGPP): bc's grammar, compression
 
       # bash and the Unix tools are built from source into deps/ (with the DJGPP
@@ -104,6 +104,7 @@ jobs:
       - name: Package
         run: |
           mkdir -p out
+          tools/mkupdate.sh esp.img out/vmdos-update.zip   # the files, to update a stick in place
           mv esp.img out/vmdos-usb.img
           xz -T0 -6 out/vmdos-usb.img
           cp vmdos.efi out/
@@ -117,6 +118,7 @@ jobs:
           fi
           MTOOLS_SKIP_CHECK=1 mdir -b -i esp.img@@1M ::/boot/vmdos.elf   # the legacy BIOS boot path a 486 uses
           head -c 440 esp.img | grep -aq GRUB || { echo 'no GRUB boot code in the MBR'; exit 1; }
+          tools/mkupdate.sh esp.img out/vmdos-update-486.zip
           mv esp.img out/vmdos-usb-486.img
           xz -T0 -6 out/vmdos-usb-486.img
           (cd out && sha256sum * > SHA256SUMS)
@@ -153,6 +155,14 @@ jobs:
           from any computer, and ISO files (e.g. to C:\\ISOS) for \`VMCD D: C:\\ISOS\\GAME.ISO\`.
 
           Your own boot-menu entries go in /boot/grub/custom.cfg on the stick (both modes).
+
+          **Already have a vmdos stick? Update it without losing anything:** unzip **vmdos-update.zip**
+          (vmdos-update-486.zip for the 486 image) onto the root of the stick (C:\\) and let it
+          overwrite. It holds vmdos, FreeDOS and the tools, but not the files you edit
+          (AUTOEXEC.BAT, FDCONFIG.SYS, KDOSEXEC.BAT, VMDOS\\NET\\VMTCP.CFG, _VIMRC,
+          /boot/grub/custom.cfg), so your settings, games and other files stay as they are.
+          Changes in the new release's own copies of those files are not applied; compare them with
+          a fresh image if something new needs them.
 
           vmdos.efi alone: for an existing EFI system partition (see the README).
 
