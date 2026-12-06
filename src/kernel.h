@@ -261,6 +261,10 @@ void joy_set(int pad, int on, int x, int y, int buttons);
 int joy_present(void);
 void joy_grip(int pad, int on);                /* joystick A/B a Gravis GamePad Pro (GrIP) */
 int joy_grip_mode(int pad);
+void joy_counted(int on);                     /* axes time out by reads (joyaxes=count) */
+int joy_counted_mode(void);
+void joy_log_port(u16 port);                  /* joylog: which of 200h-207h */
+void joy_log(int on);                         /* joylog: how games read 201h, to dmesg */
 u8 joy_port_in(void);
 void joy_port_out(void);
 int joy_bios(struct regs *r);

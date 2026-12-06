@@ -475,6 +475,8 @@ static bool hid_parse(const volatile uint8_t* d, int n, PadLayout& L) {
 // (INT 2Fh AX=564Ah, joy_api below) and saves them to reload at boot.
 // gravis=A (or AB) makes joystick A (and B) a Gravis GamePad Pro in GrIP
 // mode (joy.c): buttons 1-10 all reach games that know it, not just 1-4.
+// joyaxes=count times the game port's axes by reads instead of by the
+// clock (joy.c), for games that count their own loop (Need for Speed SE).
 enum { NPAD = 4, NBTN = 32, NKEY = NBTN + 4 };   // 32-35: up, down, left, right
 static uint16_t padmap[NPAD][NKEY];
 static uint64_t padheld[NPAD];             // what has its key down now
@@ -485,6 +487,9 @@ static void pad_keys_option(const char* cmdline) {
     if (const char* g = cmdline ? strstr(cmdline, "gravis=") : nullptr)
         for (g += 7; *g > ' ' && *g != ','; g++)
             if ((*g | 32) == 'a' || (*g | 32) == 'b') joy_grip((*g | 32) - 'a', 1);
+    if (const char* a = cmdline ? strstr(cmdline, "joyaxes=") : nullptr)
+        joy_counted((a[8] | 32) == 'c');
+    if (cmdline && strstr(cmdline, "joylog")) joy_log(1);
     const char* o = cmdline ? strstr(cmdline, "joykeys=") : nullptr;
     if (!o) return;
     o += 8;
@@ -536,6 +541,8 @@ static void pad_buttons(int pad, int x, int y, uint32_t raw, int count) {
 //  BL=5  AX = the pads there are (4: A-D; A and B the game port's)
 //  BL=6  CL = 0: an analog stick, 1: a Gravis GamePad Pro (GrIP), FFh: ask;
 //        AX = 4700h + the mode ('G' in AH: there is a GrIP mode; A and B only)
+//  BL=7  CL = 0: axes timed by the clock, 1: counted by reads, FFh: ask;
+//        AX = 4300h + the mode ('C' in AH: there is a counted mode)
 extern "C" void joy_api(struct regs* r) {
     int fn = BL(r), pad = (r->ebx >> 8 & 0xFF) & (NPAD - 1), b = CL(r);
     if (b >= NKEY) b = NKEY - 1;
@@ -563,6 +570,10 @@ extern "C" void joy_api(struct regs* r) {
         if (pad >= 2) { AX(r) = 0; break; }                 // C, D: keys only
         if (CL(r) != 0xFF) joy_grip(pad, CL(r) != 0);
         AX(r) = (uint16_t)(0x4700 | joy_grip_mode(pad));
+        break;
+    case 7:
+        if (CL(r) != 0xFF) joy_counted(CL(r) != 0);
+        AX(r) = (uint16_t)(0x4300 | joy_counted_mode());
         break;
     default: AX(r) = 1;
     }

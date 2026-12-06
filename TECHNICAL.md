@@ -721,6 +721,17 @@ dos.img.gz and place it in one piece, or it stops with "out of memory". Ctrl+Alt
   `VMJOY /C` clears them; INT 2Fh AX=564Ah (usb.cpp, `joy_api`) is its
   call. `joykeys=39,2A,01,1C` on the kernel command line (vmdos.cfg)
   still sets buttons 5, 6, 9, 10 of A and B.
+- Counted axes: `VMJOY AXES=COUNT` (or `joyaxes=count` on the command
+  line) makes each axis bit of port 201h fall after a number of reads
+  that grows with the stick's position (24-1124, a read as a real
+  port's microsecond) instead of after a time,
+  as DOSBox's `timed=false`. Games that time the one-shots by counting
+  their own loop (Need for Speed SE) otherwise get a count that depends
+  on what a trapped IN costs at the moment, so a stick calibrated in a
+  menu reads as left and up in the race. `VMJOY AXES=TIME` goes back to
+  the timed default, which games that time the pulse by a clock need.
+  `joylog` on the command line logs (DMESG) once a second how a game
+  reads the port: reads per write, when stick A's X fell.
 - Gravis GamePad Pro: joystick A or B can instead be a GamePad Pro in
   GrIP mode, so games with Gravis support (and Gravis's own GrIP drivers)
   get all ten buttons and the D-pad, digitally, instead of an analog stick

@@ -16,6 +16,10 @@
 ;   VMJOY GRAVIS=AB       joysticks A and B Gravis GamePad Pros (GrIP: all
 ;                         ten buttons reach games that know it; A: only A,
 ;                         -: neither). The file keeps it too.
+;   VMJOY AXES=COUNT      the game port's axes time out by reads of the
+;                         port, not by the clock, for games that count
+;                         their own loop (Need for Speed SE drifts left);
+;                         AXES=TIME: back to the default. Not saved.
 ;   VMJOY /C              no keys for anything
 ;   VMJOY file            the mapping screen, saving to another file
 ;
@@ -24,7 +28,8 @@
 ; BL=0 AX = buttons (0: no pad), DX:CX pressed, SI directions; BL=1 CL
 ; (0-31 button, 32-35 up down left right) presses key DX; BL=2 AX = CL's
 ; key; BL=3 CL=1 no keys while mapping; BL=4 clear all; BL=6 CL=0/1 analog
-; or GrIP, FFh ask (AX = 4700h + mode; A, B). BX = 'VM' on return.
+; or GrIP, FFh ask (AX = 4700h + mode; A, B); BL=7 CL=0/1 axes timed or
+; counted, FFh ask (AX = 4300h + mode). BX = 'VM' on return.
         org 100h
 
 start:  cld
@@ -50,6 +55,8 @@ start:  cld
         call find_eq                    ; A5=39?
         jc .file
         call check_vm
+        call parse_axes                 ; AXES=COUNT? (CF: not that)
+        jnc .set
         call parse_gravis               ; GRAVIS=AB? (CF: not that)
         jnc .set
         call parse_map                  ; SI past it; CF bad
@@ -221,6 +228,44 @@ parse_gravis:
         shr cl, 1
         mov bh, 1
         call grip_set
+        clc
+        ret
+
+; AXES=COUNT / AXES=TIME at SI: the game port's axes counted by reads or
+; timed. SI past it. CF: not AXES= (SI as it was) or neither word.
+parse_axes:
+        push si
+        mov di, s_axes
+.c:     mov al, [di]
+        or al, al
+        jz .val
+        mov ah, [si]
+        or ax, 2020h                    ; either case ('=' stays '=')
+        cmp ah, al
+        jne .no
+        inc si
+        inc di
+        jmp .c
+.no:    pop si
+        stc
+        ret
+.val:   mov al, [si]
+        or al, 20h
+        mov cl, 1
+        cmp al, 'c'                     ; COUNT
+        je .set
+        dec cl
+        cmp al, 't'                     ; TIME
+        jne .no
+.set:   pop ax                          ; (the old SI)
+.skip:  lodsb
+        cmp al, ' '
+        ja .skip
+        dec si
+        push si
+        mov bl, 7
+        call api
+        pop si
         clc
         ret
 
@@ -1202,12 +1247,15 @@ m_usage db 'VMJOY: gamepad buttons and directions as keys (pads C, D: keys only)
         db '                       set-1 scancode in hex (0: none)', 13, 10
         db '  VMJOY GRAVIS=AB      joysticks A, B Gravis GamePad Pros (all ten buttons;', 13, 10
         db '                       GRAVIS=- neither)', 13, 10
+        db '  VMJOY AXES=COUNT     axes timed by reads, for games that drift (NFS SE);', 13, 10
+        db '                       AXES=TIME the default', 13, 10
         db '  VMJOY /C             no keys for anything', 13, 10, '$'
 m_novm  db 'VMJOY: not running under vmdos (or an older one)', 13, 10, '$'
 m_noload db "VMJOY: can't read that file", 13, 10, '$'
 m_small db 'VMJOY: needs a screen of 80x25 or more', 13, 10, '$'
 s_head  db '; VMJOY: gamepad buttons as keys (VMJOY /L loads this)', 13, 10, 0
 s_gravis db 'GRAVIS=', 0
+s_axes  db 'AXES=', 0
 
 cfgname db 'C:\VMDOS\VMJOY.CFG', 0
         times 80 db 0

@@ -935,7 +935,8 @@ static u8 in8(u16 port)
         if (kb && ix == 0x35) return (u8)(b64 >> 8);
         outb(0x70, ix); return inb(0x71); }
     case 0x92: return a20_on ? 2 : 0;
-    case 0x201: return joy_port_in();                    /* game port (joy.c) */
+    case 0x200: case 0x201: case 0x202: case 0x203:      /* game port (joy.c): 200h-207h, as cards decode it */
+    case 0x204: case 0x205: case 0x206: case 0x207: joy_log_port(port); return joy_port_in();
     }
     u8 v;
     if (serial_port(port, 0, &v)) return v;             /* serial=dos: the real UART (serial.c) */
@@ -965,7 +966,8 @@ static void out8(u16 port, u8 v)
     case 0x71: return;                          /* the real CMOS stays untouched */
     case 0x92: guest_a20((v & 2) != 0); return;
     case 0x80: case 0xED: return;               /* POST / delay ports */
-    case 0x201: joy_port_out(); return;
+    case 0x200: case 0x201: case 0x202: case 0x203:
+    case 0x204: case 0x205: case 0x206: case 0x207: joy_log_port(port); joy_port_out(); return;
     }
     if (serial_port(port, 1, &v)) return;
     if (sound_port(port, 1, &v)) return;

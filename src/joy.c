@@ -27,7 +27,20 @@
    green, red, blue; 5-10 are L1 R1 L2 R2 Select Start. (Select first,
    then Start: as ZSNES and GRiP-duino, which reads a real pad, have them;
    Linux's grip.c names the two the other way round.) Its axes aren't
-   driven (a digital pad), so the analog stick reads as not there. */
+   driven (a digital pad), so the analog stick reads as not there.
+
+   Counted axes (joyaxes=count on the command line, VMJOY AXES=COUNT): an
+   axis bit falls after a number of reads of the port that grows with the
+   position, not after a time (DOSBox's timed=false). Some games (Need for
+   Speed SE) time the one-shots by counting their own loop: here each IN
+   is trapped, so the count is the pulse over the cost of a trap, and that
+   cost changes with the load (sound, video, USB). Calibrated in a quiet
+   menu, the stick then reads as left and up in the race. Counted, the
+   game sees the same number for the same position whatever a read costs;
+   games that read the port now and then and time it by a clock want the
+   timed default. The card answers at 200h-207h, as real ones (they
+   decode only the low three address bits). joylog on the command line logs (dmesg) how a game
+   reads the port, once a second. */
 #include "kernel.h"
 
 static struct pad {
@@ -37,6 +50,10 @@ static struct pad {
     int grip;                             /* a Gravis GamePad Pro in GrIP mode */
 } pads[2];
 static u32 shot;                          /* pit_clock() of the last write to 201h */
+static u64 shot_tsc;                      /* tsc_read() then (with a TSC) */
+static u32 tsc_us;                        /* TSC ticks a microsecond, 0: time by the PIT */
+static int counted;                       /* axes time out by reads, not time */
+static u32 reads;                         /* reads of 201h since that write (counted) */
 
 void joy_set(int pad, int on, int x, int y, int buttons)
 {
@@ -84,8 +101,60 @@ static u8 grip_lines(const struct pad *p, u32 n)
     return (u8)(clk | dat << 1);
 }
 
-/* An axis' one-shot: about 24 us + up to 1.1 ms (a 100 kOhm stick), in PIT clocks. */
-static u32 shot_len(u8 v) { return (24 + (u32)v * 1100 / 255) * 1193 / 1000; }
+/* An axis' one-shot: about 24 us + up to 1.1 ms (a 100 kOhm stick). */
+static u32 shot_us(u8 v) { return 24 + (u32)v * 1100 / 255; }
+static u32 shot_len(u8 v) { return shot_us(v) * 1193 / 1000; }   /* in PIT clocks */
+
+/* Timed by the TSC where there is one: reading the PIT is six port
+   accesses, each an exit to the host when vmdos itself runs in a VM
+   (QEMU: some 20 us a read of 201h in all), and a game that counts its
+   loop then sees a center of 30 where a real port gives some 575. */
+static void tsc_init(void)
+{
+    static int done;
+    if (done) return;
+    done = 1;
+    u32 k = tsc_khz();
+    tsc_us = k >= 1000 ? k / 1000 : 0;
+}
+
+/* An axis' one-shot in reads (counted): a read as a real ISA IN, about a
+   microsecond, so the same 24..1124 a game written for a real port counts
+   in its loop (a smaller range reads as noise to some: NFS SE). */
+static u32 count_len(u8 v) { return 24 + (u32)v * 1100 / 255; }
+
+/* joylog on the command line: once a second while a game uses the
+   joystick, how: writes and reads of the port (and which of 200h-207h),
+   BIOS calls (INT 15h AH=84h, and the positions they gave), reads per
+   write and when stick A's X fell, in reads and in us. */
+static int jlog;
+static u32 jl_reads, jl_xreads, jl_xtime, jl_last;
+static u32 jl_nw, jl_nr, jl_nb, jl_bx, jl_by;
+static u8 jl_ports;                       /* bit n: port 200h+n used */
+void joy_log(int on) { jlog = !!on; }
+static void jl_flush(void)
+{
+    u32 now = pit_clock();
+    if (now - jl_last < PIT_HZ) return;
+    jl_last = now;
+    if (!jl_nw && !jl_nr && !jl_nb) return;
+    kprintf("joystick: %u writes, %u reads (ports %02x), %u BIOS calls (last %u,%u); "
+            "%u reads/write, A X fell after %u reads, %u us; x=%u y=%u, %s%s\n",
+            jl_nw, jl_nr, jl_ports, jl_nb, jl_bx, jl_by, jl_reads, jl_xreads, jl_xtime * 1000 / 1193,
+            pads[0].x, pads[0].y, counted ? "counted" : "timed", tsc_us ? " (TSC)" : " (PIT)");
+    jl_nw = jl_nr = jl_nb = 0; jl_ports = 0;
+}
+void joy_log_port(u16 port) { if (jlog) jl_ports |= (u8)(1 << (port & 7)); }
+
+void joy_counted(int on)
+{
+    if (counted == !!on) return;
+    counted = !!on;
+    reads = 0;
+    kprintf("joystick: axes %s\n", on ? "counted by reads" : "timed");
+}
+
+int joy_counted_mode(void) { return counted; }
 
 /* The four buttons as the port has them (bits 4-7, 1 = pressed here). */
 static u8 buttons(void)
@@ -123,17 +192,40 @@ static int analog(void)
 u8 joy_port_in(void)
 {
     if (!joy_present()) return 0xFF;
-    u32 e = analog() ? pit_clock() - shot : 0;
+    int an = analog();
+    u32 e = 0;
+    u64 te = 0;
+    if (an && (!counted || jlog)) {
+        if (tsc_us) { te = tsc_read() - shot_tsc; e = te >> 32 ? 0xFFFFFFFFu : (u32)te / tsc_us * 1193 / 1000; }
+        else e = pit_clock() - shot;
+    }
+    if (an && reads < 0xFFFF) reads++;
     u8 v = port_buttons();
     u8 ax[4] = { pads[0].x, pads[0].y, pads[1].x, pads[1].y };
     for (int i = 0; i < 4; i++) {
         int on = pads[i / 2].on && !pads[i / 2].grip;
-        if (!on || e < shot_len(ax[i])) v |= (u8)(1 << i);      /* still running (or no stick: forever) */
+        int run = counted ? reads <= count_len(ax[i])
+                : tsc_us ? te < (u64)shot_us(ax[i]) * tsc_us : e < shot_len(ax[i]);
+        if (!on || run) v |= (u8)(1 << i);                      /* still running (or no stick: forever) */
+    }
+    if (jlog) {
+        if (an && pads[0].on && !pads[0].grip && !(v & 1) && !jl_xreads) { jl_xreads = reads; jl_xtime = e; }
+        jl_nr++;
+        jl_flush();
     }
     return v;
 }
 
-void joy_port_out(void) { if (analog()) shot = pit_clock(); }
+void joy_port_out(void)
+{
+    tsc_init();
+    if (jlog && !analog()) { jl_nw++; jl_flush(); }
+    if (!analog()) return;
+    if (jlog) { jl_nw++; jl_reads = reads; jl_flush(); jl_xreads = 0; }
+    reads = 0;
+    if (tsc_us) shot_tsc = tsc_read();
+    else shot = pit_clock();
+}
 
 /* INT 15h AH=84h: DX=0 buttons in AL bits 4-7 (as the port), DX=1 the
    positions in AX, BX (A) and CX, DX (B), 0-255. CF: no joystick. */
@@ -145,6 +237,8 @@ int joy_bios(struct regs *r)
     else if (DX(r) == 1) {
         AX(r) = a ? pads[0].x : 0; BX(r) = a ? pads[0].y : 0;
         CX(r) = b ? pads[1].x : 0; DX(r) = b ? pads[1].y : 0;
+        if (jlog) { jl_bx = AX(r); jl_by = BX(r); }
     } else return 0;
+    if (jlog) { jl_nb++; jl_flush(); }
     return 1;
 }
