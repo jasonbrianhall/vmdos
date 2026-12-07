@@ -53,7 +53,7 @@ FreeDOS's kernel and FreeCOM run **unmodified**. So do your games.
 - **USB gamepads become the PC game port**, with spare buttons mappable to keys, or a **Gravis GamePad Pro** (GrIP) for all ten buttons.
 - **CD images (ISO and CUE/BIN with CD audio tracks)**, floppy images, and **booter games** that start from
   their own disk. Swap discs mid-game with the media console.
-- **Too fast?** `VMSPEED 5` or `Ctrl+Shift+F11` slows the machine down, as MoSlo does.
+- **Too fast?** `VMSPEED 5` or `Ctrl+Shift+F11` slows the machine down, as MoSlo does, and **DOSBox** is built in for the stubborn ones.
 
 **🖥️ Runs on real, modern hardware**
 - Boots from **UEFI or legacy BIOS**, from a **USB stick**, SATA, IDE, NVMe or virtio. It's one image for both.

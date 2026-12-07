@@ -1,0 +1,27 @@
+DOSBOX.EXE: DOSBox (SVN r4194) for MS-DOS, for games that time themselves by
+the CPU (The Oregon Trail, ...) and run too fast natively under vmdos:
+DOSBox's cycles= pins the speed. On C: only, in its own folder C:\VMDOS\DOSBOX
+(with this file as README.TXT and DOSBox's licence); DOSBOX.BAT in C:\VMDOS,
+on the PATH, starts it. The boot floppy has no room for it.
+
+It is the v20261207a release of github.com/jasonbrianhall/dosbox4vmdos
+(commit e9db82d; DOSBox GPL v2, COPYING here; source in that repository),
+built with DJGPP on SDL3's DOS port through an SDL 1.2 shim, with CWSDPMI's
+stub in front: it uses vmdos's DPMI host. Prebuilt, unmodified.
+SHA-256 5391e21aa79d62dc194f0fcfd45cccd4b2eb1935f594c3336e8ef4c05ae40f89.
+
+  DOSBOX                then, at DOSBox's Z:\ prompt:
+    MOUNT C C:/GAMES
+    C:
+    CD OREGON
+    OREGON
+
+Set cycles= in DOSBOX.CNF (written next to DOSBOX.EXE, in C:\VMDOS\DOSBOX,
+on the first run), or Ctrl+F11 / Ctrl+F12 while it runs; the new speed shows
+in the top-right corner. core=dynamic works. Fullscreen by default.
+
+VMSPEED (vmdos's own slowdown) needs no emulator and suits most games; DOSBox
+is for the ones that still misbehave.
+
+Left out on DOS: OpenGL/overlay output, screenshots/capture, IPX and modem,
+host CD-ROM drives (CD images work), MP3/OGG CD-audio tracks, the debugger.
