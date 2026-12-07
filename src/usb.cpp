@@ -336,6 +336,22 @@ static void emit_usage(uint8_t usage, bool down) {
     for (auto& k : keymap) if (k.usage == usage) { emit(k.code, down); return; }
 }
 
+// Typematic repeat. A PS/2 keyboard repeats a held key itself; a USB one
+// only reports what is down, so the host repeats it: the last key pressed,
+// after REP_DELAY ms, every REP_RATE ms (a PC's 500 ms / 30 a second),
+// as make codes alone, as a PS/2 keyboard sends them. A release (of that
+// key or another) stops it, as on PS/2. Run from usb_poll.
+#define REP_DELAY 500
+#define REP_RATE 33
+static const void* rep_kbd;                  // the keyboard holding it
+static uint8_t rep_usage;                    // 0: nothing repeating
+static uint32_t rep_next;                    // ticks (ms) of the next repeat
+static void rep_poll() {
+    if (!rep_usage || (int32_t)(ticks - rep_next) < 0) return;
+    emit_usage(rep_usage, true);
+    rep_next = ticks + REP_RATE;
+}
+
 static void handle_report(Keyboard& k, const volatile uint8_t* r) {
     if (k.mouse) {                                         // buttons, dx, dy (boot protocol)
         // Most mice add the wheel as a 4th byte even in the boot protocol;
@@ -358,14 +374,22 @@ static void handle_report(Keyboard& k, const volatile uint8_t* r) {
         if (!u) continue;
         bool still = false;
         for (int j = 2; j < 8; j++) still |= cur[j] == u;
-        if (!still) emit_usage(u, false);
+        if (!still) {
+            emit_usage(u, false);
+            if (rep_kbd == &k) rep_usage = 0;
+        }
     }
     for (int i = 2; i < 8; i++) {                          // presses
         uint8_t u = cur[i];
         if (!u) continue;
         bool was = false;
         for (int j = 2; j < 8; j++) was |= k.prev[j] == u;
-        if (!was) emit_usage(u, true);
+        if (!was) {
+            emit_usage(u, true);
+            if (u != 0x39 && u != 0x53 && u != 0x47) {    // not Caps/Num/Scroll Lock
+                rep_kbd = &k; rep_usage = u; rep_next = ticks + REP_DELAY;
+            }
+        }
     }
     memcpy(k.prev, cur, 8);
 }
@@ -3212,6 +3236,7 @@ void usb_poll() {
                 if (d & (1u << p)) hub_port_change(h, p);
         }
     }
+    rep_poll();
     in_poll = 0;
 }
 
