@@ -372,6 +372,15 @@ C_ONLY_MAP   += third_party/flt/FLT.EXE=VMDOS/NET/FLT.EXE
 C_ONLY_DEPS  += third_party/flt/CHIRP.EXE
 C_ONLY_MAP   += third_party/flt/CHIRP.EXE=VMDOS/CHIRP.EXE
 
+# DOSBox (DJGPP, for CPU-timed games) in its own folder, C:\VMDOS\DOSBOX;
+# DOSBOX.BAT (C:\VMDOS, on the PATH) starts it: third_party/dosbox/README.vmdos
+C_ONLY_DEPS  += third_party/dosbox/bin/DOSBOX.EXE third_party/dosbox/bin/DOSBOX.BAT \
+                third_party/dosbox/README.vmdos third_party/dosbox/COPYING
+C_ONLY_MAP   += third_party/dosbox/bin/DOSBOX.BAT=VMDOS/DOSBOX.BAT \
+                third_party/dosbox/bin/DOSBOX.EXE=VMDOS/DOSBOX/DOSBOX.EXE \
+                third_party/dosbox/README.vmdos=VMDOS/DOSBOX/README.TXT \
+                third_party/dosbox/COPYING=VMDOS/DOSBOX/COPYING.TXT
+
 # WGET (DJGPP, mbedTLS, ssh's socket layer: tools/build-wget.sh) in C:\VMDOS\NET
 # when it's been built, with the certificate authorities it checks https against
 WGET_EXE     := $(wildcard third_party/wget/bin/WGET.EXE)
