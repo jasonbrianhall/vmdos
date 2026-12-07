@@ -129,7 +129,7 @@ DOS utilities: EDIT (vmdos's own text editor, long names included), VIM
 `$(...)`, subshells and scripts on DOS, which has no fork; on C: only) with the Unix
 tools in C:\BIN (ls, cp, mv, rm, mkdir, cat, grep, sed, find, xargs, sort, tar and 70 more:
 suckless sbase; and awk: GNU awk 5.4; last on DOS's PATH, first on bash's), BASIC (Felix BASIC, a QBasic-style BASIC with
-graphics and sound, in C:\VMDOS\BASIC; on C: only), MORE,
+graphics and sound, in C:\VMDOS\BASIC; on C: only), DOSBOX (DOSBox for CPU-timed games, in C:\VMDOS\DOSBOX; on C: only), MORE,
 LESS, FIND, SORT, TREE, ATTRIB, XCOPY, MOVE, DELTREE, SUBST, LABEL, MEM, FORMAT, FDISK,
 CHOICE, ZIP and UNZIP, MKEYB (keyboard layouts: `MKEYB GR`) and NANSI.SYS (ANSI escape codes; a line in
 FDCONFIG.SYS to take the `;` off). WHICH is built into FreeCOM.
@@ -138,7 +138,7 @@ names (quoted, spaces and all, where DOSLFN is loaded; 8.3 names otherwise),
 a progress bar for the whole copy (current file, total, speed, time left;
 `/NP` turns it off), `/EXCLUDE:list.txt` and Ctrl-C that removes the half-written
 file: `ZCOPY "C:\My Games" D:\BACKUP /S /E /I`.
-`third_party/dosutils/README.vmdos`, `third_party/vim/README.vmdos`, `third_party/bash/README.vmdos`, `third_party/sbase/README.vmdos`, `third_party/gawk/README.vmdos`, `third_party/gzip/README.vmdos`, `third_party/bzip2/README.vmdos`, `third_party/xz/README.vmdos` and `third_party/felixbasic/README.vmdos` say where each comes from.
+`third_party/dosutils/README.vmdos`, `third_party/vim/README.vmdos`, `third_party/bash/README.vmdos`, `third_party/sbase/README.vmdos`, `third_party/gawk/README.vmdos`, `third_party/gzip/README.vmdos`, `third_party/bzip2/README.vmdos`, `third_party/xz/README.vmdos` `third_party/felixbasic/README.vmdos` and `third_party/dosbox/README.vmdos` say where each comes from.
 
 AUTOEXEC.BAT loads DOSLFN, which gives DOS long file names (the INT 21h 71xxh API that FreeCOM's
 `DIR /LFN`, DJGPP programs and file managers use) on FAT drives and CDs; an
@@ -498,6 +498,8 @@ the next one no longer hands the guest that whole next millisecond.
 The TSC rate the slice is timed by is refined every ~110 ms against the
 PIT: one half-tick measurement could be off by a percent, which over a
 tick was ~10 us of free running a millisecond, a floor under every setting.
+A game VMSPEED can't tame can run in DOSBox instead (`DOSBOX`, on C: only;
+`cycles=` in C:\VMDOS\DOSBOX\DOSBOX.CNF pins its speed): `third_party/dosbox/README.vmdos`.
 Below 0.01% the monitor keeps the CPU through the skipped ticks instead of
 returning to DOS for nothing, so any leftover is divided by N as well.
 
@@ -1393,6 +1395,7 @@ with Linux's own structures; not yet on a real Hyper-V host.
 | `third_party/bzip2/` | bzip2 1.0.8 (DJGPP, bzip2's BSD-style license) for C:\BIN as BZIP2, BUNZIP2 and BZCAT, unmodified, with binary stdin and stdout and the fchmod and utime that fail on DOS in `dos/` (built from sourceware's source by make, into `deps/`: `tools/build-bzip2.sh`; notes in its README.vmdos) |
 | `third_party/xz/` | XZ Utils 5.8.4 (DJGPP, 0BSD) for C:\BIN as XZ, UNXZ and XZCAT, unmodified, with xz's own DJGPP build and a futimes in `dos/` for file times (built from Tukaani's source by make, into `deps/`: `tools/build-xz.sh`; notes in its README.vmdos) |
 | `third_party/felixbasic/` | Felix BASIC (DJGPP build of felixterminal's wopr/wopr_basic, MIT; CWSDPMI built in for VMHV) and BASIC.BAT (prebuilt, unmodified; notes in its README.vmdos; `tools/build-felixbasic.sh`) |
+| `third_party/dosbox/` | DOSBox r4194 for DOS (github.com/jasonbrianhall/dosbox4vmdos release v20261207a, GPL v2; CWSDPMI stub) and DOSBOX.BAT (prebuilt, unmodified; in C:\VMDOS\DOSBOX, C: only; notes in its README.vmdos) |
 | `third_party/doslfn/` | DOSLFN by Henrik Haftmann and Jason Hood (prebuilt, unmodified, freeware with source): long file names on FAT drives and CDs |
 | `tools/mkdisk.py` | builds dos.img (MBR + FAT16/FAT32 + boot sector + files) |
 
