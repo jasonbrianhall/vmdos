@@ -312,7 +312,7 @@ extern "C" void remote_tick(void)
         }
     }
     if (!port) return;
-    int a = tcp9p_accept();
+    int a = tcp9p_accept((u16)port);
     if (a >= 0) {
         if (sess >= 0) {
             static const char busy[] = "vmdos: another remote session has the prompt.\r\n";

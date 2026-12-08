@@ -21,8 +21,8 @@ bool tcp9p_send(int c, const u8* p, u32 n);   // queue bytes (false: no room, or
 bool tcp9p_pump(int c);                       // poll, take, send; false: the connection is gone
 u8* tcp9p_data(int c, u32* have);             // what has come in, in order
 void tcp9p_consume(int c, u32 n);
-void tcp9p_listen(u16 port);                  // IPv4, DOS's address: connections from tcp9p_accept
-int tcp9p_accept();                           // a new connection to it, or -1
+void tcp9p_listen(u16 port);                  // IPv4, DOS's address: connections from tcp9p_accept(port)
+int tcp9p_accept(u16 port);                   // a new connection to that port, or -1
 bool tcp9p_service(int c);                    // take and send, without polling the card; false: gone
 void tcp9p_peer(int c, u8* ip4);
 u32 tcp9p_unacked(int c);
@@ -35,6 +35,6 @@ void tcp9p_tick();
 void net_poll();                              // the card polled now (frames to enqueue / tcp9p_rx)
 void net_keep_rx(bool on);                    // the card keeps receiving (and the queue doesn't hold it up)
 
-// INT 2Fh AX=564Eh BL=13-18: connections and DNS for DOS programs (SSH.EXE)
+// INT 2Fh AX=564Eh BL=13-21: connections, DNS and listening for DOS programs (SSH.EXE, DOSBox)
 struct regs;
 void sock_api(struct regs* r, int fn);

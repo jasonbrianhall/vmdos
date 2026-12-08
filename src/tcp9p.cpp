@@ -19,10 +19,11 @@
 // solicitations for our addresses are answered here, since nothing in DOS
 // may be listening.
 //
-// One port can also be listened on (tcp9p_listen: the remote prompt,
-// remote.cpp), IPv4: a SYN to DOS's address there opens a connection
-// (SYN_RCVD, then OPEN once our SYN-ACK is acknowledged) that
-// tcp9p_accept hands over; ARP for DOS's address is answered meanwhile.
+// Ports can also be listened on, IPv4 (tcp9p_listen: the remote prompt,
+// remote.cpp; sock_api BL=19-21: DOS programs, as DOSBox's serial nullmodem
+// and modem): a SYN to DOS's address there opens a connection (SYN_RCVD,
+// then OPEN once our SYN-ACK is acknowledged) that tcp9p_accept hands over
+// for that port; ARP for DOS's address is answered meanwhile.
 #include "net.hpp"
 #include "tcp9p.hpp"
 
@@ -57,7 +58,17 @@ u16 rxq_len[RXQ];
 int rxq_head, rxq_n;
 u32 dropped;
 int logging = -1;
-u16 listen_port;                               // tcp9p_listen's, 0: none
+// The ports listened on: the remote prompt's (api false), DOS programs' (api)
+const int NLISTEN = 4;
+struct Listener { u16 port; bool api; u8 my4[4]; u32 api_seen; };   // my4: 0 = DOS's as net.cpp saw it
+Listener listeners[NLISTEN];
+int nlisten;
+Listener* listener_of(u16 port)
+{
+    for (auto& l : listeners) if (l.port && l.port == port) return &l;
+    return 0;
+}
+void listen_drop(Listener& l);
 
 bool dos_addr(u8* ip4)                         // DOS's IPv4 address, as net.cpp saw it go by
 {
@@ -245,7 +256,11 @@ void neighbors(const u8* f, unsigned len)
         for (auto& k : conns) if (k.state != CLOSED && k.c.family == 4 && !memcmp(f + 38, k.c.my4, 4)) my = k.c.my4;
         if (!my && udp_cfg && !memcmp(f + 38, udp_cfg->my4, 4) && !zero(udp_cfg->my4, 4)) my = udp_cfg->my4;
         static u8 dos4[4];
-        if (!my && listen_port && dos_addr(dos4) && !memcmp(f + 38, dos4, 4)) my = dos4;   // listening: DOS's address
+        if (!my && nlisten) {                  // listening: DOS's address (or the one a program gave)
+            for (auto& l : listeners)
+                if (l.port && !zero(l.my4, 4) && !memcmp(f + 38, l.my4, 4)) my = l.my4;
+            if (!my && dos_addr(dos4) && !memcmp(f + 38, dos4, 4)) my = dos4;
+        }
         if (!my) return;
         memcpy(o, f + 6, 6); memcpy(o + 6, me, 6);
         memcpy(o + 12, f + 12, 8);
@@ -415,16 +430,16 @@ void segment_in(Conn& k, const u8* t, unsigned tl)
     }
 }
 
-// A SYN (no ACK) to the listened port, IPv4: the TCP header in *tcp.
+// A SYN (no ACK) to a listened port, IPv4: the TCP header in *tcp.
 bool listen_syn(const u8* f, unsigned len, const u8** tcp, unsigned* tlen)
 {
-    if (!listen_port || len < 14 + 40 || f[12] != 0x08 || f[13] != 0x00) return false;
+    if (!nlisten || len < 14 + 40 || f[12] != 0x08 || f[13] != 0x00) return false;
     const u8* ip = f + 14;
     if ((ip[0] >> 4) != 4 || ip[9] != 6 || (ip[6] & 0x3F) || ip[7]) return false;
     unsigned ihl = (ip[0] & 15) * 4u, tot = (unsigned)((ip[2] << 8) | ip[3]);
     if (tot > len - 14 || tot < ihl + 20) return false;
     const u8* t = ip + ihl;
-    if ((u16)((t[2] << 8) | t[3]) != listen_port || (t[13] & (F_SYN | F_ACK | F_RST)) != F_SYN) return false;
+    if (!listener_of((u16)((t[2] << 8) | t[3])) || (t[13] & (F_SYN | F_ACK | F_RST)) != F_SYN) return false;
     *tcp = t; *tlen = tot - ihl;
     return true;
 }
@@ -435,6 +450,7 @@ int conn_alloc();
 void passive_open(const u8* f, const u8* t, unsigned tl)
 {
     const u8* ip = f + 14;
+    u16 listen_port = (u16)((t[2] << 8) | t[3]);
     for (auto& k : conns)                      // its SYN again, before our SYN-ACK got there
         if (k.state == SYN_RCVD && !memcmp(k.c.server, ip + 12, 4) && k.c.port == (u16)((t[0] << 8) | t[1])) {
             segment(k, F_SYN | F_ACK, k.iss, 0, 0);
@@ -609,6 +625,11 @@ void tcp9p_tick()                              // net.cpp, the timer: neighbors,
             conns[i].api = false;
             tcp9p_close(i);
         }
+    for (auto& l : listeners)                  // likewise a port it listened on
+        if (l.port && l.api && (u32)(ticks - l.api_seen) > 60000) {
+            tlog("tcp: port %u left listening by a DOS program: closed\n", l.port);
+            listen_drop(l);
+        }
     if (!nactive) return;
     for (auto& k : conns) if (k.state == OPEN && k.need_ack) segment(k, F_ACK, k.snd_nxt, 0, 0);
     for (auto& k : conns) if (k.state == SYN_RCVD) output(k);
@@ -655,21 +676,50 @@ static int tcp9p_start(const Tcp9pCfg& cfg)
     return i;
 }
 
-// Listen on port (IPv4, DOS's address): new connections come from tcp9p_accept.
-void tcp9p_listen(u16 port)
+namespace {
+// Listen on port: 0 done, 1 taken (by the other kind, or every slot used), 2 no memory
+int listen_add(u16 port, bool api, const u8* my4)
 {
     if (!rxq) rxq = (u8*)phys_try_alloc(RXQ * net::FRAME_MAX);
-    if (!rxq || listen_port) return;
-    listen_port = port;
-    nactive++;                                 // frames to tcp9p_rx from now on
-    net_keep_rx(true);
+    if (!rxq) return 2;
+    if (!port) return 1;
+    if (Listener* l = listener_of(port)) {
+        if (l->api != api) return 1;
+        if (my4) memcpy(l->my4, my4, 4);
+        l->api_seen = ticks;
+        return 0;
+    }
+    for (auto& l : listeners)
+        if (!l.port) {
+            l.port = port; l.api = api; l.api_seen = ticks;
+            if (my4) memcpy(l.my4, my4, 4); else memset(l.my4, 0, 4);
+            if (!nlisten++) { nactive++; net_keep_rx(true); }   // frames to tcp9p_rx from now on
+            return 0;
+        }
+    return 1;
 }
 
-// A connection opened by a SYN to the listened port, once: its number, or -1.
-int tcp9p_accept()
+void listen_drop(Listener& l)
+{
+    for (int i = 0; i < NCONN; i++)            // connections nobody took: gone
+        if (conns[i].passive && conns[i].c.local_port == l.port && !conns[i].api &&
+            (conns[i].accept_pending || conns[i].state == SYN_RCVD)) {
+            conns[i].accept_pending = false;
+            tcp9p_close(i);
+        }
+    l.port = 0;
+    if (!--nlisten && !--nactive) net_keep_rx(false);
+}
+}
+
+// Listen on port (IPv4, DOS's address): new connections come from tcp9p_accept.
+void tcp9p_listen(u16 port) { listen_add(port, false, 0); }
+
+// A connection opened by a SYN to port, once: its number, or -1.
+int tcp9p_accept(u16 port)
 {
     for (int i = 0; i < NCONN; i++)
-        if (conns[i].accept_pending) { conns[i].accept_pending = false; return i; }
+        if (conns[i].accept_pending && conns[i].c.local_port == port) { conns[i].accept_pending = false; return i; }
     return -1;
 }
 
@@ -886,6 +936,14 @@ u16 local_port_pick()
 //  18  one UDP question and answer (DNS): ES:DI -> SockUdp: AX = 0 and
 //      CX = the answer's length (in data), 1 no answer in time, 2 the next
 //      hop didn't answer
+//  19  listen on TCP port CX (IPv4), at the address ES:DI (4 bytes; 0.0.0.0:
+//      DOS's, as vmdos saw DHCP give it): AX = 0, 1 the port is the remote
+//      prompt's or no slot is free, 2 no memory. Ask again (or BL=20) at
+//      least once a minute, or it's closed as left behind.
+//  20  accept on port CX: AX = a handle for BL=14-17 (open), FFFFh none yet;
+//      the caller's IPv4 address into ES:DI (4 bytes), its port in DX
+//  21  stop listening on port CX (FFFFh: every one a DOS program listens on);
+//      connections not yet accepted are closed
 struct __attribute__((packed)) SockUdp {
     Tcp9pCfg c;
     u16 len, timeout_ms;
@@ -924,9 +982,35 @@ static void sock_call(struct regs* r, int fn)
         AX(r) = (u16)i;
         return;
     }
+    if (fn == 19) {
+        AX(r) = (u16)listen_add(CX(r), true, gptr(LIN(r->v86_es, DI(r))));
+        return;
+    }
+    if (fn == 20) {
+        Listener* l = listener_of(CX(r));
+        AX(r) = 0xFFFF;
+        if (!l || !l->api) return;
+        l->api_seen = ticks;
+        net_poll(); process(); tick_poll();
+        int i = tcp9p_accept(CX(r));
+        if (i < 0) return;
+        conns[i].api = true;
+        conns[i].api_seen = ticks;
+        memcpy(gptr(LIN(r->v86_es, DI(r))), conns[i].c.server, 4);   // the caller
+        DX(r) = conns[i].c.port;
+        AX(r) = (u16)i;
+        return;
+    }
+    if (fn == 21) {
+        for (auto& l : listeners)
+            if (l.port && l.api && (CX(r) == 0xFFFF || l.port == CX(r))) listen_drop(l);
+        AX(r) = 0;
+        return;
+    }
     unsigned h = DX(r);
     if (fn == 14 && h == 0xFFFF) {
         for (int i = 0; i < NCONN; i++) if (conns[i].api) { conns[i].api = false; tcp9p_close(i); }
+        for (auto& l : listeners) if (l.port && l.api) listen_drop(l);
         AX(r) = 0;
         return;
     }

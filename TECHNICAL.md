@@ -983,6 +983,16 @@ mTCP's own FTP, TELNET, etc. work with it too.
 VMIPXBOX sets up IPXNET, DOSBox's IPX over UDP (port 213), which vmdos then
 runs itself underneath DOS (`src/ipxnet.cpp`): load VMIPX and play, and this
 PC's games reach the DOSBox players; the LAN's IPX machines are bridged too.
+DOSBox (C:\VMDOS\DOSBOX) uses the same network: its IPX goes out on VMIPX,
+so load VMIPX (STARTNET does) and VMIPXBOX before DOSBOX and its games are on
+this IPXNET too. Its serial ports work as on a desktop DOSBox: after
+STARTNET, `serial1=modem listenport:2323` in DOSBOX.CNF is a modem that
+dials `ATDT host:port` and answers calls to port 2323 (a terminal program in
+DOSBox then works as a telnet client and BBS), and `serial1=nullmodem`
+(`server:host port:N`, or listening on port:N) links two DOSBoxes; both run on
+vmdos's own TCP (below; INT 2Fh AX=564Eh BL=19-21 listen for it). Port 23 is
+fine here, unless `remote=23` has it. `serial1=directserial realport:COM2`
+is the PC's own UART (the COM ports vmdos gives DOS: `serial=dos` for COM1).
 In CONNECT mode vmdos checks the link every 5 s and registers again if the
 server stops answering (it restarted, a NAT mapping changed). It logs nothing
 unless the kernel command line has `ipxlog`, which logs its events and
@@ -1362,7 +1372,7 @@ with Linux's own structures; not yet on a real Hyper-V host.
 | `src/net.cpp`, `src/net.hpp`, `src/ne2k.c` | network: the receive queue, the card in use, the INT 2Fh interface for VMPKT; the emulated NE2000 |
 | `net/`, `third_party/mtcp/` | TCP/IP for DOS (VMTCP, DHCP, PING, NSLOOKUP) with IPv6, and VMIPXBOX, on mTCP (GPL-3.0-or-later); prebuilt in `net/bin` |
 | `src/lx9p.c` | A 9P2000.L server in vmdos over its own copy of lwext4 (`build/lx9p.o`, only `lx9p_*` global): Linux file systems as VMDOSNET shares under FreeDOS (`VMDOSNET L: LX1`), fs9p's third transport |
-| `src/fs9p.cpp`, `src/tcp9p.cpp`, `net/vmdosnet/` | 9P folders as DOS drives: virtio-9p and TCP transports, DOS redirector, long-name API, caches; VMDOSNET.EXE (on mTCP); tcp9p's connections and DNS for DOS programs too (INT 2Fh AX=564Eh BL=13-18: SSH) |
+| `src/fs9p.cpp`, `src/tcp9p.cpp`, `net/vmdosnet/` | 9P folders as DOS drives: virtio-9p and TCP transports, DOS redirector, long-name API, caches; VMDOSNET.EXE (on mTCP); tcp9p's connections and DNS for DOS programs too (INT 2Fh AX=564Eh BL=13-18: SSH; BL=19-21: listening, for DOSBox's modem and nullmodem) |
 | `src/ipxnet.cpp` | IPXNET: DOSBox's IPX over UDP (server or client), run under DOS; set up by VMIPXBOX |
 | `src/nic_*.cpp` | network card drivers: e1000/e1000e/ICH-PCH, igb, igc, RTL8139, r8169 (RTL8111/8125/8169), tg3 (Broadcom), alx and atl1c (Atheros/Killer), virtio-net, DEC 21140 Tulip, NE2000 (RTL8029), Hyper-V netvsc, USB (CDC-ECM, CDC-NCM and RNDIS: the protocols in `src/usb.cpp`, their framing in `src/usbnet_frame.h`, tested by `tests/usbnet`) |
 | `src/disk.c`, `src/blk.h`, `src/blk_*.c(pp)`, `src/fat.c` | drive C: (a SATA / IDE / virtio / NVMe / Hyper-V / USB partition or RAM disk), the disk drivers (AHCI, IDE, virtio-blk, NVMe, Hyper-V storvsc, USB), FAT reader |

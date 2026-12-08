@@ -56,6 +56,7 @@
 //  11  DHCP renewal (dhcpc.cpp): DOS's lease from ES:DI, kept renewed; or stop
 //  12  DHCP renewal status into ES:DI
 //  13-18  TCP connections and DNS for DOS programs (tcp9p.cpp, sock_api)
+//  19-21  listening on TCP ports for DOS programs (likewise)
 #include "net.hpp"
 #include "tcp9p.hpp"
 
@@ -540,7 +541,7 @@ extern "C" void net_api(struct regs* r)
     case 11: case 12:
         dhcpc_api(r, fn);
         return;
-    case 13: case 14: case 15: case 16: case 17: case 18:
+    case 13: case 14: case 15: case 16: case 17: case 18: case 19: case 20: case 21:
         sock_api(r, fn);
         return;
     case 7: {
