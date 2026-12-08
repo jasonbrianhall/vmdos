@@ -702,6 +702,15 @@ dos.img.gz and place it in one piece, or it stops with "out of memory". Ctrl+Alt
 
 - FreeDOS 1.x kernel and FreeCOM to the `C:\>` prompt: GRUB on BIOS or UEFI,
   or `vmdos.efi` straight from the UEFI firmware.
+- VME (virtual-8086 mode extensions, any Pentium or later): the CPU does
+  DOS's CLI, STI, PUSHF, POPF and IRET itself on a virtual interrupt flag,
+  and INTs vmdos doesn't look at go straight to the guest's vector table,
+  instead of each one trapping to the monitor. A DOS call through FreeDOS
+  traps about a quarter as often (from 13 traps to 3 for the simplest, from
+  about 560 to 65 for a DJGPP `stat()`), for real-mode programs and DPMI
+  programs' DOS calls alike. `novme` on the command line turns it off (the
+  log says `VME: on` or why not). QEMU without KVM has no VME, so there
+  everything traps as before.
 - BIOS: INT 10h (text modes, mode 13h, DAC/palette), 11h, 12h, 13h (CHS and
   LBA), 15h (A20, wait, config), 16h, 1Ah (RTC time/date), keyboard IRQ.
 - USB controllers: xHCI (USB 3), EHCI (USB 2), UHCI (USB 1.1, the
@@ -1357,7 +1366,7 @@ with Linux's own structures; not yet on a real Hyper-V host.
 |---|---|
 | `src/boot.S` | Multiboot header, entry, interrupt stubs, entry into v86 |
 | `src/cpu.c` | kmain, memory, paging, GDT/TSS/IDT, real PIC/PIT |
-| `src/v86.c` | the monitor: #GP decoding, INT/IRET/PUSHF/POPF/CLI/STI, I/O, IRQ delivery |
+| `src/v86.c` | the monitor: #GP decoding, INT/IRET/PUSHF/POPF/CLI/STI (VME: VIF/VIP kept in step), I/O, IRQ delivery |
 | `src/vdev.c` | virtual PIC, PIT, keyboard controller, A20, CMOS |
 | `src/bios.c`, `src/bios.asm` | BIOS data area, IVT, services; F000h stub segment |
 | `src/video.c` | VGA state, INT 10h, framebuffer renderer |

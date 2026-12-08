@@ -521,6 +521,7 @@ static void tables_init(void)
     tss.esp0 = (u32)(uintptr_t)v86_stack_top;
     tss.iomap = offsetof(struct tss, iobitmap);
     memset(tss.iobitmap, 0xFF, sizeof tss.iobitmap);   /* trap every port */
+    memset(tss.intredir, 0xFF, sizeof tss.intredir);   /* with VME: every INT n traps (vme_redirect) */
     gdt[3] = (limit & 0xFFFF) | ((u64)(base & 0xFFFFFF) << 16) | ((u64)0x89 << 40) |
              ((u64)((limit >> 16) & 0xF) << 48) | ((u64)(base >> 24) << 56);
     reload_gdt();
@@ -531,6 +532,32 @@ static void tables_init(void)
     idt[FAST_TIMER_VEC] = gate((u32)(uintptr_t)isr_fast_timer);
     idt[0x3F] = gate((u32)(uintptr_t)ap_spurious_isr);
     idt_load();
+}
+
+/* VME (CR4 bit 0, CPUID.1:EDX bit 1): in virtual-8086 mode the CPU does
+   CLI, STI, PUSHF, POPF and IRET (16-bit) itself on EFLAGS.VIF instead of
+   trapping each one to the monitor, and an INT n whose bit is clear in the
+   TSS's redirection bitmap goes straight to the guest's IVT. A DOS call
+   through FreeDOS is mostly those instructions: about 13 traps for the
+   simplest, dozens for a FindFirst. "novme" on the command line: off. */
+int vme_supported(void)
+{
+    if (!has_cpuid() || strstr(cmdline, "novme")) return 0;
+    u32 eax = 1, ebx, ecx, edx;
+    __asm__ volatile("cpuid" : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx));
+    return (edx >> 1) & 1;
+}
+void vme_cr4(int on)
+{
+    u32 cr4;
+    __asm__ volatile("mov %%cr4,%0" : "=r"(cr4));
+    cr4 = on ? cr4 | 1 : cr4 & ~1u;
+    __asm__ volatile("mov %0,%%cr4" ::"r"(cr4));
+}
+void vme_redirect(int vec, int direct)   /* direct: INT vec in V86 goes to the IVT without a trap */
+{
+    if (direct) tss.intredir[vec >> 3] &= (u8)~(1 << (vec & 7));
+    else tss.intredir[vec >> 3] |= (u8)(1 << (vec & 7));
 }
 
 /* Ports [port, port + n) straight to the hardware for the guest (v86 and

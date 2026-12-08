@@ -23,6 +23,41 @@ int vif;                    /* guest's IF */
 static u32 vflags_hi = VIOPL;
 
 #define FLAGS_USER 0x0DD5u  /* CF PF AF ZF SF TF DF OF */
+#define EFL_NT  0x4000u
+#define EFL_VIF 0x80000u
+#define EFL_VIP 0x100000u
+
+/* VME (cpu.c vme_supported): the CPU keeps the guest's IF in EFLAGS.VIF
+   and does CLI/STI/PUSHF/POPF/IRET without a trap. The monitor keeps
+   working on vif: it is read from VIF on every entry from V86 and written
+   back on the way out (vme_out), with VIP set when an interrupt waits for
+   the guest's STI, so that STI (or a POPF/IRET turning IF on) traps and
+   the interrupt goes in. NT lives in the real flags then: a POPF the CPU
+   does itself keeps it, and PUSHF shows it, as on a 386. */
+int vme_on, vme_ok;
+static void vme_in(struct regs *r)
+{
+    if (!vme_on) return;
+    vif = (r->eflags & EFL_VIF) != 0;
+    vflags_hi = (r->eflags & EFL_NT) | VIOPL;
+}
+static void vme_out(struct regs *r)
+{
+    if (!vme_on || !(r->eflags & EFL_VM)) return;
+    u32 f = r->eflags & ~(EFL_VIF | EFL_VIP | EFL_NT);
+    if (vif) f |= EFL_VIF;
+    else if (vpic_pending() >= 0) f |= EFL_VIP;
+    r->eflags = f | (vflags_hi & EFL_NT);
+}
+/* Every trap again (VME off) while the monitor must see an IRET: the
+   overlay return below. vif is already the guest's (vme_in). */
+static void vme_hold(int hold)
+{
+    void vme_cr4(int on);
+    if (!vme_ok || vme_on == !hold) return;
+    vme_on = !hold;
+    vme_cr4(vme_on);
+}
 
 static u16 guest_flags16(struct regs *r)
 {
@@ -260,6 +295,7 @@ static void ovl_check_return(struct regs *r)
 {
     if (!ovl_pending || (r->cs & 0xFFFF) != ovl_cs || IP(r) != ovl_ip || SP(r) != ovl_sp) return;
     ovl_pending = 0;
+    vme_hold(0);
     if (!(r->eflags & EFL_CF) && ovl_seg < 0x1000) exepack_find(ovl_seg);
 }
 
@@ -302,6 +338,7 @@ static void do_int(struct regs *r, int n, u16 ip0)
     if (n == 0x21 && AH(r) == 0x4B) hd_dos_up();                        /* a program runs: DOS has its drives */
     if (n == 0x21 && AX(r) == 0x4B03 && !xms_hidden) {                   /* overlay: see ovl_check_return */
         ovl_pending = 1; ovl_cs = (u16)r->cs; ovl_ip = IP(r); ovl_sp = SP(r);
+        vme_hold(1);                                                     /* DOS's IRET must trap */
         ovl_seg = rd16(LIN(r->v86_es, BX(r)));                          /* the parameter block: load segment */
     }
     /* Create PSP: a loader of its own (Sierra's LOADER v3.0 for Thexder
@@ -732,6 +769,7 @@ static struct regs *isr_dispatch_inner(struct regs *r)
     int from_pm = !from_v86 && (r->cs & 3) == 3;     /* a DPMI client */
     u32 vec = r->vec;
 
+    if (from_v86) vme_in(r);
     if (smp_on_ap()) smp_ap_fault(r);                /* the helper CPU takes no interrupts: a fault */
     if (vec == FAST_TIMER_VEC) {                     /* the APIC timer: the guest's fast PIT (smp.c) */
         fast_timer_eoi();
@@ -936,8 +974,25 @@ out:
         if (sw) r = sw;
     }
     if (from_v86 || from_pm) r = deliver(r);
+    vme_out(r);
     dpmi_espfix(r);
     return r;
+}
+
+/* VME on, and the INTs that go straight to the guest's IVT: all but those
+   do_int looks at (the BIOS services it answers itself, DOS's 21h, 28h
+   and 2Fh). For those the trap is the point; for the rest it only did
+   what the CPU does now (v86_reflect). debug=3 logs every INT: all trap. */
+static void vme_start(void)
+{
+    int vme_supported(void);
+    void vme_redirect(int vec, int direct);
+    vme_ok = vme_supported();
+    if (!vme_ok) { kprintf("VME: %s\n", strstr(cmdline, "novme") ? "off (novme)" : "not on this CPU"); return; }
+    for (int n = 0; n < 256; n++)
+        vme_redirect(n, debug_level < 3 && !bios_stub_is_direct(n) && n != 0x21 && n != 0x28 && n != 0x2F);
+    vme_hold(0);
+    kprintf("VME: on\n");
 }
 
 void guest_start(void)
@@ -955,6 +1010,8 @@ void guest_start(void)
         kdos_on = 1;
         kdos_boot(&r->cs, &r->eip, &r->ss, &r->esp);
     } else bios_boot(r);
+    vme_start();
+    vme_out(r);
     kprintf("starting guest at %04x:%04x\n", r->cs, IP(r));
     v86_enter(r);
 }
