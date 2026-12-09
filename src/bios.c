@@ -32,6 +32,57 @@ static u8 cmos_bcd(u8 reg)     /* the RTC value, as BCD whatever the RTC's own f
 }
 static int bcd2bin(u8 v) { return (v >> 4) * 10 + (v & 15); }
 static void rtc_wait(void) { for (int i = 0; i < 100000 && (cmos(0x0A) & 0x80); i++) ; }
+static u8 cmos_hour_bcd(void)  /* the hour, BCD and 24-hour, whatever the RTC's mode */
+{
+    u8 raw = cmos(4), pm = raw & 0x80;
+    if (cmos(0x0B) & 2) return cmos_bcd(4);             /* 24-hour mode */
+    raw &= 0x7F;
+    int h = (cmos(0x0B) & 4) ? raw : bcd2bin(raw);
+    if (h == 12) h = 0;
+    if (pm) h += 12;
+    return (u8)(((h / 10) << 4) | (h % 10));
+}
+static int bcd_ok(u8 v, int max) { return (v & 15) < 10 && (v >> 4) < 10 && bcd2bin(v) <= max; }
+static void cmos_wr(u8 reg, u8 v) { outb(0x70, reg); outb(0x71, v); }
+static void cmos_wr_bcd(u8 reg, u8 v)    /* v in BCD, stored in the RTC's own format */
+{
+    if (cmos(0x0B) & 4) v = (u8)bcd2bin(v);
+    cmos_wr(reg, v);
+}
+/* INT 1Ah AH=03h/05h: DATE and TIME set the PC's real clock, so the change
+   survives a reboot.  Only the time and date registers are written (none of
+   them is under the CMOS checksum), with the SET bit held so the RTC does
+   not tick part-way through. */
+static void rtc_set_begin(u8 *b) { rtc_wait(); *b = cmos(0x0B); cmos_wr(0x0B, (u8)(*b | 0x80)); }
+static void rtc_set_end(u8 b) { cmos_wr(0x0B, (u8)(b & 0x7F)); }
+static void rtc_set_time(u8 h, u8 m, u8 s)
+{
+    u8 b;
+    rtc_set_begin(&b);
+    cmos_wr_bcd(0, s); cmos_wr_bcd(2, m);
+    if (b & 2) cmos_wr_bcd(4, h);
+    else {                                                  /* 12-hour mode: 1-12, bit 7 for PM */
+        int hb = bcd2bin(h), pm = hb >= 12;
+        hb %= 12; if (!hb) hb = 12;
+        u8 v = (b & 4) ? (u8)hb : (u8)(((hb / 10) << 4) | (hb % 10));
+        cmos_wr(4, (u8)(v | (pm ? 0x80 : 0)));
+    }
+    rtc_set_end(b);
+}
+static void rtc_set_date(u8 cen, u8 yr, u8 mon, u8 day)
+{
+    static const u8 t[] = { 0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4 };
+    int y = bcd2bin(cen) * 100 + bcd2bin(yr), mo = bcd2bin(mon), d = bcd2bin(day);
+    int yy = mo < 3 ? y - 1 : y;
+    int dow = (yy + yy / 4 - yy / 100 + yy / 400 + t[mo - 1] + d) % 7;   /* 0 = Sunday */
+    u8 c = cmos_bcd(0x32);
+    int has_century = c == 0x19 || c == 0x20 || c == 0x21;   /* only where 32h really holds the century */
+    u8 b;
+    rtc_set_begin(&b);
+    cmos_wr_bcd(6, (u8)(dow + 1)); cmos_wr_bcd(7, day); cmos_wr_bcd(8, mon); cmos_wr_bcd(9, yr);
+    if (has_century) cmos_wr_bcd(0x32, cen);
+    rtc_set_end(b);
+}
 
 /* ---------------- keyboard ---------------- */
 static const char kb_norm[] = "\0\x1b" "1234567890-=\b\tqwertyuiop[]\r\0asdfghjkl;'`\0\\zxcvbnm,./\0*\0 ";
@@ -506,14 +557,22 @@ static int int1a(struct regs *r)
     case 0x01: wr16(BDA + 0x6E, CX(r)); wr16(BDA + 0x6C, DX(r)); wr8(BDA + 0x70, 0); break;
     case 0x02:
         rtc_wait();
-        CH(r) = cmos_bcd(4); CL(r) = cmos_bcd(2); DH(r) = cmos_bcd(0); DL(r) = 0;
+        CH(r) = cmos_hour_bcd(); CL(r) = cmos_bcd(2); DH(r) = cmos_bcd(0); DL(r) = 0;
         break;
     case 0x04:
         rtc_wait();
         CH(r) = cmos_bcd(0x32); CL(r) = cmos_bcd(9); DH(r) = cmos_bcd(8); DL(r) = cmos_bcd(7);
         if (CH(r) < 0x19 || CH(r) > 0x21) CH(r) = CL(r) >= 0x80 ? 0x19 : 0x20;
         break;
-    case 0x03: case 0x05: break;                         /* setting the clock: ignored */
+    case 0x03:                                           /* set the RTC time: CH:CL:DH, BCD */
+        if (!bcd_ok(CH(r), 23) || !bcd_ok(CL(r), 59) || !bcd_ok(DH(r), 59)) { set_cf(r, 1); return BIOS_DONEF; }
+        rtc_set_time(CH(r), CL(r), DH(r));
+        break;
+    case 0x05:                                           /* set the RTC date: CH CL / DH / DL, BCD */
+        if (!bcd_ok(CH(r), 99) || !bcd_ok(CL(r), 99) || !bcd_ok(DH(r), 12) || !bcd_ok(DL(r), 31)
+            || !DH(r) || !DL(r)) { set_cf(r, 1); return BIOS_DONEF; }
+        rtc_set_date(CH(r), CL(r), DH(r), DL(r));
+        break;
     default: set_cf(r, 1); return BIOS_DONEF;
     }
     set_cf(r, 0);
@@ -670,7 +729,7 @@ void bios_init(void)
     wr8(BDA + 0x17, 0x20);                               /* Num Lock on */
 
     rtc_wait();
-    u32 secs = bcd2bin(cmos_bcd(4)) * 3600 + bcd2bin(cmos_bcd(2)) * 60 + bcd2bin(cmos_bcd(0));
+    u32 secs = bcd2bin(cmos_hour_bcd()) * 3600 + bcd2bin(cmos_bcd(2)) * 60 + bcd2bin(cmos_bcd(0));
     wr32(BDA + 0x6C, secs * 19663 / 1080);
 
     if (vga_native) vga_native_bios();                   /* video=vbe: the card's BIOS, vectors and data */
