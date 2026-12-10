@@ -557,6 +557,14 @@ VGA_TITLE_max := Largest (usually the panel native size)
 # video=vbe in KARGS (the card's own VGA BIOS, BIOS/CSM boots only): GRUB
 # leaves the card in text mode instead of setting a framebuffer mode.
 bios_video = $(if $(filter video=vbe,$(KARGS_ALL)),echo '    set gfxpayload=text';,$(call bios_vga,$(VGA_ARG)))
+# The first three boot menu entries: the default gives the serial ports to
+# DOS (serial=dos, no log on COM1); then no debugging (the log on COM1);
+# then debugging (GRUB_DEBUG, the log on COM1 with more detail).
+GRUB_DEBUG ?= debug=1
+GRUB_ARGS_BASE  = $(filter-out serial=dos% debug=%,$(KARGS_ALL))
+GRUB_ARGS_DOS   = $(strip $(GRUB_ARGS_BASE) serial=dos)
+GRUB_ARGS_NODBG = $(GRUB_ARGS_BASE)
+GRUB_ARGS_DBG   = $(strip $(GRUB_ARGS_BASE) $(GRUB_DEBUG))
 $(BUILD)/grub/grub.cfg: FORCE | $(BUILD)
 	@mkdir -p $(BUILD)/grub
 	@{ echo '# vmdos boot menu (made by make esp: changes here are overwritten;'; \
@@ -566,7 +574,13 @@ $(BUILD)/grub/grub.cfg: FORCE | $(BUILD)
 	   echo 'set timeout=5'; \
 	   echo 'if [ "$$grub_platform" = "efi" ]; then'; \
 	   echo '  menuentry "FreeDOS (vmdos)" {'; \
-	   echo '    chainloader /EFI/vmdos/vmdos.efi $(KARGS_ALL)'; \
+	   echo '    chainloader /EFI/vmdos/vmdos.efi $(GRUB_ARGS_DOS)'; \
+	   echo '  }'; \
+	   echo '  menuentry "FreeDOS (vmdos), no debugging" {'; \
+	   echo '    chainloader /EFI/vmdos/vmdos.efi $(GRUB_ARGS_NODBG)'; \
+	   echo '  }'; \
+	   echo '  menuentry "FreeDOS (vmdos), debug" {'; \
+	   echo '    chainloader /EFI/vmdos/vmdos.efi $(GRUB_ARGS_DBG)'; \
 	   echo '  }'; \
 	   echo '  menuentry "FreeDOS (vmdos) noxms" {'; \
 	   echo '    chainloader /EFI/vmdos/vmdos.efi $(KARGS_ALL) noxms'; \
@@ -589,7 +603,17 @@ $(BUILD)/grub/grub.cfg: FORCE | $(BUILD)
 	   echo '  }'; \
 	   echo 'else'; \
 	   echo '  menuentry "FreeDOS (vmdos)" {'; \
-	   echo '    multiboot /boot/vmdos.elf $(KARGS_ALL)'; \
+	   echo '    multiboot /boot/vmdos.elf $(GRUB_ARGS_DOS)'; \
+	   $(bios_video) \
+	   echo '    module /EFI/vmdos/$(if $(USE_RAM),dos.img dos.img,floppy.img floppy.img)'; \
+	   echo '  }'; \
+	   echo '  menuentry "FreeDOS (vmdos), no debugging" {'; \
+	   echo '    multiboot /boot/vmdos.elf $(GRUB_ARGS_NODBG)'; \
+	   $(bios_video) \
+	   echo '    module /EFI/vmdos/$(if $(USE_RAM),dos.img dos.img,floppy.img floppy.img)'; \
+	   echo '  }'; \
+	   echo '  menuentry "FreeDOS (vmdos), debug" {'; \
+	   echo '    multiboot /boot/vmdos.elf $(GRUB_ARGS_DBG)'; \
 	   $(bios_video) \
 	   echo '    module /EFI/vmdos/$(if $(USE_RAM),dos.img dos.img,floppy.img floppy.img)'; \
 	   echo '  }'; \
