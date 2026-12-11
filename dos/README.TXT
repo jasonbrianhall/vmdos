@@ -73,6 +73,9 @@ NETWORK: TCP/IP, IPv4 AND IPv6 (in C:\VMDOS\NET; STARTNET loads it all)
   VMTCP IPADDR 1.2.3.4  Set one by hand (IPV6ADDR 2001:db8::5/64, ...)
   PING [-4 | -6] host   Ping a name or address
   NSLOOKUP name         Look up a name (-type=MX, AAAA, ...; or an address)
+  NTPDATE [server]      Set the clock from NIST's time servers (or the one
+                          given; -q only shows it). Local time: SET TZ=...,
+                          e.g. SET TZ=EST5EDT,M3.2.0,M11.1.0 (else UTC)
   VMIPXBOX SERVER       Play IPX games with DOSBox players: they IPXNET
                           CONNECT to this PC; VMIPXBOX CONNECT host joins a
                           DOSBox server. vmdos keeps it running: then load

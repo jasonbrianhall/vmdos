@@ -985,6 +985,7 @@ mTCP's own FTP, TELNET, etc. work with it too.
     VMTCP                       show the settings (VMTCP KEY value sets one)
     PING [-4 | -6] host
     NSLOOKUP [-type=T] name [server]
+    NTPDATE [-q] [-utc] [-4 | -6] [-t secs] [server ...]   set the clock (SNTP)
     VMIPXBOX SERVER [port]      DOSBox players: IPXNET CONNECT <this PC>
     VMIPXBOX CONNECT host [port]   join a DOSBox IPXNET server (IPv4 or IPv6)
     VMIPXBOX [STOP]             how it's doing / stop it
@@ -1016,6 +1017,16 @@ programs don't warn about a lease that was only renewed. If the server
 refuses (NAK) or gives another address, vmdos stops and `DHCP -status`
 says to run DHCP again. `DHCP -norenew` leaves renewal out; `dhcplog` on
 the kernel command line logs each step. (IPv6 addresses aren't renewed.)
+NTPDATE asks the servers given, else `NTPSERVER` in VMTCP.CFG (several
+separated by spaces or commas), else time.nist.gov, time-a-g.nist.gov,
+time-b-g.nist.gov and 2.pool.ntp.org, in turn, and takes the first good
+answer (a kiss-o'-death or an unsynchronized server goes on to the next).
+It sets the DOS date and time and the PC's real-time clock (INT 1Ah), so
+the time holds after a reboot. The DOS clock is local time: `TZ` gives the
+offset and daylight time rule (`SET TZ=EST5EDT,M3.2.0,M11.1.0`,
+`SET TZ=CET-1CEST,M3.5.0,M10.5.0/3`); without TZ, or with `-utc`, it is set
+to UTC. `-q` shows the server's time and the clock's offset and sets
+nothing.
 The programs are prebuilt in net/bin;
 `make net` rebuilds them with Open Watcom (`tools/fetch-watcom.sh`).
 
@@ -1379,7 +1390,7 @@ with Linux's own structures; not yet on a real Hyper-V host.
 | `src/gus.c` | Gravis UltraSound (GF1) |
 | `src/mouse.c` | PS/2 + USB mouse, INT 33h |
 | `src/net.cpp`, `src/net.hpp`, `src/ne2k.c` | network: the receive queue, the card in use, the INT 2Fh interface for VMPKT; the emulated NE2000 |
-| `net/`, `third_party/mtcp/` | TCP/IP for DOS (VMTCP, DHCP, PING, NSLOOKUP) with IPv6, and VMIPXBOX, on mTCP (GPL-3.0-or-later); prebuilt in `net/bin` |
+| `net/`, `third_party/mtcp/` | TCP/IP for DOS (VMTCP, DHCP, PING, NSLOOKUP, NTPDATE) with IPv6, and VMIPXBOX, on mTCP (GPL-3.0-or-later); prebuilt in `net/bin` |
 | `src/lx9p.c` | A 9P2000.L server in vmdos over its own copy of lwext4 (`build/lx9p.o`, only `lx9p_*` global): Linux file systems as VMDOSNET shares under FreeDOS (`VMDOSNET L: LX1`), fs9p's third transport |
 | `src/fs9p.cpp`, `src/tcp9p.cpp`, `net/vmdosnet/` | 9P folders as DOS drives: virtio-9p and TCP transports, DOS redirector, long-name API, caches; VMDOSNET.EXE (on mTCP); tcp9p's connections and DNS for DOS programs too (INT 2Fh AX=564Eh BL=13-18: SSH; BL=19-21: listening, for DOSBox's modem and nullmodem) |
 | `src/ipxnet.cpp` | IPXNET: DOSBox's IPX over UDP (server or client), run under DOS; set up by VMIPXBOX |

@@ -1,6 +1,6 @@
 #!/bin/sh
 # Fetch Open Watcom v2 (Linux host, 16-bit DOS targets) into .watcom/, for
-# make net (net/: VMTCP, DHCP, PING, NSLOOKUP, VMIPXBOX). Only needed to
+# make net (net/: VMTCP, DHCP, PING, NSLOOKUP, NTPDATE, VMIPXBOX). Only needed to
 # rebuild net/bin; vmdos itself builds without it. An installed Open Watcom
 # works too: make net WATCOM=/usr/bin/watcom
 set -e
