@@ -72,6 +72,7 @@ enum {
     G_ES_SEL = 0x800, H_ES_SEL = 0xC00, H_CS_SEL = 0xC02, H_SS_SEL = 0xC04, H_DS_SEL = 0xC06,
     H_FS_SEL = 0xC08, H_GS_SEL = 0xC0A, H_TR_SEL = 0xC0C,
     IO_BITMAP_A = 0x2000, IO_BITMAP_B = 0x2002, LINK_PTR = 0x2800, G_DEBUGCTL = 0x2802, EPT_PTR = 0x201A, GPA = 0x2400,
+    VPID_FIELD = 0x0000,
     PIN_CTL = 0x4000, PROC_CTL = 0x4002, EXC_BITMAP = 0x4004, CR3_TGT_COUNT = 0x400A,
     EXIT_CTL = 0x400C, EXIT_MSR_STORE = 0x400E, EXIT_MSR_LOAD = 0x4010, ENTRY_CTL = 0x4012,
     ENTRY_MSR_LOAD = 0x4014, ENTRY_INTR = 0x4016, ENTRY_EXC_ERR = 0x4018, ENTRY_LEN = 0x401A,
@@ -125,6 +126,15 @@ static u8 *vmxon_region, *vmcs;
 static u64 *ept_pml4, *ept_pdpt, *ept_pd[4];
 static u64 eptp;
 static int launched, invept_type;
+/* VPID: the guest's TLB entries carry their own tag, so they live through
+   VM exits and entries (without it, every exit and entry throws the
+   guest's whole TLB away: each BIOS call, each port access, then a refill
+   through both levels of page tables). What the CPU no longer flushes for
+   us, vpid_flush does: a new run, and whatever this file does in the
+   guest's place that a CPU would follow with a flush (MOV to CR0/CR3/CR4,
+   LMSW, INVLPG, a task switch). EPT changes still go by INVEPT, which
+   covers every VPID's entries. 0: no VPID (as before). */
+static int vpid_on, invvpid_type, vpid_flush;
 static u32 cr0_fixed0, cr0_fixed1, cr4_fixed0, cr4_fixed1, cr0_mask, cr4_mask;
 static u32 proc_ctl;
 static u32 exit_len, exit_rip;
@@ -150,6 +160,7 @@ static void ept_sync(u32 lin)
     u64 e = 0;
     if (h & 1) e = (h & 0x000FFFFFFFFFF000ull) | 5 | ((h & 2) ? 2 : 0) | ((h & 0x10) ? EPT_UC : EPT_WB);   /* R X, W if writable; the host's uncached pages (the card's) uncached */
     ept_pt(lin)[(lin >> 12) & 511] = e;
+    hv_tlb_dirty = 1;                       /* INVEPT before the next entry (VPID keeps the VM's TLB otherwise) */
 }
 
 extern void (*hv_ept_map)(u32 gpa, u32 host);
@@ -193,6 +204,13 @@ static void invept(void)
     __asm__ volatile("invept %0, %1" :: "m"(d), "r"(t) : "cc", "memory");
 }
 
+static void invvpid(void)
+{
+    struct { u64 vpid, lin; } d = { 1, 0 };
+    u32 t = invvpid_type;
+    __asm__ volatile("invvpid %0, %1" :: "m"(d), "r"(t) : "cc", "memory");
+}
+
 /* ---------------- setup ---------------- */
 static u32 adjust(u32 want, u32 msr, int *missing)
 {
@@ -218,6 +236,11 @@ int vmx_check(void)
     u64 cap = rdmsr64(0x48C);
     if (!(cap & (1u << 6)) || !(cap & (1u << 14)) || !(cap & (1u << 20))) return 8;   /* 4-level, WB, INVEPT */
     invept_type = (cap & (1u << 25)) ? 1 : 2;                   /* single context, else all */
+    /* VPID, with INVVPID (single context, else all contexts) to flush it */
+    if ((p2 & 0x20) && (cap >> 32 & 1) && (cap >> 41 & 3) && !strstr(cmdline, "novpid")) {
+        vpid_on = 1;
+        invvpid_type = (cap >> 41 & 1) ? 1 : 2;
+    }
     (void)basic;
     return 0;
 }
@@ -269,7 +292,8 @@ int vmx_setup(u8 *shadow)
         }                                                       /* else every port exits; hv.c sends the card's on */
     }
     vmwrite(PROC_CTL, proc_ctl);
-    vmwrite(PROC_CTL2, adjust(1u << 1 | 1u << 7, 0x48B, &missing));                      /* EPT, unrestricted guest */
+    vmwrite(PROC_CTL2, adjust(1u << 1 | 1u << 7 | (vpid_on ? 1u << 5 : 0), 0x48B, &missing));   /* EPT, unrestricted guest, VPID */
+    if (vpid_on) vmwrite(VPID_FIELD, 1);
     vmwrite(EXIT_CTL, adjust(0, true_ctls ? 0x48F : 0x483, 0));                          /* 32-bit host */
     vmwrite(ENTRY_CTL, adjust(0, true_ctls ? 0x490 : 0x484, 0));
     if (missing) { kprintf("VMHV: VT-x controls not available\n"); return 8; }
@@ -304,7 +328,7 @@ int vmx_setup(u8 *shadow)
 
     ept_init();
     vmwrite64(EPT_PTR, eptp);
-    kprintf("VMHV: Intel VT-x with EPT and unrestricted guest\n");
+    kprintf("VMHV: Intel VT-x with EPT and unrestricted guest%s\n", vpid_on ? ", VPID" : "");
     return 0;
 }
 
@@ -312,55 +336,74 @@ int vmx_setup(u8 *shadow)
 static u32 ar_to_attr(u32 ar) { return (ar & 0x10000) ? 0 : (ar & 0xFF) | ((ar >> 4) & 0xF00); }
 static u32 attr_to_ar(u32 a) { return (a & 0x80) ? (a & 0xFF) | ((a & 0xF00) << 4) : 0x10000; }
 
+/* What the VMCS holds of the guest state below (read after each exit,
+   written before each entry): a field whose value hasn't changed isn't
+   written again. Most exits change RIP and a register or two; the other
+   40-odd VMWRITEs were the same values again, every exit. vc_ok 0: not
+   known (a new run), everything written. */
+enum { VC_SEG = 0, VC_GDTR_LIM = 32, VC_GDTR_BASE, VC_IDTR_LIM, VC_IDTR_BASE, VC_CR0_SH, VC_CR0, VC_CR4_SH, VC_CR4,
+       VC_CR3, VC_DR7, VC_RSP, VC_RIP, VC_RFLAGS, VC_N };
+static u32 vc[VC_N];
+static int vc_ok;
+static void vput(int i, u32 f, u32 v)
+{
+    if (vc_ok && vc[i] == v) return;
+    vmwrite(f, v);
+    vc[i] = v;
+}
+static u32 vget(int i, u32 f) { return vc[i] = vmread(f); }
+
 static void put_guest(void)
 {
     for (int i = 0; i < 8; i++) {
         u32 o = shseg[i];
-        vmwrite(G_ES_SEL + i * 2, V16(o));
-        vmwrite(G_ES_LIM + i * 2, V32(o + 4));
+        vput(VC_SEG + i * 4, G_ES_SEL + i * 2, V16(o));
+        vput(VC_SEG + i * 4 + 1, G_ES_LIM + i * 2, V32(o + 4));
         u32 ar = attr_to_ar(V16(o + 2));
         if (i == 1 || i == 7) ar &= ~0x10000u;                  /* CS and TR are always usable */
-        vmwrite(G_ES_AR + i * 2, ar);
-        vmwrite(G_ES_BASE + i * 2, (u32)V64(o + 8));
+        vput(VC_SEG + i * 4 + 2, G_ES_AR + i * 2, ar);
+        vput(VC_SEG + i * 4 + 3, G_ES_BASE + i * 2, (u32)V64(o + 8));
     }
-    vmwrite(G_GDTR_LIM, V32(S_GDTR + 4)); vmwrite(G_GDTR_BASE, (u32)V64(S_GDTR + 8));
-    vmwrite(G_IDTR_LIM, V32(S_IDTR + 4)); vmwrite(G_IDTR_BASE, (u32)V64(S_IDTR + 8));
+    vput(VC_GDTR_LIM, G_GDTR_LIM, V32(S_GDTR + 4)); vput(VC_GDTR_BASE, G_GDTR_BASE, (u32)V64(S_GDTR + 8));
+    vput(VC_IDTR_LIM, G_IDTR_LIM, V32(S_IDTR + 4)); vput(VC_IDTR_BASE, G_IDTR_BASE, (u32)V64(S_IDTR + 8));
     u32 cr0 = V32(S_CR0), cr4 = V32(S_CR4);
-    vmwrite(CR0_SHADOW, cr0);
-    vmwrite(G_CR0, (cr0 & cr0_fixed1) | (cr0_fixed0 & ~0x80000001u));
-    vmwrite(CR4_SHADOW, cr4);
-    vmwrite(G_CR4, (cr4 & cr4_fixed1) | cr4_fixed0);
-    vmwrite(G_CR3, V32(S_CR3));
-    vmwrite(G_DR7, V32(S_DR7));
-    vmwrite(G_RSP, V32(S_RSP));
-    vmwrite(G_RIP, V32(S_RIP));
-    vmwrite(G_RFLAGS, V32(S_RFLAGS));
+    vput(VC_CR0_SH, CR0_SHADOW, cr0);
+    vput(VC_CR0, G_CR0, (cr0 & cr0_fixed1) | (cr0_fixed0 & ~0x80000001u));
+    vput(VC_CR4_SH, CR4_SHADOW, cr4);
+    vput(VC_CR4, G_CR4, (cr4 & cr4_fixed1) | cr4_fixed0);
+    vput(VC_CR3, G_CR3, V32(S_CR3));
+    vput(VC_DR7, G_DR7, V32(S_DR7));
+    vput(VC_RSP, G_RSP, V32(S_RSP));
+    vput(VC_RIP, G_RIP, V32(S_RIP));
+    vput(VC_RFLAGS, G_RFLAGS, V32(S_RFLAGS));
+    vc_ok = 1;
 }
 
 static void get_guest(void)
 {
     for (int i = 0; i < 8; i++) {
         u32 o = shseg[i];
-        V16(o) = (u16)vmread(G_ES_SEL + i * 2);
-        V32(o + 4) = vmread(G_ES_LIM + i * 2);
-        V16(o + 2) = (u16)ar_to_attr(vmread(G_ES_AR + i * 2));
-        V64(o + 8) = vmread(G_ES_BASE + i * 2);
+        V16(o) = (u16)vget(VC_SEG + i * 4, G_ES_SEL + i * 2);
+        V32(o + 4) = vget(VC_SEG + i * 4 + 1, G_ES_LIM + i * 2);
+        V16(o + 2) = (u16)ar_to_attr(vget(VC_SEG + i * 4 + 2, G_ES_AR + i * 2));
+        V64(o + 8) = vget(VC_SEG + i * 4 + 3, G_ES_BASE + i * 2);
     }
-    V32(S_GDTR + 4) = vmread(G_GDTR_LIM); V64(S_GDTR + 8) = vmread(G_GDTR_BASE);
-    V32(S_IDTR + 4) = vmread(G_IDTR_LIM); V64(S_IDTR + 8) = vmread(G_IDTR_BASE);
-    V64(S_CR0) = (vmread(G_CR0) & ~cr0_mask) | (vmread(CR0_SHADOW) & cr0_mask);
-    V64(S_CR4) = (vmread(G_CR4) & ~cr4_mask) | (vmread(CR4_SHADOW) & cr4_mask);
-    V64(S_CR3) = vmread(G_CR3);
-    V64(S_DR7) = vmread(G_DR7);
-    V64(S_RSP) = vmread(G_RSP);
-    V64(S_RIP) = vmread(G_RIP);
-    V64(S_RFLAGS) = vmread(G_RFLAGS);
+    V32(S_GDTR + 4) = vget(VC_GDTR_LIM, G_GDTR_LIM); V64(S_GDTR + 8) = vget(VC_GDTR_BASE, G_GDTR_BASE);
+    V32(S_IDTR + 4) = vget(VC_IDTR_LIM, G_IDTR_LIM); V64(S_IDTR + 8) = vget(VC_IDTR_BASE, G_IDTR_BASE);
+    V64(S_CR0) = (vget(VC_CR0, G_CR0) & ~cr0_mask) | (vget(VC_CR0_SH, CR0_SHADOW) & cr0_mask);
+    V64(S_CR4) = (vget(VC_CR4, G_CR4) & ~cr4_mask) | (vget(VC_CR4_SH, CR4_SHADOW) & cr4_mask);
+    V64(S_CR3) = vget(VC_CR3, G_CR3);
+    V64(S_DR7) = vget(VC_DR7, G_DR7);
+    V64(S_RSP) = vget(VC_RSP, G_RSP);
+    V64(S_RIP) = vget(VC_RIP, G_RIP);
+    V64(S_RFLAGS) = vget(VC_RFLAGS, G_RFLAGS);
     *(volatile u8 *)(sh + S_CPL) = (u8)((V16(S_SS + 2) >> 5) & 3);
 }
 
 /* the first entry: everything hv.c put in the shadow */
 void vmx_guest_init(void)
 {
+    vc_ok = 0;
     put_guest();
     vmwrite(G_INTR_STATE, 0);
     vmwrite(G_ACTIVITY, 0);
@@ -396,6 +439,7 @@ static void cr_access(u32 *r)
         u32 v = (q >> 16) & 15, c = V32(S_CR0);
         V64(S_CR0) = (c & ~0xEu) | (v & 0xE) | ((c | v) & 1);
     }
+    if (type == 0 || type == 3) vpid_flush = 1;                 /* as the CPU would have flushed */
     V64(S_RIP) = V32(S_RIP) + exit_len;
 }
 
@@ -539,7 +583,9 @@ void vmx_run(u8 *shadow, u32 *g)
     } else vmwrite(ENTRY_INTR, 0);
     u32 pc = (V32(C_MISC1) & I1_VINTR) ? proc_ctl | 1u << 2 : proc_ctl & ~(1u << 2);   /* interrupt window */
     vmwrite(PROC_CTL, pc);
-    if (*(volatile u8 *)(sh + C_TLB) || !launched) invept();
+    if (*(volatile u8 *)(sh + C_TLB) || !launched) { invept(); vpid_flush = 1; }
+    if (vpid_on && vpid_flush) invvpid();
+    vpid_flush = 0;
 
     u32 r[7] = { V32(S_RAX), g[0], g[1], g[2], g[3], g[4], g[5] };
     if (vmx_enter(r, launched)) {
@@ -573,11 +619,13 @@ void vmx_run(u8 *shadow, u32 *g)
     case 2: code = X_SHUT; break;
     case 7: code = X_VINTR; break;
     case 9:                                                     /* task switch */
+        vpid_flush = 1;                                         /* (a new CR3) */
         if (task_switch(r)) { code = X_FAIL; V64(C_INFO1) = 0x30000 | 9; V64(C_INFO2) = vmread(EXIT_QUAL); }
         break;
     case 10: do_cpuid(r); break;
     case 12: code = X_HLT; break;
-    case 13: case 14: case 55: V64(S_RIP) = V32(S_RIP) + exit_len; break;   /* INVD, INVLPG, XSETBV */
+    case 14: vpid_flush = 1; V64(S_RIP) = V32(S_RIP) + exit_len; break;   /* INVLPG: done (VPID: as a flush) */
+    case 13: case 55: V64(S_RIP) = V32(S_RIP) + exit_len; break;   /* INVD, XSETBV */
     case 18: case 19: case 20: case 21: case 22: case 23: case 24: case 25: case 26: case 27:
     case 50: case 53: code = X_SVMINS; break;                   /* VMX instructions: #UD */
     case 28: cr_access(r); break;

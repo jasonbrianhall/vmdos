@@ -6,7 +6,7 @@
    kernels) can't have it. VMHV restarts the PC's DOS inside an AMD-V
    guest instead: the guest owns ring 0, its own descriptor tables, paging
    and memory manager, and sees a 386 with 640 KB of conventional memory
-   and 31 MB of extended memory (1-32 MB; vmmem=N for N MB), nothing else. vmdos stays
+   and extended memory up to 32-256 MB by the free RAM (vmmem=N for N MB), nothing else. vmdos stays
    underneath as the hardware:
 
    - Memory: the nested page tables (NPT) give guest-physical 0-1 MB the
@@ -106,6 +106,8 @@
 
 static u32 vm_top = 9u << 20;         /* guest RAM: 0-640K, (UMB area), 1 MB up to here (vmmem=, MB) */
 #define VM_TOP    vm_top
+#define VM_AUTO_MIN 32                  /* MB: the VM's RAM without vmmem= (from the free heap) */
+#define VM_AUTO_MAX 256
 #define HV_LFB    0xE0000000u           /* the VESA framebuffer, as the VM sees it */
 #define HV_BAR_MAX (512u << 20)         /* video=vbe: at most this much of a card BAR in the VM */
 #define EXT_START 0x110000u           /* above the HMA, which is guest_ram's */
@@ -244,21 +246,37 @@ static int gview;
 static int gview_begin(void)
 {
     if (gview || !(V32(S_CR0) & 0x80000000u)) return 0;
-    if (V32(S_CR4) & 0x20) return -1;
+    u32 cr4 = V32(S_CR4);
+    if (cr4 & 0x20) return -1;
     u64 *pt0 = hv_host_pt0();
-    for (u32 i = 0; i < 512; i++) {
-        u32 lin = i << 12, gpa;
+    /* Every BIOS call (each INT 13h sector read DOS asks for) comes
+       through here, so this is gwalk() unrolled: linear 0-1 MiB+64K is
+       all under the guest's first PDE, read once, then its page table
+       entry by entry (it was a full walk per page, 512 of them). */
+    u8 *pd = gpa_ptr(V32(S_CR3) & ~0xFFFu);
+    u32 pde = pd ? ((u32 *)pd)[0] : 0, big = 0;
+    const u32 *gpt = 0;
+    if (pde & 1) {
+        if ((pde & 0x80) && (cr4 & 0x10)) big = 1;              /* a 4 MB page */
+        else gpt = (const u32 *)gpa_ptr(pde & ~0xFFFu);
+    }
+    u32 i = 0;
+    for (; i < (GUEST_TOP + 0xFFF) >> 12; i++) {
         /* Not mapped by the guest (Windows leaves video memory unmapped
            in its DOS sessions to catch the first touch): the VM's own page
            at that address, where the write would go once it is mapped.
            The host must never fault on the guest's behalf. */
         u64 e = pt0[i];
-        if (lin < GUEST_TOP && !gwalk(lin, &gpa)) {
+        u32 gpa = 0, ok = 0;
+        if (big) { gpa = (pde & 0xFFC00000u) | (i << 12); ok = 1; }
+        else if (gpt && (gpt[i] & 1)) { gpa = gpt[i] & ~0xFFFu; ok = 1; }
+        if (ok) {
             if (gpa < 0x200000) e = pt0[gpa >> 12];             /* as the VM sees it (A20, VGA window) */
-            else { u8 *p = gpa_ptr(gpa & ~0xFFFu); if (p) e = (u32)(uintptr_t)p | 7; }
+            else { u8 *p = gpa_ptr(gpa); if (p) e = (u32)(uintptr_t)p | 7; }
         }
         gview_pt[i] = e;
     }
+    for (; i < 512; i++) gview_pt[i] = pt0[i];
     hv_swap_pde0((u32)(uintptr_t)gview_pt | 7);
     gview = 1;
     return 0;
@@ -581,6 +599,20 @@ static int vbe_pm_stub(void)
    (which doesn't), and the same code runs here. 1 if it was one. */
 static int wrap_string(void)
 {
+    /* Every other #GP in V86 mode (EMM386's and its clients' own) comes
+       through here too: look at the opcode first, through the guest's
+       page tables, and build the BIOS view only for a string op. */
+    u32 cs = (u32)V64(S_CS + 8), ip = V32(S_RIP) & 0xFFFF;
+    u8 op = 0;
+    for (int n = 0; n < 15; n++, ip = (ip + 1) & 0xFFFF) {
+        u8 *p = glin(cs + ip);
+        if (!p) return 0;
+        op = *p;
+        if (op == 0x66 || op == 0x67 || op == 0xF2 || op == 0xF3 || op == 0xF0 || op == 0x26 || op == 0x2E ||
+            op == 0x36 || op == 0x3E || op == 0x64 || op == 0x65) continue;
+        break;
+    }
+    if (op < 0xA4 || op > 0xAF || op == 0xA8 || op == 0xA9) return 0;   /* MOVS CMPS STOS LODS SCAS only */
     if (gview_begin()) return 0;
     struct regs r;
     get_regs(&r);
@@ -915,8 +947,16 @@ static int hv_setup(void)
     if (e == 5) { e = vmx_check(); vmx = !e; }
     if (e) return e;
     if (!hv_host_pae()) return 6;
-    if (!ext) {                                                   /* vmmem=N (MB, default 32): halved until it fits */
-        u32 mb = 32;
+    if (!ext) {                                                   /* vmmem=N (MB; not given: VM_AUTO_*): halved until it fits */
+        /* Not given: half of what the heap has spare now (the outgoing
+           DOS's XMS and EMS come from it as they're used, so this is what
+           vmdos can do without), 32-256 MB. 32 MB was too little for a
+           program on CWSDPMI that wants room (DOSBox and its emulated
+           RAM: it swapped to C:\CWSDPMI.SWP); 256 MB stays within what
+           Windows 3.x and 9x take without tuning. */
+        u32 mb = phys_spare() >> 21;
+        if (mb < VM_AUTO_MIN) mb = VM_AUTO_MIN;
+        if (mb > VM_AUTO_MAX) mb = VM_AUTO_MAX;
         const char *m = strstr(cmdline, "vmmem=");
         if (m) { mb = 0; for (m += 6; *m >= '0' && *m <= '9'; m++) mb = mb * 10 + (u32)(*m - '0'); }
         if (mb < 9) mb = 9;
@@ -935,6 +975,7 @@ static int hv_setup(void)
             ext = phys_try_alloc(VM_TOP - EXT_START);
         }
         if (ext && mb < asked) kprintf("VMHV: only %u MB free in one piece for the VM (vmmem=%u)\n", mb, asked);
+        if (ext) kprintf("VMHV: the VM has %u MB of RAM%s\n", mb, m ? "" : " (vmmem=N for another size)");
     }
     if (!ext) return 4;
     if (vmx) {                                                    /* the VMCB is VT-x's shadow of the VMCS */
