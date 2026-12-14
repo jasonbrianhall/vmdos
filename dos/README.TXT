@@ -44,6 +44,7 @@ DOS COMMANDS (in C:\VMDOS, on the PATH)
                           (VMRES 80x50, VMRES 132x43, VMRES 25 goes back;
                           VMRES 1024x768 fills that resolution: 128x48)
   VMSPEED [percent]     Show or set the speed (VMSPEED 2, VMSPEED 0.05, VMSPEED 100)
+  VMCACHE [/Z]          Show C:'s disk caches: size, use, hits (/Z: hits back to 0)
   VMVOLUME [percent]    Show or set the volume (VMVOLUME 40; VMVOLUME MUTE,
                           VMVOLUME ON). In AUTOEXEC.BAT it's set every boot
   DMESG                 vmdos's log (DMESG > LOG.TXT, DMESG | MORE)
@@ -145,8 +146,8 @@ BOOT OPTIONS
     cd=/ISOS/GAME.ISO     ISO in the CD drive at boot
     cdrives=N             Up to 4 CD drives
     fda=/DISKS/BOOT.IMG   Floppy image in A: at boot (boot=a boots it)
-    diskcache=MB          C: cache (0 turns it off; above 4 GiB if there's RAM there)
-    wcache=MB             C: write-back cache (default 4, 0: write through)
+    diskcache=MB          C: cache (0 turns it off; not given: chosen from the RAM)
+    wcache=MB             C: write-back cache (0: write through; not given: chosen from the RAM)
     usb=off  ide=off  ehci=off  c=ram
     volume=N              start at N% volume (as VMVOLUME N)
     automute=off          laptop speakers stay on with headphones plugged in

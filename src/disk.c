@@ -103,7 +103,9 @@ static int probe_rd(u32 lba, u32 n, void *buf)
    FAT and directory sector), and each request was a disk command of its
    own. Reads load 64 sectors (32 KiB, aligned to the partition start) at
    once and serve the rest from memory. diskcache=MB sizes the read cache
-   (default 8, 0: off).
+   (0: off). Not given: all the RAM above 4 GiB if there's at least the
+   share below would be, else that share, an eighth of the free RAM
+   (8-512 MiB); never more than C: and the partitions after it hold.
 
    Where it lives: RAM above 4 GiB first (PAE; a 64 GiB machine can give it
    tens of GiB), seen through a 2 MiB window (cpu.c's kmap_window) whose 64
@@ -134,11 +136,14 @@ static int probe_rd(u32 lba, u32 n, void *buf)
    run, so the timer starts one every WB_GAP ms only. Everything goes
    out at once (DOS waiting) only when the cache is full (as much as the
    new write needs room for), before a restart and when vmdos stops.
-   wcache=MB sizes it (default 4, at most 64; 0: every write straight to
-   the disk). It stays below 4 GiB: it's small, and the timer reads it. */
+   wcache=MB sizes it (at most 64; 0: every write straight to the disk;
+   not given: 1/64 of the free RAM, 4-32 MiB). It stays below 4 GiB: it's small, and the timer reads it. */
 #define LINE 64                                   /* sectors a cache line */
 #define LINE_BYTES (LINE * 512)
 #define NIL 0xFFFFFFFFu
+#define AUTO 0xFFFFFFFFu                          /* diskcache= / wcache= not given: chosen here */
+#define AUTO_MIN 8                                /* MiB: diskcache's share below 4 GiB when not given */
+#define AUTO_MAX 512
 #define CACHE_BIG 4096                            /* lines (128 MiB): big reads are cached too */
 #define WSLOTS 64                                 /* lines the window shows at once (2 MiB) */
 #define RUN_MAX BOUNCE_SECS                       /* sectors a write-back command */
@@ -147,7 +152,8 @@ static int probe_rd(u32 lba, u32 n, void *buf)
 #define WB_GAP 10                                 /* ms between timer write-backs */
 static struct cline { u32 lba, n, prev, next, hnext; } *lines;   /* lba NIL: empty */
 static u32 n_lines, lru_head = NIL, lru_tail = NIL;              /* most / least recently used */
-static u32 st_hit, st_load, st_direct;           /* debug=1: line hits, lines loaded, sectors read past the cache */
+static u32 st_hit, st_load, st_direct;           /* line hits, lines loaded, sectors read past the cache (VMCACHE, debug=1) */
+static u32 st_used;                              /* lines holding something */
 static u32 *hbuck, hmask;                         /* hash buckets (line indexes), their number - 1 */
 #define MAX_CHUNKS 40
 static struct { u32 first, count; u64 phys; u8 *low; } chunk[MAX_CHUNKS];   /* where lines' data is */
@@ -213,20 +219,34 @@ static u8 *line_data(u32 i)
 
 static void cache_init(void)
 {
-    u32 mb = cmd_mb("diskcache=", 8, 1u << 20), wmb = cmd_mb("wcache=", 4, 64);
+    u32 mb = cmd_mb("diskcache=", AUTO, 1u << 20), wmb = cmd_mb("wcache=", AUTO, 64);
+    u32 free_mb = phys_free() >> 20, asked = mb;
     run = phys_try_alloc(RUN_MAX * 512);
-    u32 want = mb * 32;                                             /* 32 KiB lines */
 
-    /* how many: what was asked, what RAM there is above 4 GiB, and below
-       it at most half the free RAM (XMS, sized after this, gets less); the
+    /* how many: what was asked (or AUTO_*), what RAM there is above 4 GiB,
+       and below it at most half the free RAM (XMS, sized after this, gets
+       less); never more than the partitions it caches hold; the
        bookkeeping at most an eighth of the heap */
-    u32 lo_max = phys_free() >> 21;                                 /* MiB: half the free RAM */
+    u32 lo_max = free_mb / 2;                                       /* MiB */
     u64 hi_room = 0;
     u32 wlin = 0;
-    if (want && phys_high_avail() >= LINE_BYTES && (wpte = kmap_window(&wlin)) != 0) {
+    if (mb && phys_high_avail() >= LINE_BYTES && (wpte = kmap_window(&wlin)) != 0) {
         wbase = (u8 *)(uintptr_t)wlin;
         hi_room = phys_high_avail() / LINE_BYTES;
     }
+    if (mb == AUTO) {                                               /* all the RAM above 4 GiB, else a share below */
+        u32 share = free_mb / 8;
+        if (share < AUTO_MIN) share = AUTO_MIN;
+        if (share > AUTO_MAX) share = AUTO_MAX;
+        u32 hi_mb = hi_room / 32 > (1u << 20) ? 1u << 20 : (u32)(hi_room / 32);
+        mb = hi_mb >= share ? hi_mb : hi_mb + share;
+    }
+    u32 want = mb * 32;                                             /* 32 KiB lines */
+    u64 secs = psize;
+    for (int k = 0; k < n_log; k++) secs += lg[k].size;
+    u32 disk_lines = (u32)(secs / LINE) + 1 + (u32)n_log;           /* every line C: and the rest can fill */
+    if (want > disk_lines) want = disk_lines;
+    u32 fit = want;
     u32 per = sizeof *lines + 2 * sizeof *hbuck, meta_max = phys_spare() / 8 / per;
     if (want > meta_max) want = meta_max;
     u32 hi_want = hi_room < want ? (u32)hi_room : want;
@@ -269,6 +289,11 @@ static void cache_init(void)
     }
     if (n_lines) { lru_head = 0; lru_tail = n_lines - 1; }
 
+    if (wmb == AUTO) {                                              /* 1/64 of the free RAM, 4-32 MiB */
+        wmb = free_mb / 64;
+        if (wmb < 4) wmb = 4;
+        if (wmb > 32) wmb = 32;
+    }
     if (wmb * 4 > phys_free() >> 20) wmb = phys_free() >> 22;       /* at most a quarter of what's left */
     if (wmb && run) {
         u32 cap = wmb * 2048, nb = 1;
@@ -287,7 +312,7 @@ static void cache_init(void)
         }
     }
     kprintf("disk: cache %u MiB (%u MiB of it above 4 GiB), write-back %u MiB\n", n_lines / 32, high_lines / 32, wb_cap / 2048);
-    if (n_lines < mb * 32) kprintf("disk: diskcache=%u asked for more than there is room for\n", mb);
+    if (asked != AUTO && n_lines < fit) kprintf("disk: diskcache=%u asked for more than there is room for\n", asked);
 }
 
 /* ---- the write cache: sectors by LBA (a hash with chains) ---- */
@@ -446,6 +471,24 @@ void disk_idle(void)
     wb_ran = ticks;
 }
 
+/* INT 2Fh AX=5643h (VMCACHE.COM): the caches' sizes and use, as dwords
+   at ES:DI (CX bytes at most; CX back: how many written): read cache KiB,
+   of it above 4 GiB KiB, in use KiB, line hits, lines loaded, sectors read
+   past it, write-back KiB, waiting to be written KiB, C: and the partitions
+   after it KiB. BX = 'VM'. BX=1 first: the counts back to 0. */
+void cache_api(struct regs *r)
+{
+    if (BX(r) == 1) st_hit = st_load = st_direct = 0;
+    u64 secs = on_dev ? psize : 0;
+    for (int k = 0; k < n_log && on_dev; k++) secs += lg[k].size;
+    u32 v[9] = { n_lines * 32, high_lines * 32, st_used * 32, st_hit, st_load, st_direct,
+                 wb_cap / 2, wb_n / 2, (u32)(secs / 2) };
+    u32 a = LIN(r->v86_es, DI(r)), n = 0;
+    for (u32 i = 0; i < 9 && n + 4 <= CX(r); i++, n += 4) wr32(a + n, v[i]);
+    CX(r) = (u16)n;
+    BX(r) = 0x564D;
+}
+
 /* ---- the read cache's lines: hash on the first sector, LRU list ---- */
 static u32 line_hash(u32 base) { return (base / LINE * 2654435761u) & hmask; }   /* (consecutive lines: different buckets) */
 
@@ -485,12 +528,13 @@ static int line_get(u32 base, u32 *out)          /* the line holding base, loade
     if (i != NIL) { line_front(i); *out = i; st_hit++; return 0; }
     st_load++;
     i = lru_tail;                                 /* the least recently used goes */
-    if (lines[i].lba != NIL) line_unhash(i);
+    if (lines[i].lba != NIL) { line_unhash(i); st_used--; }
     u32 n = disk_sectors - base < LINE ? disk_sectors - base : LINE;
     u8 *p = line_data(i);
     if (dev_io(base, n, p, 0)) return -1;         /* (stays empty, at the tail) */
     wb_overlay(base, n, p);                       /* the disk doesn't have those yet */
     lines[i].lba = base; lines[i].n = n;
+    st_used++;
     lines[i].hnext = hbuck[line_hash(base)];
     hbuck[line_hash(base)] = i;
     line_front(i);

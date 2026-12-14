@@ -76,6 +76,7 @@ struct regs;
 void lx_api(struct regs *r);                  /* INT 2Fh AX=5658h: E2FSCK, MKE2FS (kdos_host.c) */
 int lx_write_refused(int dev, u64 lba, u32 n); /* hd.c: a Linux drive's sectors */
 void log_api(struct regs *r);                 /* INT 2Fh AX=564Ch: DMESG.COM reads the log */
+void cache_api(struct regs *r);                /* VMCACHE: INT 2Fh AX=5643h (disk.c) */
 const char *log_save(void);                   /* the log into C:\VMDOS\VMDOS.LOG (0: done) */
 void *memcpy(void *d, const void *s, size_t n);
 void *memmove(void *d, const void *s, size_t n);

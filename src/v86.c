@@ -397,6 +397,7 @@ static void do_int(struct regs *r, int n, u16 ip0)
         return;
     }
     if (n == 0x2F && AX(r) == 0x564C) { log_api(r); return; }         /* DMESG */
+    if (n == 0x2F && AX(r) == 0x5643) { cache_api(r); return; }       /* VMCACHE */
     if (n == 0x2F && AX(r) == 0x564E) { net_api(r); return; }         /* VMPKT */
     if (n == 0x2F && AX(r) == 0x5649) { info_api(r); return; }        /* LSPCI / LSUSB */
     if (n == 0x2F && AX(r) == 0x5653) {                                 /* VMSPEED */
