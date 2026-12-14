@@ -105,6 +105,21 @@ static int probe_rd(u32 lba, u32 n, void *buf)
    once and serve the rest from memory. diskcache=MB sizes the read cache
    (default 8, 0: off).
 
+   Where it lives: RAM above 4 GiB first (PAE; a 64 GiB machine can give it
+   tens of GiB), seen through a 2 MiB window (cpu.c's kmap_window) whose 64
+   slots each show one line, slot = line % 64. That keeps the heap below
+   4 GiB (XMS, EMS, DPMI, VMHV's VM) as it was. Whatever RAM above 4 GiB
+   doesn't cover comes from the heap: at most half of what's free (XMS,
+   EMS and DPMI are sized after it, from what's left). The bookkeeping (about 28 bytes a line: 21 MiB for
+   24 GiB) is in the heap too, at most an eighth of it.
+
+   Lines are found through a hash on their first sector and replaced least
+   recently used first (a doubly linked list): constant time however big
+   the cache is. A big cache (CACHE_BIG and up) keeps big reads too (a
+   game loading its data, a second time from memory); a small one lets
+   them go straight to the disk, where they'd only push out everything
+   else.
+
    Writes are written back later: they go into the cached copy and into
    the write cache, and DOS goes on at once, so a game saving doesn't
    stand still while a slow USB stick takes its time. The write cache goes
@@ -120,19 +135,32 @@ static int probe_rd(u32 lba, u32 n, void *buf)
    out at once (DOS waiting) only when the cache is full (as much as the
    new write needs room for), before a restart and when vmdos stops.
    wcache=MB sizes it (default 4, at most 64; 0: every write straight to
-   the disk). */
+   the disk). It stays below 4 GiB: it's small, and the timer reads it. */
 #define LINE 64                                   /* sectors a cache line */
+#define LINE_BYTES (LINE * 512)
+#define NIL 0xFFFFFFFFu
+#define CACHE_BIG 4096                            /* lines (128 MiB): big reads are cached too */
+#define WSLOTS 64                                 /* lines the window shows at once (2 MiB) */
 #define RUN_MAX BOUNCE_SECS                       /* sectors a write-back command */
 #define WB_QUIET 250                              /* ms without writes before the timer writes back */
 #define WB_MAX_AGE 2000                           /* ms the oldest write waits at most (writes going on) */
 #define WB_GAP 10                                 /* ms between timer write-backs */
-static struct cline { u32 lba, n, used; } *lines; /* lba ~0: empty */
-static u8 *cdata;
-static u32 n_lines, stamp;
+static struct cline { u32 lba, n, prev, next, hnext; } *lines;   /* lba NIL: empty */
+static u32 n_lines, lru_head = NIL, lru_tail = NIL;              /* most / least recently used */
+static u32 st_hit, st_load, st_direct;           /* debug=1: line hits, lines loaded, sectors read past the cache */
+static u32 *hbuck, hmask;                         /* hash buckets (line indexes), their number - 1 */
+#define MAX_CHUNKS 40
+static struct { u32 first, count; u64 phys; u8 *low; } chunk[MAX_CHUNKS];   /* where lines' data is */
+static int n_chunks;
+static u32 high_lines;                            /* how many are above 4 GiB */
+static u64 *wpte;                                 /* the window's page table */
+static u8 *wbase;
+static u32 wtag[WSLOTS];                          /* line + 1 each slot shows (0: none) */
 static u8 *run;                                   /* a write-back run, put together */
 static u32 wb_cap, wb_n, wb_mask;                 /* sectors it holds at most, holds now; hash buckets - 1 */
 static u32 *wb_lba;                               /* a slot's sector (~0: free) */
 static int *wb_next, *wb_head, wb_free;           /* hash chains and the free list; buckets */
+static u32 *wb_live, *wb_pos;                     /* the slots in use, packed; a slot's place there */
 static u8 *wb_data;
 static u32 wb_last, wb_first, wb_ran, wb_cursor;  /* last write; when the oldest went in; last timer run; next sector in order */
 static int flushing, in_io;
@@ -150,43 +178,116 @@ static int dev_io(u32 lba, u32 n, void *buf, int write)  /* any length, through 
     return 0;
 }
 
-static u32 cmd_mb(const char *key, u32 def)
+static u32 cmd_mb(const char *key, u32 def, u32 max)
 {
     const char *o = strstr(cmdline, key);
     if (!o) return def;
     u32 mb = 0;
-    for (o += strlen(key); *o >= '0' && *o <= '9'; o++) mb = mb * 10 + (u32)(*o - '0');
-    return mb > 64 ? 64 : mb;
+    for (o += strlen(key); *o >= '0' && *o <= '9'; o++) mb = mb < 100000000u ? mb * 10 + (u32)(*o - '0') : mb;
+    return mb > max ? max : mb;
+}
+
+/* Line i's 32 KiB, where the CPU can get at it: until the next
+   line_data() call (a line above 4 GiB shares its window slot with others). */
+static u8 *line_data(u32 i)
+{
+    int c = 0;
+    while (c + 1 < n_chunks && i >= chunk[c + 1].first) c++;
+    u32 k = i - chunk[c].first;
+    if (chunk[c].low) return chunk[c].low + k * LINE_BYTES;
+    u32 s = i % WSLOTS;
+    u8 *p = wbase + s * LINE_BYTES;
+    if (wtag[s] != i + 1) {
+        u64 ph = chunk[c].phys + (u64)k * LINE_BYTES;
+        volatile u32 *e = (volatile u32 *)&wpte[s * (LINE_BYTES / 4096)];
+        for (u32 j = 0; j < LINE_BYTES / 4096; j++) {
+            u64 v = (ph + j * 4096) | 3;
+            e[2 * j + 1] = (u32)(v >> 32);                /* high half first: never a half-new entry that's present and wrong */
+            e[2 * j] = (u32)v;
+            __asm__ volatile("invlpg (%0)" :: "r"(p + j * 4096) : "memory");
+        }
+        wtag[s] = i + 1;
+    }
+    return p;
 }
 
 static void cache_init(void)
 {
-    u32 mb = cmd_mb("diskcache=", 8), wmb = cmd_mb("wcache=", 4);
-    if (mb && mb * 2 > phys_free() >> 20) mb = phys_free() >> 21;    /* never more than half the free RAM */
+    u32 mb = cmd_mb("diskcache=", 8, 1u << 20), wmb = cmd_mb("wcache=", 4, 64);
     run = phys_try_alloc(RUN_MAX * 512);
-    n_lines = mb * 32;                                              /* 32 KiB lines */
-    if (n_lines) {
-        lines = phys_try_alloc(n_lines * sizeof *lines);
-        cdata = phys_try_alloc(n_lines * LINE * 512);
-        if (!lines || !cdata) n_lines = 0;
-        for (u32 i = 0; i < n_lines; i++) lines[i].lba = ~0u;
+    u32 want = mb * 32;                                             /* 32 KiB lines */
+
+    /* how many: what was asked, what RAM there is above 4 GiB, and below
+       it at most half the free RAM (XMS, sized after this, gets less); the
+       bookkeeping at most an eighth of the heap */
+    u32 lo_max = phys_free() >> 21;                                 /* MiB: half the free RAM */
+    u64 hi_room = 0;
+    u32 wlin = 0;
+    if (want && phys_high_avail() >= LINE_BYTES && (wpte = kmap_window(&wlin)) != 0) {
+        wbase = (u8 *)(uintptr_t)wlin;
+        hi_room = phys_high_avail() / LINE_BYTES;
     }
+    u32 per = sizeof *lines + 2 * sizeof *hbuck, meta_max = phys_spare() / 8 / per;
+    if (want > meta_max) want = meta_max;
+    u32 hi_want = hi_room < want ? (u32)hi_room : want;
+    u32 lo_want = want - hi_want < lo_max * 32 ? want - hi_want : lo_max * 32;
+    u32 total = hi_want + lo_want;
+
+    if (total) {
+        u32 nb = 1;
+        while (nb < total) nb <<= 1;
+        lines = phys_try_alloc(total * sizeof *lines);
+        hbuck = phys_try_alloc(nb * sizeof *hbuck);
+        if (!lines || !hbuck) total = 0;
+        hmask = nb - 1;
+        for (u32 i = 0; i < nb && total; i++) hbuck[i] = NIL;
+    }
+    u32 got = 0;
+    while (total && got < hi_want && n_chunks < MAX_CHUNKS - 1) {   /* (one left for the low part) */
+        u64 len, p = phys_high_grab((u64)(hi_want - got) * LINE_BYTES, LINE_BYTES, &len);
+        if (!p) break;
+        chunk[n_chunks].first = got; chunk[n_chunks].count = (u32)(len / LINE_BYTES);
+        chunk[n_chunks].phys = p; chunk[n_chunks].low = 0;
+        got += chunk[n_chunks++].count;
+    }
+    high_lines = got;
+    if (total && got < total) {                                     /* the rest below 4 GiB, contiguous: halved till it fits */
+        u32 lo = total - got < lo_max * 32 ? total - got : lo_max * 32;
+        u8 *m = 0;
+        while (lo && !(m = phys_try_alloc(lo * LINE_BYTES))) lo /= 2;
+        if (m) {
+            chunk[n_chunks].first = got; chunk[n_chunks].count = lo;
+            chunk[n_chunks].phys = (u32)(uintptr_t)m; chunk[n_chunks++].low = m;
+            got += lo;
+        }
+    }
+    n_lines = total ? got : 0;
+    for (u32 i = 0; i < n_lines; i++) {                             /* all empty, in a row from head to tail */
+        lines[i].lba = NIL; lines[i].hnext = NIL;
+        lines[i].prev = i ? i - 1 : NIL;
+        lines[i].next = i + 1 < n_lines ? i + 1 : NIL;
+    }
+    if (n_lines) { lru_head = 0; lru_tail = n_lines - 1; }
+
     if (wmb * 4 > phys_free() >> 20) wmb = phys_free() >> 22;       /* at most a quarter of what's left */
     if (wmb && run) {
         u32 cap = wmb * 2048, nb = 1;
         while (nb < cap) nb <<= 1;
         wb_lba = phys_try_alloc(cap * sizeof *wb_lba);
         wb_next = phys_try_alloc(cap * sizeof *wb_next);
+        wb_live = phys_try_alloc(cap * sizeof *wb_live);
+        wb_pos = phys_try_alloc(cap * sizeof *wb_pos);
         wb_head = phys_try_alloc(nb * sizeof *wb_head);
         wb_data = phys_try_alloc(cap * 512);
-        if (wb_lba && wb_next && wb_head && wb_data) {
+        if (wb_lba && wb_next && wb_live && wb_pos && wb_head && wb_data) {
             wb_cap = cap; wb_mask = nb - 1;
             for (u32 i = 0; i < nb; i++) wb_head[i] = -1;
             for (u32 i = 0; i < cap; i++) { wb_lba[i] = ~0u; wb_next[i] = i + 1 < cap ? (int)i + 1 : -1; }
             wb_free = 0;
         }
     }
-    kprintf("disk: cache %u MiB, write-back %u MiB\n", n_lines / 32, wb_cap / 2048);
+    kprintf("disk: cache %u MiB (%u MiB of it above 4 GiB), write-back %u MiB\n", n_lines / 32, high_lines / 32, wb_cap / 2048);
+    if (n_lines < mb * 32) kprintf("disk: diskcache=%u asked for more than there is room for\n", mb);
 }
 
 /* ---- the write cache: sectors by LBA (a hash with chains) ---- */
@@ -205,7 +306,9 @@ static void wb_put(u32 lba, const u8 *s)          /* a slot must be free if lba 
         wb_lba[i] = lba;
         wb_next[i] = wb_head[lba & wb_mask];
         wb_head[lba & wb_mask] = i;
-        if (!wb_n++) wb_first = ticks;
+        if (!wb_n) wb_first = ticks;
+        wb_pos[i] = wb_n;
+        wb_live[wb_n++] = (u32)i;
     }
     if (fl_on && lba - fl_lba < fl_n) fl_again[(lba - fl_lba) / 32] |= 1u << ((lba - fl_lba) % 32);   /* newer than what's going out */
     memcpy(wb_data + (u32)i * 512, s, 512);
@@ -220,7 +323,9 @@ static void wb_drop(u32 lba)
             wb_lba[i] = ~0u;
             wb_next[i] = wb_free;
             wb_free = i;
-            wb_n--;
+            u32 last = wb_live[--wb_n];                  /* the last one in use takes its place */
+            wb_live[wb_pos[i]] = last;
+            wb_pos[last] = wb_pos[i];
             return;
         }
 }
@@ -265,7 +370,8 @@ static void fl_wait(void) { fl_check(1); }        /* the driver gives up after a
    command; bg: in the background if the driver can (wstart), else the
    usual way. The sectors it took: 0 when nothing waits. A failed write
    (in the foreground) is logged and its sectors let go (as before), so
-   this always gets somewhere. */
+   this always gets somewhere. Looks only at the slots in use (wb_live),
+   not the whole cache: this runs from the timer. */
 static u32 wb_run(int bg)
 {
     if (!wb_n || flushing) return 0;
@@ -273,9 +379,8 @@ static u32 wb_run(int bg)
     if (!wb_n) return 0;
     flushing = 1;
     u32 start = ~0u, lowest = ~0u;
-    for (u32 i = 0; i < wb_cap; i++) {
-        u32 l = wb_lba[i];
-        if (l == ~0u) continue;
+    for (u32 k = 0; k < wb_n; k++) {
+        u32 l = wb_lba[wb_live[k]];
         if (l < lowest) lowest = l;
         if (l >= wb_cursor && l < start) start = l;
     }
@@ -307,6 +412,7 @@ void disk_flush(void)
     if (in_io) return;
     while (wb_run(0)) ;
     fl_wait();
+    dbg(1, "disk: cache: %u hits, %u lines loaded, %u sectors read past it\n", st_hit, st_load, st_direct);
 }
 
 /* INT 13h reset: DOS wants the disk up to date; start now rather than
@@ -340,40 +446,85 @@ void disk_idle(void)
     wb_ran = ticks;
 }
 
-static u8 *line_data(u32 i) { return cdata + i * LINE * 512; }
+/* ---- the read cache's lines: hash on the first sector, LRU list ---- */
+static u32 line_hash(u32 base) { return (base / LINE * 2654435761u) & hmask; }   /* (consecutive lines: different buckets) */
+
+static u32 line_find(u32 base)
+{
+    for (u32 i = hbuck[line_hash(base)]; i != NIL; i = lines[i].hnext) if (lines[i].lba == base) return i;
+    return NIL;
+}
+
+static void line_unhash(u32 i)
+{
+    u32 *pp = &hbuck[line_hash(lines[i].lba)];
+    while (*pp != NIL && *pp != i) pp = &lines[*pp].hnext;
+    if (*pp == i) *pp = lines[i].hnext;
+    lines[i].hnext = NIL;
+    lines[i].lba = NIL;
+}
+
+static void line_front(u32 i)                     /* most recently used */
+{
+    if (lru_head == i) return;
+    struct cline *l = &lines[i];
+    if (l->prev != NIL) lines[l->prev].next = l->next;
+    if (l->next != NIL) lines[l->next].prev = l->prev;
+    if (lru_tail == i) lru_tail = l->prev;
+    l->prev = NIL; l->next = lru_head;
+    if (lru_head != NIL) lines[lru_head].prev = i;
+    lru_head = i;
+    if (lru_tail == NIL) lru_tail = i;
+}
+
+static u32 line_base(u32 lba) { return pstart + (lba - pstart) / LINE * LINE; }
 
 static int line_get(u32 base, u32 *out)          /* the line holding base, loaded if need be */
 {
-    u32 victim = 0, oldest = ~0u;
-    for (u32 i = 0; i < n_lines; i++) {
-        if (lines[i].lba == base) { lines[i].used = ++stamp; *out = i; return 0; }
-        if (lines[i].used < oldest) { oldest = lines[i].used; victim = i; }
-    }
+    u32 i = line_find(base);
+    if (i != NIL) { line_front(i); *out = i; st_hit++; return 0; }
+    st_load++;
+    i = lru_tail;                                 /* the least recently used goes */
+    if (lines[i].lba != NIL) line_unhash(i);
     u32 n = disk_sectors - base < LINE ? disk_sectors - base : LINE;
-    lines[victim].lba = ~0u;
-    if (dev_io(base, n, line_data(victim), 0)) return -1;
-    wb_overlay(base, n, line_data(victim));      /* the disk doesn't have those yet */
-    lines[victim].lba = base; lines[victim].n = n; lines[victim].used = ++stamp;
-    *out = victim;
+    u8 *p = line_data(i);
+    if (dev_io(base, n, p, 0)) return -1;         /* (stays empty, at the tail) */
+    wb_overlay(base, n, p);                       /* the disk doesn't have those yet */
+    lines[i].lba = base; lines[i].n = n;
+    lines[i].hnext = hbuck[line_hash(base)];
+    hbuck[line_hash(base)] = i;
+    line_front(i);
+    *out = i;
     return 0;
+}
+
+/* Copies between the cached lines that hold any of [lba, lba + n) and buf:
+   to_lines, buf's sectors into them (a write); else theirs into buf. */
+static void lines_sync(u32 lba, u32 n, u8 *buf, int to_lines)
+{
+    for (u32 b = line_base(lba); b < lba + n; b += LINE) {
+        u32 i = line_find(b);
+        if (i == NIL) continue;
+        u32 lo = b > lba ? b : lba, hi = b + lines[i].n < lba + n ? b + lines[i].n : lba + n;
+        if (hi <= lo) continue;
+        u8 *p = line_data(i) + (lo - b) * 512, *q = buf + (lo - lba) * 512;
+        if (to_lines) memcpy(p, q, (hi - lo) * 512);
+        else memcpy(q, p, (hi - lo) * 512);
+    }
 }
 
 /* The partition's sectors, through the cache. */
 static int part_read(u32 lba, u32 n, u8 *d)
 {
-    if (!n_lines || n >= LINE) {                  /* big reads straight from the disk (they'd only evict) */
+    if (!n_lines || (n >= LINE && n_lines < CACHE_BIG)) {   /* big reads straight from the disk (they'd only evict) */
+        st_direct += n;
         if (dev_io(lba, n, d, 0)) return -1;
         wb_overlay(lba, n, d);
-        for (u32 i = 0; i < n_lines; i++)         /* cached lines may be newer than the disk */
-            if (lines[i].lba != ~0u && lines[i].lba < lba + n && lines[i].lba + lines[i].n > lba) {
-                u32 a = lines[i].lba > lba ? lines[i].lba : lba;
-                u32 b = lines[i].lba + lines[i].n < lba + n ? lines[i].lba + lines[i].n : lba + n;
-                memcpy(d + (a - lba) * 512, line_data(i) + (a - lines[i].lba) * 512, (b - a) * 512);
-            }
+        if (n_lines) lines_sync(lba, n, d, 0);    /* cached lines may be newer than the disk */
         return 0;
     }
     while (n) {
-        u32 base = pstart + (lba - pstart) / LINE * LINE, off = lba - base, k = LINE - off, li;
+        u32 base = line_base(lba), off = lba - base, k = LINE - off, li;
         if (k > n) k = n;
         if (line_get(base, &li)) return -1;
         memcpy(d, line_data(li) + off * 512, k * 512);
@@ -384,12 +535,7 @@ static int part_read(u32 lba, u32 n, u8 *d)
 
 static int part_write(u32 lba, u32 n, const u8 *s)
 {
-    for (u32 i = 0; i < n_lines; i++)              /* cached copies first */
-        if (lines[i].lba != ~0u && lines[i].lba < lba + n && lines[i].lba + lines[i].n > lba) {
-            u32 a = lines[i].lba > lba ? lines[i].lba : lba;
-            u32 b = lines[i].lba + lines[i].n < lba + n ? lines[i].lba + lines[i].n : lba + n;
-            memcpy(line_data(i) + (a - lines[i].lba) * 512, s + (a - lba) * 512, (b - a) * 512);
-        }
+    if (n_lines) lines_sync(lba, n, (u8 *)s, 1);   /* cached copies first */
     if (!wb_cap || flushing) return dev_io(lba, n, (void *)s, 1);
     if (n > wb_cap / 2) {                          /* too big to hold: straight out, older copies of it dropped */
         for (u32 k = 0; k < n && wb_n; k++) wb_drop(lba + k);

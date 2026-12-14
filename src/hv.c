@@ -902,6 +902,8 @@ static const char *const hv_err[] = {
     "not with video=vbe (the VM has no way to the video card's own BIOS)",
 };
 static int vmx;                       /* Intel VT-x (hvvmx.c) instead of AMD-V */
+void xms_restart(void);
+void ems_restart(void);
 int vmx_check(void);
 int vmx_setup(u8 *shadow);
 void vmx_guest_init(void);
@@ -919,12 +921,20 @@ static int hv_setup(void)
         if (m) { mb = 0; for (m += 6; *m >= '0' && *m <= '9'; m++) mb = mb * 10 + (u32)(*m - '0'); }
         if (mb < 9) mb = 9;
         if (mb > 512) mb = 512;
-        for (;;) {
+        u32 asked = mb;
+        vm_top = mb << 20;
+        ext = phys_try_alloc(VM_TOP - EXT_START);
+        if (!ext) {                                               /* the DOS being replaced still holds its XMS and EMS: */
+            ems_restart();                                        /* they go back now rather than in vm_reset_machine, */
+            xms_restart();                                        /* so the VM isn't made smaller for memory about to be free */
+            ext = phys_try_alloc(VM_TOP - EXT_START);
+        }
+        while (!ext && mb > 9) {
+            mb = mb / 2 < 9 ? 9 : mb / 2;
             vm_top = mb << 20;
             ext = phys_try_alloc(VM_TOP - EXT_START);
-            if (ext || mb <= 9) break;
-            mb = mb / 2 < 9 ? 9 : mb / 2;
         }
+        if (ext && mb < asked) kprintf("VMHV: only %u MB free in one piece for the VM (vmmem=%u)\n", mb, asked);
     }
     if (!ext) return 4;
     if (vmx) {                                                    /* the VMCB is VT-x's shadow of the VMCS */

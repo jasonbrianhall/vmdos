@@ -74,7 +74,43 @@ u32 ram_top_addr(void) { return ram_top; }
 static u32 ram_usable;
 static u64 ram_high;                           /* RAM above 4 GiB: out of reach, never touched */
 u32 phys_total(void) { return ram_usable; }
-u64 phys_unreachable(void) { return ram_high; }
+
+/* ---- RAM above 4 GiB ----
+   Out of the identity map's reach, but a PAE page entry can point
+   anywhere: disk.c's read cache lives up here (through kmap_window) and
+   leaves the heap below 4 GiB to XMS, EMS, DPMI and VMHV. Handed out once,
+   never given back. Only with PAE. */
+#define MAX_HIGH 32
+static struct { u64 lo, hi; } hr[MAX_HIGH];
+static int nhr;
+static u64 high_used;
+static int pae;
+u64 phys_unreachable(void) { return ram_high - high_used; }   /* (virtio-balloon: counted free) */
+u64 phys_high_avail(void)
+{
+    u64 n = 0;
+    if (pae) for (int i = 0; i < nhr; i++) n += hr[i].hi - hr[i].lo;
+    return n;
+}
+/* A piece of RAM above 4 GiB: at most max bytes, a multiple of gran (a
+   multiple of 4 KiB), from the first range with a granule left. Its
+   physical address, *len its length; 0 when there's none. */
+u64 phys_high_grab(u64 max, u32 gran, u64 *len)
+{
+    *len = 0;
+    if (!pae || max < gran) return 0;
+    for (int i = 0; i < nhr; i++) {
+        u64 room = (hr[i].hi - hr[i].lo) / gran * gran;
+        if (!room) continue;
+        u64 n = room < max / gran * gran ? room : max / gran * gran;
+        u64 p = hr[i].lo;
+        hr[i].lo += n;
+        high_used += n;
+        *len = n;
+        return p;
+    }
+    return 0;
+}
 u32 phys_spare(void) { u32 f = phys_free(); return f > HEAP_RESERVE ? f - HEAP_RESERVE : 0; }
 
 #define LOW_END 0x1000000u
@@ -91,7 +127,6 @@ u32 phys_spare(void) { u32 f = phys_free(); return f > HEAP_RESERVE ? f - HEAP_R
 static u32 *page_dir;                 /* non-PAE: the page directory */
 static u64 *pdpt;                     /* PAE: 4 entries, then 4 page directories */
 static u64 *pae_pd[4];
-static int pae;
 static u32 mmio_window = LOW_ALIAS;   /* MMIO above 4 GiB gets linear space below here */
 static u8 *guest_ram;
 static int paging_on;
@@ -479,6 +514,27 @@ u32 linear_hole(u32 len, u32 align)
     return 0;
 }
 
+/* A 2 MiB stretch of linear space for looking at RAM above 4 GiB: its
+   page table (512 PAE entries, all empty), *lin where it is; 0 without
+   PAE. It sits in the top 16 MiB next to LOW_ALIAS, which nothing maps
+   identity (MMIO goes below mmio_window, which starts under LOW_ALIAS), so
+   a device found later can never land on it. The caller fills the entries
+   and INVLPGs what it changes; only the boot CPU looks through it (the
+   helper CPU and the VM's nested tables never do). */
+u64 *kmap_window(u32 *lin)
+{
+    if (!pae) return 0;
+    for (u32 w = LOW_ALIAS + (2u << 20); w && w < 0xFFE00000u; w += 2u << 20) {
+        if (isa_dma_phys >= GUEST_TOP && LOW_ALIAS + isa_dma_phys - w < (2u << 20)) continue;
+        int used = 0;
+        for (u32 a = w; a - w < (2u << 20) && !used; a += 4096) used = page_phys(a) != 0;
+        if (used) continue;
+        *lin = w;
+        return (u64 *)pt_for(w);
+    }
+    return 0;
+}
+
 /* Firmware tables (ACPI) below 4 GiB, to read: linear space below the
    MMIO window, never identity (below 16 MiB that's the guest's and DPMI's). */
 void *map_firmware(u32 phys, u32 len)
@@ -791,7 +847,13 @@ void kmain(u32 magic, struct mb_info *mb)
             u64 b = *(u64 *)(p + 4), l = *(u64 *)(p + 12);
             if (*(u32 *)(p + 20) != 1) continue;
             u64 top = b + l;
-            if (top > 0x100000000ull) ram_high += top - (b > 0x100000000ull ? b : 0x100000000ull);
+            if (top > 0x100000000ull) {
+                u64 lo = b > 0x100000000ull ? b : 0x100000000ull;
+                ram_high += top - lo;
+                lo = (lo + 4095) & ~4095ull;
+                u64 hi = top & ~4095ull;
+                if (hi > lo && nhr < MAX_HIGH) { hr[nhr].lo = lo; hr[nhr].hi = hi; nhr++; }
+            }
             if (b >= 0xFFFFF000ull) continue;
             if (top > 0xFFFFF000ull) top = 0xFFFFF000ull;
             rgn[nr].b = (u32)b; rgn[nr].t = (u32)top; nr++;

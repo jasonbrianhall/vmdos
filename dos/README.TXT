@@ -145,7 +145,7 @@ BOOT OPTIONS
     cd=/ISOS/GAME.ISO     ISO in the CD drive at boot
     cdrives=N             Up to 4 CD drives
     fda=/DISKS/BOOT.IMG   Floppy image in A: at boot (boot=a boots it)
-    diskcache=MB          C: cache (0 turns it off)
+    diskcache=MB          C: cache (0 turns it off; above 4 GiB if there's RAM there)
     wcache=MB             C: write-back cache (default 4, 0: write through)
     usb=off  ide=off  ehci=off  c=ram
     volume=N              start at N% volume (as VMVOLUME N)

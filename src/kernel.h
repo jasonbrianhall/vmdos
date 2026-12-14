@@ -138,7 +138,10 @@ u32 phys_largest(void);                       /* the biggest piece phys_alloc co
 u32 phys_spare(void);                         /* phys_free less HEAP_RESERVE */
 u32 ram_top_addr(void);                       /* the end of RAM below 4 GiB */
 u32 phys_total(void);                         /* usable RAM below 4 GiB (the firmware's map) */
-u64 phys_unreachable(void);                   /* usable RAM above 4 GiB, which vmdos never uses */
+u64 phys_unreachable(void);                   /* usable RAM above 4 GiB that nothing has taken */
+u64 phys_high_avail(void);                    /* RAM above 4 GiB still to be had (0 without PAE) */
+u64 phys_high_grab(u64 max, u32 gran, u64 *len);   /* a piece of it, for good: physical address, 0 none */
+u64 *kmap_window(u32 *lin);                   /* 2 MiB of linear space to map it through: its page table */
 void set_user(u32 lin, u32 len, int user);    /* ring 3 access to these pages */
 void *map_mmio64_user(u64 phys, u32 len);
 u32 guest_phys(u32 lin);                      /* physical page behind guest linear lin */
