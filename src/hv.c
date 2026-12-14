@@ -6,7 +6,7 @@
    kernels) can't have it. VMHV restarts the PC's DOS inside an AMD-V
    guest instead: the guest owns ring 0, its own descriptor tables, paging
    and memory manager, and sees a 386 with 640 KB of conventional memory
-   and extended memory up to 32-256 MB by the free RAM (vmmem=N for N MB), nothing else. vmdos stays
+   and extended memory up to 32-512 MB by the free RAM (vmmem=N for N MB), nothing else. vmdos stays
    underneath as the hardware:
 
    - Memory: the nested page tables (NPT) give guest-physical 0-1 MB the
@@ -107,7 +107,8 @@
 static u32 vm_top = 9u << 20;         /* guest RAM: 0-640K, (UMB area), 1 MB up to here (vmmem=, MB) */
 #define VM_TOP    vm_top
 #define VM_AUTO_MIN 32                  /* MB: the VM's RAM without vmmem= (from the free heap) */
-#define VM_AUTO_MAX 256
+#define VM_AUTO_MAX 512
+#define VM_MAX_MB (HV_LFB >> 20)          /* vmmem= at most: up to the VESA framebuffer (3.5 GB) */
 #define HV_LFB    0xE0000000u           /* the VESA framebuffer, as the VM sees it */
 #define HV_BAR_MAX (512u << 20)         /* video=vbe: at most this much of a card BAR in the VM */
 #define EXT_START 0x110000u           /* above the HMA, which is guest_ram's */
@@ -941,6 +942,18 @@ int vmx_setup(u8 *shadow);
 void vmx_guest_init(void);
 void vmx_run(u8 *shadow, u32 *g);
 
+/* The VM's RAM above 1 MB+64K, mb MB in all (vm_top set): one piece of
+   the heap, with room left after it for the nested tables built next
+   (NPT, and VT-x's EPT too: a 4 KB table per 2 MB each) and the heap's
+   reserve. NULL when it isn't there. */
+static u8 *vm_ram(u32 mb)
+{
+    vm_top = mb << 20;
+    u8 *p = phys_try_alloc(VM_TOP - EXT_START);
+    if (p && phys_spare() < ((mb >> 1) + 16) * 4096u * 2) { phys_release(p, VM_TOP - EXT_START); p = 0; }
+    return p;
+}
+
 static int hv_setup(void)
 {
     int e = svm_check();
@@ -950,29 +963,27 @@ static int hv_setup(void)
     if (!ext) {                                                   /* vmmem=N (MB; not given: VM_AUTO_*): halved until it fits */
         /* Not given: half of what the heap has spare now (the outgoing
            DOS's XMS and EMS come from it as they're used, so this is what
-           vmdos can do without), 32-256 MB. 32 MB was too little for a
+           vmdos can do without), 32-512 MB. 32 MB was too little for a
            program on CWSDPMI that wants room (DOSBox and its emulated
-           RAM: it swapped to C:\CWSDPMI.SWP); 256 MB stays within what
-           Windows 3.x and 9x take without tuning. */
+           RAM: it swapped to C:\CWSDPMI.SWP). vmmem=N: as much as asked,
+           up to VM_MAX_MB (the VESA framebuffer's place), if it's there. */
         u32 mb = phys_spare() >> 21;
         if (mb < VM_AUTO_MIN) mb = VM_AUTO_MIN;
         if (mb > VM_AUTO_MAX) mb = VM_AUTO_MAX;
         const char *m = strstr(cmdline, "vmmem=");
-        if (m) { mb = 0; for (m += 6; *m >= '0' && *m <= '9'; m++) mb = mb * 10 + (u32)(*m - '0'); }
+        if (m) { mb = 0; for (m += 6; *m >= '0' && *m <= '9'; m++) if (mb < 100000) mb = mb * 10 + (u32)(*m - '0'); }
         if (mb < 9) mb = 9;
-        if (mb > 512) mb = 512;
+        if (mb > VM_MAX_MB) mb = VM_MAX_MB;
         u32 asked = mb;
-        vm_top = mb << 20;
-        ext = phys_try_alloc(VM_TOP - EXT_START);
+        ext = vm_ram(mb);
         if (!ext) {                                               /* the DOS being replaced still holds its XMS and EMS: */
             ems_restart();                                        /* they go back now rather than in vm_reset_machine, */
             xms_restart();                                        /* so the VM isn't made smaller for memory about to be free */
-            ext = phys_try_alloc(VM_TOP - EXT_START);
+            ext = vm_ram(mb);
         }
         while (!ext && mb > 9) {
             mb = mb / 2 < 9 ? 9 : mb / 2;
-            vm_top = mb << 20;
-            ext = phys_try_alloc(VM_TOP - EXT_START);
+            ext = vm_ram(mb);
         }
         if (ext && mb < asked) kprintf("VMHV: only %u MB free in one piece for the VM (vmmem=%u)\n", mb, asked);
         if (ext) kprintf("VMHV: the VM has %u MB of RAM%s\n", mb, m ? "" : " (vmmem=N for another size)");
