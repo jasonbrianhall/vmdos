@@ -47,6 +47,7 @@ FILE_LICENCE ( GPL2_OR_LATER );
 extern const struct vmd_kapi *K;
 extern int vmdlib_init ( const struct vmd_kapi *k, uint32_t heap_bytes );
 extern void vmdlib_exit ( void );
+extern void vmdlib_heap ( uint32_t *used, uint32_t *nused, uint32_t *free_, uint32_t *largest );
 extern int vsnprintf ( char *buf, size_t n, const char *fmt, va_list ap );
 
 #define LOG( ... ) K->log ( "ath9k: " __VA_ARGS__ )
@@ -558,12 +559,36 @@ void netdev_rx ( struct net_device *netdev, struct io_buffer *iobuf ) {
 static void scan_step ( struct net80211_device *dev );
 static void note_progress ( struct net80211_device *dev );
 
+/* net80211 keeps management frames (beacons, every network's, ten a second
+   each) for a probe to read while dev->keep_mgmt is on: should it be left on,
+   they'd fill the heap. A probe reads only the latest: cap them. */
+#define MAX_MGMT_QUEUED 64
+static unsigned mgmt_trimmed;
+
+static void trim_mgmt ( struct net80211_device *dev ) {
+	struct io_buffer *iob;
+	unsigned n = 0;
+
+	if ( ! dev )
+		return;
+	list_for_each_entry ( iob, &dev->mgmt_queue, list )
+		n++;
+	while ( n-- > MAX_MGMT_QUEUED ) {
+		iob = list_first_entry ( &dev->mgmt_queue, struct io_buffer, list );
+		list_del ( &iob->list );
+		free_iob ( iob );
+		if ( mgmt_trimmed++ == 0 )
+			LOG ( "management frames piling up (keep_mgmt %d, probing %d): dropping the oldest\n",
+			      dev->keep_mgmt, dev->ctx.probe != NULL );
+	}
+}
 static void run ( struct net_device *netdev ) {
 	struct net80211_device *dev = net80211_get ( netdev );
 	int i;
 	if ( netdev->state & NETDEV_OPEN )
 		netdev->op->poll ( netdev );
 	note_progress ( dev );			/* (after each step: a try can pass and fail within a tick) */
+	trim_mgmt ( dev );
 	scan_step ( dev );
 	timers_poll();
 	for ( i = 0; i < 8 && step_one(); i++ )
@@ -979,6 +1004,18 @@ static int a_control ( struct vmd_card *c, int op, void *vbuf, unsigned len ) {
 			n += snprintf ( buf + n, len - n, " \"%s\"%s%s", st.ssid,
 					st.state == VMD_WIFI_FAILED ? ": " : "", st.state == VMD_WIFI_FAILED ? st.error_text : "" );
 		n += snprintf ( buf + n, len - n, " (VMWIFI joins networks)" );
+		{
+			uint32_t used, nused, fr, big;
+			unsigned q = 0;
+			struct io_buffer *iob;
+			vmdlib_heap ( &used, &nused, &fr, &big );
+			list_for_each_entry ( iob, &dev->mgmt_queue, list )
+				q++;
+			n += snprintf ( buf + n, len - n, "\r\n  heap: %u KB used in %u blocks, %u KB free (largest %u KB);"
+					" management frames queued %u (keeping them: %d, dropped %u)",
+					( unsigned ) ( used >> 10 ), ( unsigned ) nused, ( unsigned ) ( fr >> 10 ),
+					( unsigned ) ( big >> 10 ), q, dev->keep_mgmt, mgmt_trimmed );
+		}
 		if ( vmd_ath9k_status )
 			n += vmd_ath9k_status ( dev, buf + n, len - n );
 		return 0;

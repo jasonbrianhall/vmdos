@@ -22,6 +22,15 @@ int vmdlib_init(const struct vmd_kapi *k, uint32_t heap_bytes)
     return 0;
 }
 
+void vmdlib_heap(uint32_t *used, uint32_t *nused, uint32_t *free_, uint32_t *largest)
+{
+    *used = *nused = *free_ = *largest = 0;
+    for (struct blk *b = heap; b; b = b->next) {
+        if (b->free) { *free_ += b->size; if (b->size > *largest) *largest = b->size; }
+        else { *used += b->size; (*nused)++; }
+    }
+}
+
 void vmdlib_exit(void)
 {
     if (heap) K->page_free(heap, heap_len);
