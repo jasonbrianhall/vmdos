@@ -10,7 +10,7 @@
 namespace net {
 
 // card kinds, as INT 2Fh AX=564Eh BL=0 (CH) and BL=6 report them
-enum { KIND_NONE, KIND_E1000, KIND_RTL8139, KIND_R8169, KIND_USB, KIND_TG3, KIND_IGB, KIND_IGC, KIND_ALX, KIND_ATL1C, KIND_VIRTIO, KIND_HYPERV, KIND_TULIP, KIND_NE2000 };
+enum { KIND_NONE, KIND_E1000, KIND_RTL8139, KIND_R8169, KIND_USB, KIND_TG3, KIND_IGB, KIND_IGC, KIND_ALX, KIND_ATL1C, KIND_VIRTIO, KIND_HYPERV, KIND_TULIP, KIND_NE2000, KIND_MODULE };
 const int QLEN = 64, FRAME_MAX = 1536, MAXCARDS = 8;
 
 struct Stats { uint32_t rx, tx, rx_bytes, tx_bytes, rx_err, tx_err, dropped; };
@@ -96,6 +96,9 @@ struct Card {
         struct {                                // Hyper-V (nic_netvsc.cpp): no PCI device, its own state
             void* st;
         } h;
+        struct {                                // a loadable module's card (module.cpp): its struct vmd_card
+            void* vc;
+        } m;
         struct {                                // USB (CDC-ECM): its address can't be changed, so while
             bool spoof;                         // DOS's differs the adapter takes everything and vmdos filters
         } u;
@@ -125,6 +128,15 @@ inline uint8_t link_info(unsigned mbps, int full)
     for (unsigned i = 0; i < sizeof link_speeds / sizeof link_speeds[0]; i++) if (link_speeds[i] == mbps) n = (uint8_t)(i + 1);
     return (uint8_t)(n << 3 | (full >= 0 ? 4 : 0) | (full > 0 ? 2 : 0));
 }
+// module.cpp: cards that loadable modules drive
+bool pci_claimed(const PciDevice& d);           // a card already has it
+Card* add_card();                               // a free slot (0: none)
+void card_started(Card& c);                     // log it; use it if nothing else is
+void card_rx(Card& c, const uint8_t* f, unsigned len);   // a frame in from it
+bool card_room(Card& c);
+bool ready();
+bool start_card(Card& c);                       // its driver's init (card_start)                                   // the network is up (not net=off)
+
 extern const NicDriver nic_e1000, nic_igb, nic_igc, nic_rtl8139, nic_r8169, nic_tg3, nic_alx, nic_atl1c, nic_virtio, nic_netvsc, nic_tulip, nic_ne2k, nic_usb;
 
 inline uint32_t r32(Card& c, int r) { return *(volatile uint32_t*)(c.mm + r); }

@@ -1,0 +1,8 @@
+C:\LIB\FIRMWARE: firmware files for vmdos's loadable drivers (C:\LIB\MODULES).
+
+Copy them here under the same paths as Linux's /lib/firmware (from the
+linux-firmware package), e.g. C:\LIB\FIRMWARE\ath10k\QCA6174\hw3.0\...
+VMMOD LOAD reads the files a module asks for from here (long names need
+DOSLFN, which AUTOEXEC.BAT loads).
+
+ATH9K.VMD (Atheros AR5416..AR9485, AR9565) needs no firmware.
