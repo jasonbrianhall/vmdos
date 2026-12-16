@@ -60,6 +60,7 @@ struct bss {
 	u64 replay;
 	int state;			/* 0 none, 1 sent msg 1, 3 sent msg 3, 4 done */
 	struct net80211_crypto *pairwise;	/* CCMP, after msg 4 */
+	struct net80211_crypto *group;		/* CCMP with the GTK: broadcasts */
 	unsigned echoed, decrypted;
 };
 
@@ -226,8 +227,18 @@ static void wpa_rx ( struct sim *s, struct bss *b, const u8 *sta, u8 *e, size_t 
 	memset ( k->mic, 0, 16 );
 	hmac_sha1 ( b->ptk.kck, 16, e, elen, mic );
 	if ( ! ( info & EAPOL_KEY_INFO_KEY_MIC ) || memcmp ( mic, want, 16 ) != 0 ) {
-		LOG ( "\"%s\": handshake %d/4 from the station: BAD MIC (wrong passphrase?)\n",
+		LOG ( "\"%s\": handshake %d/4 from the station: BAD MIC (wrong passphrase?): deauthenticating\n",
 		      b->ssid, b->state == 1 ? 2 : 4 );
+		/* as routers do: away with it, reason 15 (4-way handshake timeout) */
+		{
+			struct io_buffer *r = frame ( IEEE80211_TYPE_MGMT | IEEE80211_STYPE_DEAUTH, sta, b->bssid, b->bssid, 2 );
+			if ( r ) {
+				u16 *reason = iob_put ( r, 2 );
+				*reason = cpu_to_le16 ( 15 );
+				air ( s, r );
+			}
+		}
+		b->state = 0;
 		return;
 	}
 
@@ -256,6 +267,12 @@ static void wpa_rx ( struct sim *s, struct bss *b, const u8 *sta, u8 *e, size_t 
 			memcpy ( b->pairwise, &ccmp_crypto, sizeof ( ccmp_crypto ) );
 			b->pairwise->priv = b->pairwise + 1;
 			b->pairwise->init ( b->pairwise, &b->ptk.tk, 16, rsc );
+		}
+		b->group = zalloc ( sizeof ( *b->group ) + ccmp_crypto.priv_len );
+		if ( b->group ) {
+			memcpy ( b->group, &ccmp_crypto, sizeof ( ccmp_crypto ) );
+			b->group->priv = b->group + 1;
+			b->group->init ( b->group, b->gtk, 16, rsc );
 		}
 		b->state = 4;
 	}
@@ -364,6 +381,21 @@ static int sim_transmit ( struct net80211_device *dev, struct io_buffer *iob ) {
 			}
 			air ( s, r );
 			b->echoed++;
+		}
+		/* and as a broadcast from the peer too (group key, as IPv6
+		   router advertisements, ARP requests and the like come) */
+		if ( ( r = frame ( IEEE80211_TYPE_DATA | IEEE80211_STYPE_DATA | IEEE80211_FC_FROMDS,
+				   bcast, b->bssid, sim_peer, len + 16 ) ) ) {
+			u8 *p = iob_put ( r, len );
+			memcpy ( p, body, len );
+			if ( len >= 12 )
+				memcpy ( p + 8, "bcst", 4 );
+			if ( b->group ) {
+				struct io_buffer *e = b->group->encrypt ( b->group, r );
+				free_iob ( r );
+				r = e;
+			}
+			air ( s, r );
 		}
 		break; }
 	}

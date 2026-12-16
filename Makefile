@@ -411,7 +411,7 @@ C_ONLY_MAP   += $(BUILD)/modules/ATH9K.VMD=LIB/MODULES/ATH9K.VMD dos/lib/FIRMWAR
 # TCP/IP (IPv4 + IPv6) and the DOSBox IPX bridge, in C:\VMDOS\NET: built with
 # Open Watcom on mTCP (make net), committed prebuilt in net/bin.
 NET_FILES := net/bin/VMTCP.EXE net/bin/DHCP.EXE net/bin/PING.EXE net/bin/NSLOOKUP.EXE net/bin/NTPDATE.EXE net/bin/VMIPXBOX.EXE \
-             net/bin/VMDOSNET.EXE \
+             net/bin/VMDOSNET.EXE net/bin/VMWIFI.EXE \
              dos/net/VMTCP.CFG     # the default settings (kept when esp.img is updated)
 DOS_DEPS  := $(FREEDOS)/KERNEL.SYS $(FREEDOS)/COMMAND.COM dos/FDCONFIG.SYS dos/AUTOEXEC.BAT dos/KDOSEXEC.BAT dos/STARTNET.BAT dos/README.TXT $(VMDOS_FILES) $(NET_FILES) $(C_ONLY_DEPS)
 DOS_FILES := $(FREEDOS)/KERNEL.SYS $(FREEDOS)/COMMAND.COM dos/FDCONFIG.SYS dos/AUTOEXEC.BAT dos/KDOSEXEC.BAT dos/STARTNET.BAT dos/README.TXT \
@@ -811,7 +811,7 @@ endif
 clean:
 	rm -rf build build-486 .vmdos-cpu vmdos.elf vmdos.iso vmdos.efi dos.img esp.img
 
-# Rebuild net/bin (VMTCP, DHCP, PING, NSLOOKUP, NTPDATE, VMIPXBOX, VMDOSNET) with Open
+# Rebuild net/bin (VMTCP, DHCP, PING, NSLOOKUP, NTPDATE, VMIPXBOX, VMDOSNET, VMWIFI) with Open
 # Watcom. WATCOM=/path uses an installed copy; otherwise make watcom (run by
 # make net) fetches one into .watcom/ the first time (tools/fetch-watcom.sh).
 WATCOM ?= $(CURDIR)/.watcom

@@ -416,6 +416,21 @@ int vmd_ath9k_status(struct net80211_device *dev, char *buf, unsigned len)
 	return n;
 }
 
+/* vmdos: take another station address (the one DOS already uses, after
+   VMNIC switched cards): the chip's, now and at every reset after */
+void vmd_ath9k_set_mac(struct net80211_device *dev, const u8 *mac)
+{
+	struct ath_softc *sc = dev->priv;
+	struct ath_hw *ah = sc->sc_ah;
+	struct ath_common *common = ath9k_hw_common(ah);
+
+	memcpy(common->macaddr, mac, ETH_ALEN);
+	REG_WRITE(ah, AR_STA_ID0, get_unaligned_le32(common->macaddr));
+	REG_WRITE(ah, AR_STA_ID1, (REG_READ(ah, AR_STA_ID1) & 0xffff0000) |
+		  get_unaligned_le16(common->macaddr + 4));
+	ath_hw_setbssidmask(common);
+}
+
 void ath_isr(struct net80211_device *dev)
 {
 #define SCHED_INTR (				\

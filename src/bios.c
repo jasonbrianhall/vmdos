@@ -640,7 +640,8 @@ int bios_service(struct regs *r, int id, int via_stub)
         else if (AX(r) == 0x5643) cache_api(r);                 /* VMCACHE.COM: likewise */
         else if (AX(r) == 0x5644) cd_api(r);                    /* VMCD.SYS / VMCD.COM: likewise */
         else if (AX(r) == 0x564E) net_api(r);
-        else if (AX(r) == 0x564F) { void module_api(struct regs *r); module_api(r); }   /* VMMOD.COM: loadable modules (module.cpp) */                   /* VMPKT.COM: likewise */
+        else if (AX(r) == 0x564F) { void module_api(struct regs *r); module_api(r); }   /* VMMOD.COM: loadable modules (module.cpp) */
+        else if (AX(r) == 0x5677) { void wifi_api(struct regs *r); wifi_api(r); }       /* VMWIFI.EXE: wireless cards (module.cpp) */                   /* VMPKT.COM: likewise */
         else if (AX(r) == 0x5649) info_api(r);                  /* LSPCI.COM / LSUSB.COM: likewise */
         else if (AX(r) == 0x5652) { void kdos_fs9p_api(struct regs *r); kdos_fs9p_api(r); }   /* VMDOSNET.COM: likewise (kdos_host.c) */
         else if (AX(r) == 0x5658) lx_api(r);                    /* E2FSCK / MKE2FS: likewise (kdos_host.c) */
