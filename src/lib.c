@@ -250,12 +250,10 @@ static void serial_putc(char c)
 static char logbuf[16384];
 static u32 logpos;
 
-void kprintf(const char *fmt, ...)
+void kvprintf(const char *fmt, va_list ap)
 {
     char buf[256], ts[24];
-    va_list ap; va_start(ap, fmt);
     vsnprintf(buf, sizeof buf, fmt, ap);
-    va_end(ap);
     rlock_take(&log_lock);                        /* the helper CPU logs too */
     for (char *p = buf; *p; p++) {
         if (at_bol && tsc_per_ms && log_times && *p != '\n') {
@@ -270,6 +268,13 @@ void kprintf(const char *fmt, ...)
         logbuf[logpos++ % sizeof logbuf] = *p;
     }
     rlock_drop(&log_lock);
+}
+
+void kprintf(const char *fmt, ...)
+{
+    va_list ap; va_start(ap, fmt);
+    kvprintf(fmt, ap);
+    va_end(ap);
 }
 
 /* The log so far onto the boot console, when it starts late (a
