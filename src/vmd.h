@@ -1,0 +1,117 @@
+/* vmd.h: loadable kernel modules (.VMD), the interface between vmdos and them.
+
+   A module is a relocatable 32-bit ELF object (ld -r), loaded after boot by
+   VMMOD.COM from DOS (usually C:\LIB\MODULES\NAME.VMD). The kernel lays its
+   sections out in its own memory, applies the R_386_32 / R_386_PC32 / PLT32
+   relocations, finds the global symbol "vmd_module" (a struct vmd_module)
+   and calls its init with the kernel's function table.
+
+   Modules may not refer to anything in the kernel by name: every service
+   they get is in struct vmd_kapi, so the kernel exports no symbols and its
+   internals can change freely. Undefined symbols make the load fail.
+   (libgcc is linked into the module: 64-bit division etc.)
+
+   Bump VMD_ABI when a change breaks existing modules (a field removed or
+   moved, a meaning changed). Adding fields at the end of vmd_kapi doesn't:
+   check kapi->size for those. */
+#ifndef VMD_H
+#define VMD_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+#define VMD_MAGIC 0x31444D56u       /* "VMD1" */
+#define VMD_ABI   1
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+struct vmd_pci { uint8_t bus, dev, fn; };
+
+/* One network card driven by a module. The kernel allocates it (zeroed),
+   fills the PCI fields and ops, and calls ops->start; start fills mac[],
+   name[] and priv. */
+struct vmd_netdev_ops;
+struct vmd_card {
+    const struct vmd_netdev_ops *ops;
+    struct vmd_pci pci;
+    uint16_t vendor, device, sub_vendor, sub_device;
+    uint8_t mac[6];
+    char name[20];
+    void *priv;                     /* the module's */
+    void *kernel;                   /* the kernel's (its Card) */
+};
+
+/* As NicDriver (net.hpp). 0/1 for booleans. */
+struct vmd_netdev_ops {
+    int  (*match)(uint32_t id, uint32_t sub);          /* PCI vendor | device << 16, subsystem */
+    int  (*start)(struct vmd_card *c);
+    int  (*link)(struct vmd_card *c);                  /* associated / cable in */
+    void (*set_mode)(struct vmd_card *c, int m);       /* packet driver receive mode 1..6 (1: nothing) */
+    void (*set_mac)(struct vmd_card *c, const uint8_t *a);
+    void (*poll)(struct vmd_card *c);                  /* the active card, every tick */
+    int  (*send)(struct vmd_card *c, const uint8_t *frame, unsigned len);   /* an Ethernet II frame */
+    void (*tick)(struct vmd_card *c);                  /* every card, every tick (0: none) */
+    int  (*control)(struct vmd_card *c, int op, void *buf, unsigned len);   /* VMMOD's commands (0: none) */
+};
+
+/* control ops (VMMOD.COM passes them through: INT 2Fh AX=564Fh BL=9) */
+enum {
+    VMD_CTL_STATUS = 1,             /* buf: text out (what VMMOD prints) */
+    VMD_CTL_SET    = 2,             /* buf: "key=value" in (ssid=..., key=...) */
+    VMD_CTL_SCAN   = 3,             /* buf: text out: the networks seen */
+};
+/* control's return: 0 done, VMD_CTL_PENDING not yet (VMMOD waits a moment
+   and asks again: time doesn't pass inside the call), else an error */
+#define VMD_CTL_PENDING 2
+
+struct vmd_kapi {
+    uint32_t size;                  /* sizeof(struct vmd_kapi) of the kernel: newer fields past it are missing */
+    uint32_t abi;                   /* VMD_ABI */
+
+    void (*log)(const char *fmt, ...);                 /* the kernel log (DMESG, serial) */
+    void (*logv)(const char *fmt, __builtin_va_list ap);
+
+    /* memory: page-aligned and zeroed, identity-mapped below 4 GiB (the
+       address is the bus address: usable for DMA as it is) */
+    void *(*page_alloc)(uint32_t bytes);               /* 0 when out */
+    void (*page_free)(void *p, uint32_t bytes);
+
+    /* time */
+    void (*udelay)(uint32_t us);                       /* busy wait */
+    volatile uint32_t *ticks;                          /* milliseconds since boot (wraps) */
+
+    /* PCI */
+    uint32_t (*pci_read)(const struct vmd_pci *d, int off);              /* 32 bits, off & ~3 */
+    void (*pci_write)(const struct vmd_pci *d, int off, uint32_t v);
+    volatile void *(*map_bar)(const struct vmd_pci *d, int bar, uint32_t len);   /* a memory BAR, mapped */
+    int (*pci_d0)(const struct vmd_pci *d);            /* wake it to D0 (the state it was in, -1: no PM) */
+
+    /* network cards: the kernel scans PCI class 02 (any subclass) for
+       devices ops->match takes that no driver has, and starts them */
+    int (*register_netdev)(const struct vmd_netdev_ops *ops);   /* cards started */
+    void (*rx)(struct vmd_card *c, const uint8_t *frame, unsigned len);   /* an Ethernet II frame in */
+    int (*rx_room)(struct vmd_card *c);                /* room for another */
+
+    /* firmware VMMOD put in the kernel (from C:\LIB\FIRMWARE, the Linux
+       /lib/firmware paths): 0 when there's none by that name */
+    const void *(*firmware)(const char *name, uint32_t *len);
+};
+
+/* init's return values the kernel and VMMOD know (others: "failed") */
+#define VMD_ERR_NODEV 11            /* no device it drives was found */
+
+struct vmd_module {
+    uint32_t magic;                 /* VMD_MAGIC */
+    uint32_t abi;                   /* VMD_ABI it was built for */
+    const char *name;               /* "ath9k" */
+    const char *desc;               /* one line for VMMOD's list */
+    const char *const *firmware;    /* files under C:\LIB\FIRMWARE it may want (0-terminated; 0: none) */
+    int (*init)(const struct vmd_kapi *k);             /* 0: loaded; else an error (the module is dropped) */
+};
+
+#ifdef __cplusplus
+}
+#endif
+#endif

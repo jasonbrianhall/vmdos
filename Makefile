@@ -67,7 +67,7 @@ VOODOO_OBJS := $(addprefix voodoo/,vid_voodoo.o vid_voodoo_banshee_blitter.o vid
               vid_voodoo_display.o vid_voodoo_fb.o vid_voodoo_fifo.o vid_voodoo_reg.o vid_voodoo_render.o \
               vid_voodoo_setup.o vid_voodoo_texture.o vid_svga.o vid_svga_render.o timer.o \
               v3card.o v3.o v3sched.o v3rom.o)
-OBJS     := $(addprefix $(BUILD)/,boot.o cpu.o bootcon.o lib.o v86.o vdev.o bios.o video.o biosblob.o bootblob.o disk.o fat.o blk_ahci.o blk_ide.o blk_virtio.o balloon_virtio.o acpi.o pvpanic.o agent.o clip.o remote.o blk_nvme.o blk_storvsc.o blk_usb.o virtio.o vmbus.o hd.o joy.o serial.o ems.o usb.o pci.o xms.o mouse.o dpmi.o mememu.o cd.o atapi.o net.o ipxnet.o dhcpc.o nic_e1000.o nic_igb.o nic_igc.o nic_rtl8139.o nic_r8169.o nic_tg3.o nic_alx.o nic_atl1c.o nic_virtio.o nic_netvsc.o nic_tulip.o nic_ne2k.o fs9p.o nic_usb.o tcp9p.o ne2k.o sysinfo.o floppy.o hv.o hvvmx.o hvasm.o smp.o xbrz.o \
+OBJS     := $(addprefix $(BUILD)/,boot.o cpu.o bootcon.o lib.o v86.o vdev.o bios.o video.o biosblob.o bootblob.o disk.o fat.o blk_ahci.o blk_ide.o blk_virtio.o balloon_virtio.o acpi.o pvpanic.o agent.o clip.o remote.o blk_nvme.o blk_storvsc.o blk_usb.o virtio.o vmbus.o hd.o joy.o serial.o ems.o usb.o pci.o xms.o mouse.o dpmi.o mememu.o cd.o atapi.o net.o module.o ipxnet.o dhcpc.o nic_e1000.o nic_igb.o nic_igc.o nic_rtl8139.o nic_r8169.o nic_tg3.o nic_alx.o nic_atl1c.o nic_virtio.o nic_netvsc.o nic_tulip.o nic_ne2k.o fs9p.o nic_usb.o tcp9p.o ne2k.o sysinfo.o floppy.o hv.o hvvmx.o hvasm.o smp.o xbrz.o \
               audio.o sound.o gus.o sb/dsp.o sb/sbout.o sb/mpu.o sb/gmsynth.o sb/gmtables.o sb/fpmath.o \
               sb/opl.o sb/dbopl.o vpci.o es1371.o vgabios.o media.o $(VOODOO_OBJS))
 # kdos (shell=kernel): DOSBox-X's DOS kernel and shell in the monitor
@@ -280,6 +280,8 @@ $(BUILD)/IPXTEST.COM: tests/ipxtest.asm | $(BUILD)
 
 $(BUILD)/VMNIC.COM: dos/vmnic.asm dos/vmapi.inc | $(BUILD)
 	nasm -f bin -i dos/ $< -o $@
+$(BUILD)/VMMOD.COM: dos/vmmod.asm dos/vmapi.inc | $(BUILD)
+	nasm -f bin -i dos/ $< -o $@
 
 $(BUILD)/VMIPX.COM: dos/vmipx.asm | $(BUILD)
 	nasm -f bin $< -o $@
@@ -307,7 +309,7 @@ $(BUILD)/VMEMS.SYS: dos/vmems.asm | $(BUILD)
 
 # C:\ root: FreeDOS and the two configuration files; vmdos's tools and
 # drivers go in C:\VMDOS (on the PATH).
-VMDOS_FILES := $(BUILD)/VMCACHE.COM $(BUILD)/VMXMS.SYS $(BUILD)/VMEMS.SYS $(BUILD)/VMCD.SYS $(BUILD)/VMCD.COM $(BUILD)/VMFD.COM $(BUILD)/VMHD.SYS $(BUILD)/VMHD.COM $(BUILD)/VMSPEED.COM $(BUILD)/VMVOLUME.COM $(BUILD)/VMJOY.COM $(BUILD)/VMSHOT.COM $(BUILD)/VMRES.COM $(BUILD)/VMSB.COM $(BUILD)/VMMIC.COM $(BUILD)/VMHV.COM $(BUILD)/DMESG.COM $(BUILD)/LSPCI.COM $(BUILD)/LSUSB.COM $(BUILD)/VMPKT.COM $(BUILD)/VMIPX.COM $(BUILD)/VMNIC.COM $(BUILD)/PKTTEST.COM $(BUILD)/IPXTEST.COM $(BUILD)/SERTEST.COM $(BUILD)/SHSUCDX.COM $(BUILD)/REBOOT.COM $(BUILD)/POWEROFF.COM \
+VMDOS_FILES := $(BUILD)/VMCACHE.COM $(BUILD)/VMXMS.SYS $(BUILD)/VMEMS.SYS $(BUILD)/VMCD.SYS $(BUILD)/VMCD.COM $(BUILD)/VMFD.COM $(BUILD)/VMHD.SYS $(BUILD)/VMHD.COM $(BUILD)/VMSPEED.COM $(BUILD)/VMVOLUME.COM $(BUILD)/VMJOY.COM $(BUILD)/VMSHOT.COM $(BUILD)/VMRES.COM $(BUILD)/VMSB.COM $(BUILD)/VMMIC.COM $(BUILD)/VMHV.COM $(BUILD)/DMESG.COM $(BUILD)/LSPCI.COM $(BUILD)/LSUSB.COM $(BUILD)/VMPKT.COM $(BUILD)/VMIPX.COM $(BUILD)/VMNIC.COM $(BUILD)/VMMOD.COM $(BUILD)/PKTTEST.COM $(BUILD)/IPXTEST.COM $(BUILD)/SERTEST.COM $(BUILD)/SHSUCDX.COM $(BUILD)/REBOOT.COM $(BUILD)/POWEROFF.COM \
                third_party/ctmouse/CTMOUSE.COM third_party/himemx/HIMEMX.EXE third_party/jemm/JEMM386.EXE \
                third_party/doslfn/DOSLFN.COM third_party/doslfn/CP437UNI.TBL \
                dos/bin/EDIT.EXE dos/bin/TREE.EXE dos/bin/ZCOPY.EXE $(BUILD)/SUBST.COM \
@@ -403,6 +405,9 @@ C_ONLY_MAP   += $(if $(OPENSSL_EXE),$(OPENSSL_EXE)=VMDOS/NET/OPENSSL.EXE third_p
 LYNX_EXE     := $(wildcard third_party/lynx/bin/LYNX.EXE)
 C_ONLY_DEPS  += $(LYNX_EXE) $(if $(LYNX_EXE),third_party/lynx/LYNX.CFG)
 C_ONLY_MAP   += $(if $(LYNX_EXE),$(LYNX_EXE)=VMDOS/NET/LYNX.EXE third_party/lynx/LYNX.CFG=VMDOS/NET/LYNX.CFG)
+# loadable modules (VMMOD LOAD name) in C:\LIB\MODULES, firmware for them in C:\LIB\FIRMWARE
+C_ONLY_DEPS  += $(BUILD)/modules/ATH9K.VMD dos/lib/FIRMWARE.TXT
+C_ONLY_MAP   += $(BUILD)/modules/ATH9K.VMD=LIB/MODULES/ATH9K.VMD dos/lib/FIRMWARE.TXT=LIB/FIRMWARE/README.TXT
 # TCP/IP (IPv4 + IPv6) and the DOSBox IPX bridge, in C:\VMDOS\NET: built with
 # Open Watcom on mTCP (make net), committed prebuilt in net/bin.
 NET_FILES := net/bin/VMTCP.EXE net/bin/DHCP.EXE net/bin/PING.EXE net/bin/NSLOOKUP.EXE net/bin/NTPDATE.EXE net/bin/VMIPXBOX.EXE \
@@ -823,3 +828,62 @@ net: watcom
 
 .PHONY: FORCE all iso efi esp run run-hv run-iso run-efi run-efi-app run-usb run-bios clean
 -include $(OBJS:.o=.d)
+
+# ---- loadable modules (.VMD: src/vmd.h, src/module.cpp, modules/) ----
+# Each is one relocatable object (ld -r) with vmdlib and libgcc in it; on C:
+# in LIB\MODULES, loaded by VMMOD LOAD name. Firmware for them goes in
+# LIB\FIRMWARE under the Linux /lib/firmware paths.
+MOD_CFLAGS := -m32 $(ARCH) -ffreestanding -fno-builtin -fno-pic -fno-pie -fno-stack-protector \
+              -fcf-protection=none -mgeneral-regs-only -fno-asynchronous-unwind-tables -fno-common \
+              -O2 -fno-strict-aliasing -fno-delete-null-pointer-checks -fno-tree-loop-distribute-patterns \
+              -Wall -Wno-unused-parameter -MMD
+$(BUILD)/modules/%.o: modules/%.c | $(BUILD)
+	@mkdir -p $(dir $@)
+	$(CC) $(MOD_CFLAGS) -c $< -o $@
+$(BUILD)/modules/VMDTEST.VMD: $(BUILD)/modules/test/vmdtest.o $(BUILD)/modules/vmdlib.o
+	ld -m elf_i386 -r -o $@ $^ $(LIBGCC)
+modules: $(BUILD)/modules/VMDTEST.VMD
+.PHONY: modules
+-include $(wildcard $(BUILD)/modules/*.d $(BUILD)/modules/*/*.d)
+
+# ATH9K.VMD: iPXE's ath9k, 802.11 stack and WPA (third_party/ipxe, with
+# AR9565 support from Linux) around modules/ath9k/vmd_ipxe.c.
+IPXE       := third_party/ipxe
+IPXE_SRCS  := $(wildcard $(IPXE)/drivers/net/ath/*.c $(IPXE)/drivers/net/ath/ath9k/*.c) \
+              $(addprefix $(IPXE)/,net/80211/net80211.c net/80211/rc80211.c net/80211/sec80211.c \
+              net/80211/wpa.c net/80211/wpa_ccmp.c net/80211/wpa_tkip.c net/80211/wpa_psk.c net/eapol.c \
+              net/ethernet.c crypto/sha1.c crypto/sha1extra.c crypto/hmac.c crypto/aes.c crypto/arc4.c \
+              crypto/md5.c crypto/crc32.c crypto/ecb.c crypto/cbc.c crypto/gcm.c crypto/mdhash.c \
+              crypto/aes_wrap.c crypto/crypto_null.c core/iobuf.c core/list.c core/refcnt.c)
+IPXE_OBJS  := $(patsubst $(IPXE)/%.c,$(BUILD)/ipxe/%.o,$(IPXE_SRCS))
+IPXE_CFLAGS := -m32 $(ARCH) -ffreestanding -fno-builtin -fno-pic -fno-pie -fno-stack-protector \
+              -fcf-protection=none -mgeneral-regs-only -fno-asynchronous-unwind-tables -fno-common \
+              -O2 -fno-strict-aliasing -fno-tree-loop-distribute-patterns -nostdinc -isystem $(shell $(CC) -m32 -print-file-name=include) \
+              -I$(IPXE)/include -I$(IPXE) -I$(IPXE)/arch/x86/include -I$(IPXE)/arch/i386/include \
+              -I$(IPXE)/arch/x86/include/pcbios -I$(IPXE)/arch/i386/include/pcbios \
+              -include $(IPXE)/include/compiler.h -DARCH=i386 -DPLATFORM=pcbios -DPLATFORM_pcbios \
+              -DSECUREBOOT=0 -DASM_TCHAR=@ -DASM_TCHAR_OPS=@ -w -MMD \
+              $(if $(filter 1,$(ATH9K_DEBUG)),-DDBGLVL_MAX=1 -DDBGLVL_DEFAULT=1)
+# ATH9K_DEBUG=1: iPXE's DBG() messages into the vmdos log (DMESG). Rebuild
+# from clean (rm -rf $(BUILD)/ipxe) when switching.
+$(BUILD)/ipxe/%.o: $(IPXE)/%.c | $(BUILD)
+	@mkdir -p $(dir $@)
+	$(CC) $(IPXE_CFLAGS) -DOBJECT=$(subst -,_,$(basename $(notdir $<))) -c $< -o $@
+$(BUILD)/modules/ath9k/vmd_ipxe.o: modules/ath9k/vmd_ipxe.c src/vmd.h | $(BUILD)
+	@mkdir -p $(dir $@)
+	$(CC) $(IPXE_CFLAGS) -Wall -Wno-unused-parameter -DOBJECT=vmd_ipxe -c $< -o $@
+$(BUILD)/modules/ATH9K.VMD: $(BUILD)/modules/ath9k/vmd_ipxe.o $(IPXE_OBJS) $(BUILD)/modules/vmdlib.o modules/vmd.ld
+	ld -m elf_i386 -r -T modules/vmd.ld -o $@ $(filter %.o,$^) $(LIBGCC)
+	@if nm $@ | grep -q ' U '; then echo "$@: undefined symbols:"; nm $@ | grep ' U '; rm -f $@; exit 1; fi
+modules: $(BUILD)/modules/ATH9K.VMD
+-include $(wildcard $(BUILD)/ipxe/*/*.d $(BUILD)/ipxe/*/*/*.d $(BUILD)/ipxe/*/*/*/*.d $(BUILD)/ipxe/*/*/*/*/*.d)
+
+# WIFISIM.VMD: ATH9K.VMD's 802.11 side tested on a pretend card and access
+# point (modules/wifisim), for QEMU with -device pcnet. Not put on C:.
+$(BUILD)/modules/wifisim/wifisim.o: modules/wifisim/wifisim.c | $(BUILD)
+	@mkdir -p $(dir $@)
+	$(CC) $(IPXE_CFLAGS) -Wall -Wno-unused-parameter -DOBJECT=wifisim -c $< -o $@
+$(BUILD)/modules/WIFISIM.VMD: $(BUILD)/modules/wifisim/wifisim.o $(BUILD)/modules/ath9k/vmd_ipxe.o \
+              $(filter-out $(BUILD)/ipxe/drivers/%,$(IPXE_OBJS)) $(BUILD)/modules/vmdlib.o modules/vmd.ld
+	ld -m elf_i386 -r -T modules/vmd.ld -o $@ $(filter %.o,$^) $(LIBGCC)
+	@if nm $@ | grep -q ' U '; then echo "$@: undefined symbols:"; nm $@ | grep ' U '; rm -f $@; exit 1; fi

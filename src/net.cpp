@@ -441,11 +441,50 @@ extern "C" void net_usb_rx(const uint8_t* f, unsigned len)
     enqueue(f, len);
 }
 
+// ---- cards from loadable modules (module.cpp) ----
+namespace net {
+bool pci_claimed(const PciDevice& d)
+{
+    for (int i = 0; i < ncards; i++)
+        if (cards[i].kind != KIND_USB && cards[i].kind != KIND_HYPERV &&
+            cards[i].pci.bus == d.bus && cards[i].pci.dev == d.dev && cards[i].pci.fn == d.fn) return true;
+    return false;
+}
+Card* add_card()
+{
+    if (ncards == MAXCARDS) return 0;
+    Card& c = cards[ncards++];
+    memset(&c, 0, sizeof c);
+    return &c;
+}
+void card_started(Card& c)
+{
+    int i = (int)(&c - cards);
+    kprintf("net: card %d: %s", i + 1, c.name);
+    log_mac(", MAC ", c.mac);
+    kprintf(", link %s\n", card_link(c) ? "up" : "down");
+    if (active < 0) use_card(i, "loaded");
+    else card_mode(c, 1);
+}
+bool card_room(Card& c) { return active >= 0 && &c == &cards[active] && qbuf && room(); }
+void card_rx(Card& c, const uint8_t* f, unsigned len)
+{
+    if (active < 0 || &c != &cards[active] || !qbuf) return;
+    if (!room()) { st.dropped++; return; }
+    enqueue(f, len);
+}
+bool ready() { return qbuf != 0; }
+bool start_card(Card& c) { return card_start(c); }
+} // namespace net
+
+extern "C" void module_tick(void);
+
 bool net_link_up() { return active >= 0 && card_link(cards[active]); }
 
 extern "C" void net_tick(void)
 {
     usb_check(true);
+    module_tick();
     poll_card();
     link_watch();
     auto_check();

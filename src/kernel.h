@@ -116,6 +116,7 @@ void serial_guest_eoi(void);                  /* the guest's PIC got an EOI (lev
 struct regs;
 void serial_int14(struct regs *r);
 void kprintf(const char *fmt, ...);
+void kvprintf(const char *fmt, va_list ap);
 extern int debug_level;
 #define dbg(lvl, ...) do { if (debug_level >= (lvl)) kprintf(__VA_ARGS__); } while (0)
 __attribute__((noreturn)) void panic(const char *fmt, ...);
