@@ -329,6 +329,7 @@ static void rings_reset ( struct rtl_dev *rtl ) {
 		memset ( rtl->tx[q].ring, 0, chip->tx_desc_size * RTL_TX_RING );
 		chip->tx_ring_init ( rtl, rtl->tx[q].ring, RTL_TX_RING, rtl->tx[q].dma );
 		rtl->tx[q].head = rtl->tx[q].tail = rtl->tx[q].used = 0;
+		rtl->tx[q].stuck_told = 0;
 	}
 }
 
@@ -383,6 +384,8 @@ static int rtl_open ( struct net80211_device *dev ) {
 	chip->set_channel ( rtl, rtl->channel );
 	chip->set_link ( rtl, NULL );
 	rtl->open = 1;
+	rtl->wd_time = rtl->rx_quiet_since = *K->ticks;
+	rtl->wd_rx_frames = rtl->rx_frames;
 	LOG ( "radio on, channel %u\n", rtl->channel );
 	return 0;
 }
@@ -545,6 +548,59 @@ static unsigned rssi_percent ( int dbm ) {
 	return dbm <= -100 ? 0 : dbm >= 0 ? 100 : ( unsigned ) ( 100 + dbm );
 }
 
+/* The radio stopped (the chip's DMA hung, a TX queue held, nothing
+   received while joined): what the chip says goes to the log, then a
+   restart, as a close and an open (power off, on, the firmware, the
+   start), and net80211 joins again. Not more than once in 10 s. */
+static void rtl_restart ( struct rtl_dev *rtl, const char *why ) {
+	struct net80211_device *dev = rtl->dev;
+	char buf[200];
+
+	if ( rtl->restarts && ( uint32_t ) ( *K->ticks - rtl->restart_time ) < 10000 )
+		return;
+	rtl->restarts++;
+	rtl->restart_time = *K->ticks;
+	rtl->restart_why = why;
+	buf[0] = 0;
+	if ( rtl->chip->snapshot )
+		rtl->chip->snapshot ( rtl, buf, sizeof ( buf ) );
+	LOG ( "radio stopped (%s): restarting it; RX ring at %u, TX in flight %u/%u; %s\n", why,
+	      rtl->rx_idx, rtl->tx[RTL_Q_MGMT].used, rtl->tx[RTL_Q_BE].used, buf );
+	rtl_close ( dev );
+	if ( rtl_open ( dev ) != 0 ) {
+		LOG ( "the radio didn't come back\n" );
+		return;
+	}
+	rtl->wd_time = rtl->rx_quiet_since = *K->ticks;
+	rtl->wd_rx_frames = rtl->rx_frames;
+	net80211_autoassociate ( dev );
+}
+
+static void watchdog ( struct rtl_dev *rtl ) {
+	uint32_t now = *K->ticks;
+	unsigned q, hung;
+
+	if ( ( uint32_t ) ( now - rtl->wd_time ) < 1000 )
+		return;
+	rtl->wd_time = now;
+	if ( rtl->rx_frames != rtl->wd_rx_frames ) {
+		rtl->wd_rx_frames = rtl->rx_frames;
+		rtl->rx_quiet_since = now;
+	}
+	if ( rtl->chip->dma_hung && ( hung = rtl->chip->dma_hung ( rtl ) ) != 0 ) {
+		rtl_restart ( rtl, hung & 2 ? "the chip's RX DMA hung" : "the chip's TX DMA hung" );
+		return;
+	}
+	for ( q = 0; q < RTL_NQ; q++ )
+		if ( rtl->tx[q].stuck_told ) {
+			rtl_restart ( rtl, "a TX queue held by the chip" );
+			return;
+		}
+	/* (beacons alone come ten times a second) */
+	if ( rtl->linked && ( uint32_t ) ( now - rtl->rx_quiet_since ) >= 3000 )
+		rtl_restart ( rtl, "nothing received for 3 s" );
+}
+
 static void rtl_poll ( struct net80211_device *dev ) {
 	struct rtl_dev *rtl = dev->priv;
 
@@ -552,6 +608,9 @@ static void rtl_poll ( struct net80211_device *dev ) {
 		return;
 	tx_poll ( rtl );
 	rx_poll ( rtl );
+	watchdog ( rtl );
+	if ( ! rtl->open )
+		return;
 	/* (the watchdog's rtl8723be_dm_check_rssi_monitor: every 2 s) */
 	if ( rtl->linked && rtl->ap_signal && rtl->chip->rssi_report &&
 	     ( uint32_t ) ( *K->ticks - rtl->rssi_sent ) >= 2000 ) {
@@ -726,6 +785,9 @@ int vmd_driver_status ( struct net80211_device *dev, char *buf, unsigned len ) {
 		ADD ( "\r\n  joined (%s): the access point's rates %05x, its signal %d dBm; sent at the firmware's rate %lu,"
 		      " at fixed rates %lu", rtl->link_ht ? ( rtl->link_sgi ? "802.11n, short GI" : "802.11n" ) : "802.11g",
 		      rtl->link_rates, rtl->ap_signal, rtl->tx_fw_rate, rtl->tx_fixed_rate );
+	if ( rtl->restarts )
+		ADD ( "\r\n  radio restarted %lu times (last: %s, %lu s ago)", rtl->restarts, rtl->restart_why,
+		      ( unsigned long ) ( ( *K->ticks - rtl->restart_time ) / 1000 ) );
 	if ( rtl->linked ) {
 		static const char *const names[13] = { "1", "2", "5.5", "11", "6", "9", "12", "18", "24", "36", "48", "54", "HT" };
 		unsigned r;
@@ -766,7 +828,6 @@ static int rtl_probe ( struct pci_device *pci ) {
 	rtl->pci = pci;
 	rtl->chip = chip;
 	pci_set_drvdata ( pci, dev );
-	adjust_pci_device ( pci );
 	if ( chip->priv_size && ! ( rtl->chip_priv = zalloc ( chip->priv_size ) ) ) {
 		rc = -ENOMEM;
 		goto err;
@@ -785,6 +846,18 @@ static int rtl_probe ( struct pci_device *pci ) {
 		rc = -ENODEV;
 		goto err;
 	}
+
+	/* After a warm boot the chip may still be receiving into memory the
+	   last OS had: bus mastering off (no DMA at all), registers on, its
+	   DMA paused; then mastering on */
+	{
+		uint16_t cmd;
+		pci_read_config_word ( pci, PCI_COMMAND, &cmd );
+		pci_write_config_word ( pci, PCI_COMMAND, ( cmd | PCI_COMMAND_MEM ) & ~PCI_COMMAND_MASTER );
+		if ( chip->quiesce )
+			chip->quiesce ( rtl );
+	}
+	adjust_pci_device ( pci );
 
 	/* (rtl*_read_eeprom_info) */
 	chip->read_version ( rtl );

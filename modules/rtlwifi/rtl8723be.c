@@ -251,18 +251,87 @@ static int llt_table_init ( struct rtl_dev *rtl ) {
 	return 0;
 }
 
+/* stop the chip's DMA where it is (_rtl8723be_reset_pcie_interface_dma's
+   step 2): RX DMA paused, every PCIe DMA queue paused */
+static void quiesce ( struct rtl_dev *rtl ) {
+	uint8_t cr = rtl_rd8 ( rtl, REG_CR );
+
+	if ( cr == 0 || cr == 0xea || cr == 0xff )		/* (off, or nothing there) */
+		return;
+	rtl_wr8 ( rtl, REG_RXDMA_CONTROL, rtl_rd8 ( rtl, REG_RXDMA_CONTROL ) | BIT ( 2 ) );
+	rtl_wr8 ( rtl, REG_PCIE_CTRL_REG + 1, 0xff );
+	LOG ( "the chip was running (REG_CR %02x): its DMA paused\n", cr );
+}
+
+/* _rtl8723be_check_pcie_dma_hang: 0x350 bit 26 turns the debug port on;
+   then bit 25 says RX DMA hung, bit 24 TX. (Returns bit 1 RX, bit 0 TX.) */
+static unsigned dma_hung ( struct rtl_dev *rtl ) {
+	uint8_t b = rtl_rd8 ( rtl, REG_DBI_CTRL + 3 );
+
+	if ( ! ( b & BIT ( 2 ) ) ) {
+		rtl_wr8 ( rtl, REG_DBI_CTRL + 3, b | BIT ( 2 ) );
+		mdelay ( 100 );
+		b = rtl_rd8 ( rtl, REG_DBI_CTRL + 3 );
+	}
+	return b & ( BIT ( 0 ) | BIT ( 1 ) );
+}
+
+/* _rtl8723be_reset_pcie_interface_dma ("PCIe RX DMA Hang Reset Flow") */
+static void reset_pcie_dma ( struct rtl_dev *rtl, int mac_on ) {
+	int release_rx = 0;
+	uint8_t b, pause;
+
+	rtl_wr8 ( rtl, REG_RSV_CTRL, rtl_rd8 ( rtl, REG_RSV_CTRL ) & ~( BIT ( 1 ) | BIT ( 0 ) ) );
+	rtl_wr8 ( rtl, REG_PMC_DBG_CTRL2, rtl_rd8 ( rtl, REG_PMC_DBG_CTRL2 ) | BIT ( 2 ) );
+	b = rtl_rd8 ( rtl, REG_RXDMA_CONTROL );
+	if ( ! ( b & BIT ( 2 ) ) ) {
+		rtl_wr8 ( rtl, REG_RXDMA_CONTROL, b | BIT ( 2 ) );
+		release_rx = 1;
+	}
+	pause = rtl_rd8 ( rtl, REG_PCIE_CTRL_REG + 1 );
+	if ( pause != 0xff )
+		rtl_wr8 ( rtl, REG_PCIE_CTRL_REG + 1, 0xff );
+	if ( mac_on )
+		rtl_wr8 ( rtl, REG_CR, 0 );
+	rtl_wr8 ( rtl, REG_SYS_FUNC_EN + 1, rtl_rd8 ( rtl, REG_SYS_FUNC_EN + 1 ) & ~BIT ( 0 ) );
+	rtl_wr8 ( rtl, REG_SYS_FUNC_EN + 1, rtl_rd8 ( rtl, REG_SYS_FUNC_EN + 1 ) | BIT ( 0 ) );
+	if ( mac_on )
+		rtl_wr8 ( rtl, REG_CR, 0xff );
+	rtl_wr8 ( rtl, REG_MAC_PHY_CTRL_NORMAL + 2, rtl_rd8 ( rtl, REG_MAC_PHY_CTRL_NORMAL + 2 ) | BIT ( 1 ) );
+	if ( ! mac_on ) {
+		if ( release_rx )
+			rtl_wr8 ( rtl, REG_RXDMA_CONTROL, rtl_rd8 ( rtl, REG_RXDMA_CONTROL ) & ~BIT ( 2 ) );
+		rtl_wr8 ( rtl, REG_PCIE_CTRL_REG + 1, pause );
+	}
+	rtl_wr8 ( rtl, REG_PMC_DBG_CTRL2, rtl_rd8 ( rtl, REG_PMC_DBG_CTRL2 ) & ~BIT ( 2 ) );
+}
+
+/* what's worth seeing when the radio had to be restarted */
+static int snapshot ( struct rtl_dev *rtl, char *buf, unsigned len ) {
+	return snprintf ( buf, len, "HISR %08x HISRE %08x, RXDMA 0x284 %08x, PCIe 0x300 %08x, CR %04x,"
+			  " 0x350 %08x, TXPAUSE %02x", rtl_rd32 ( rtl, REG_HISR ), rtl_rd32 ( rtl, REG_HISRE ),
+			  rtl_rd32 ( rtl, 0x284 ), rtl_rd32 ( rtl, REG_PCIE_CTRL_REG ), rtl_rd16 ( rtl, REG_CR ),
+			  rtl_rd32 ( rtl, REG_DBI_CTRL ), rtl_rd8 ( rtl, REG_TXPAUSE ) );
+}
+
 static int power_on ( struct rtl_dev *rtl ) {
 	struct rtl8723be *c = rtl->chip_priv;
+	int mac_on;
 	uint8_t b;
 	uint16_t w;
 	int rc;
 
-	/* (rtl8723be_hw_init) already running, as after a warm boot from
-	   another OS: off first. (Linux also resets a hung PCIe DMA here,
-	   _rtl8723be_reset_pcie_interface_dma: not yet.) */
+	/* (rtl8723be_hw_init) already running, as after a warm boot or a
+	   restart: a hung PCIe DMA reset first, then off */
 	b = rtl_rd8 ( rtl, REG_CR );
-	c->mac_was_on = ( b != 0 && b != 0xea );
-	if ( c->mac_was_on ) {
+	mac_on = ( b != 0 && b != 0xea );
+	c->mac_was_on |= mac_on;
+	if ( dma_hung ( rtl ) ) {		/* (_rtl8723be_check_pcie_dma_hang) */
+		LOG ( "the chip's PCIe DMA was hung: resetting it\n" );
+		reset_pcie_dma ( rtl, mac_on );
+		mac_on = 0;
+	}
+	if ( mac_on ) {
 		LOG ( "the chip was running (REG_CR %02x): powering it off first\n", b );
 		power_off ( rtl );
 	}
@@ -1330,4 +1399,7 @@ const struct rtl_chip rtl8723be_chip = {
 	.set_slot = set_slot,
 	.set_mac = set_mac,
 	.control = control,
+	.quiesce = quiesce,
+	.dma_hung = dma_hung,
+	.snapshot = snapshot,
 };

@@ -122,6 +122,14 @@ struct rtl_chip {
 	void ( * set_slot ) ( struct rtl_dev *rtl, int short_slot );
 	void ( * set_mac ) ( struct rtl_dev *rtl, const uint8_t *mac );
 
+	/* stop any DMA left running (a warm boot from another OS), before
+	   the PCI bus mastering goes on (0: none) */
+	void ( * quiesce ) ( struct rtl_dev *rtl );
+	/* the chip's DMA hung (non-zero: what it says) (0: none) */
+	unsigned ( * dma_hung ) ( struct rtl_dev *rtl );
+	/* registers worth logging when the radio has to be restarted */
+	int ( * snapshot ) ( struct rtl_dev *rtl, char *buf, unsigned len );
+
 	/* VMMOD rtlwifi args (for testing): 0 done, 1 failed, -1 unknown
 	   (0: none) */
 	int ( * control ) ( struct rtl_dev *rtl, char *buf, unsigned len );
@@ -173,6 +181,12 @@ struct rtl_dev {
 	struct rtl_txq tx[RTL_NQ];
 	unsigned long rx_frames, rx_errors, rx_reports, rx_nomem;
 	unsigned long tx_frames, tx_full, tx_stuck;
+	/* the watchdog (once a second): restarts of the radio, and why */
+	uint32_t wd_time, rx_quiet_since;
+	unsigned long wd_rx_frames;
+	unsigned long restarts;
+	uint32_t restart_time;
+	const char *restart_why;
 	int signal;			/* the last frame's, dBm */
 
 	/* joined */
