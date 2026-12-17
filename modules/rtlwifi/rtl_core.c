@@ -16,7 +16,11 @@
    close   powered off; the next open powers on and loads the firmware.
    VMMOD rtlwifi shows what probe found and the radio's counters.
 
-   Not yet: 802.11n, the chip's own encryption (net80211 does WPA in
+   802.11n: HT20, one stream (MCS 0-7), with the firmware's rate
+   adaptation; net80211 does the association, QoS and block ack requests,
+   the hardware the block acks.
+
+   Not yet: 40 MHz, the chip's own encryption (net80211 does WPA in
    software), TX rate reports (the rate stays what net80211 picks), power
    saving. */
 
@@ -383,6 +387,7 @@ static void rtl_close ( struct net80211_device *dev ) {
 	if ( ! rtl->open )
 		return;
 	rtl->open = 0;
+	rtl->linked = 0;
 	tx_drop_all ( rtl );
 	rtl->chip->power_off ( rtl );		/* (Linux: rtl8723be_card_disable) */
 	rtl->powered = 0;
@@ -390,17 +395,29 @@ static void rtl_close ( struct net80211_device *dev ) {
 	LOG ( "radio off\n" );
 }
 
-/* the frame's rate: management and group frames at the lowest basic rate
-   (1 Mbps before joining), the rest at the one net80211 chose */
-static unsigned tx_rate ( struct net80211_device *dev, const uint8_t *frame ) {
+/* an EAPOL frame (the WPA handshake): data, LLC/SNAP, type 888e */
+static int is_eapol ( const uint8_t *frame, size_t len ) {
+	size_t hdr = ( frame[0] & 0x80 ) ? 26 : 24;		/* (QoS data: 2 more) */
+	static const uint8_t snap[8] = { 0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00, 0x88, 0x8e };
+
+	return len >= hdr + 8 && memcmp ( frame + hdr, snap, 8 ) == 0;
+}
+
+/* the frame's rate (rtl_get_tcb_desc): management, group and EAPOL frames
+   at the lowest basic rate (1 Mbps before joining); once joined, the rest
+   at the firmware's choice (0: its rate adaptation, with fallback), as
+   Linux does */
+static unsigned tx_rate ( struct rtl_dev *rtl, struct net80211_device *dev, const uint8_t *frame, size_t len ) {
 	unsigned i;
 
-	if ( ( frame[0] & 0x0c ) != 0x08 || ( frame[4] & 0x01 ) ) {
+	if ( ( frame[0] & 0x0c ) != 0x08 || ( frame[4] & 0x01 ) || is_eapol ( frame, len ) ) {
 		for ( i = 0; i < dev->nr_rates; i++ )
 			if ( dev->basic_rates & ( 1u << i ) )
 				return dev->rates[i];
 		return 10;
 	}
+	if ( rtl->linked && rtl->chip->rssi_report )
+		return 0;
 	return dev->rates[dev->rate];
 }
 
@@ -411,6 +428,7 @@ static int rtl_transmit ( struct net80211_device *dev, struct io_buffer *iob ) {
 	const uint8_t *frame = iob->data;
 	enum rtl_queue q = ( ( frame[0] & 0x0c ) == 0x08 ) ? RTL_Q_BE : RTL_Q_MGMT;
 	struct rtl_txq *t = &rtl->tx[q];
+	unsigned rate;
 
 	if ( ! rtl->open )
 		return -ENETDOWN;
@@ -419,8 +437,13 @@ static int rtl_transmit ( struct net80211_device *dev, struct io_buffer *iob ) {
 		return -ENOBUFS;
 	}
 	t->iob[t->head] = iob;
+	rate = tx_rate ( rtl, dev, frame, iob_len ( iob ) );
+	if ( rate )
+		rtl->tx_fixed_rate++;
+	else
+		rtl->tx_fw_rate++;
 	rtl->chip->tx_desc_fill ( rtl, ( uint8_t * ) t->ring + t->head * rtl->chip->tx_desc_size, q,
-				  iob->data, iob_len ( iob ), tx_rate ( dev, frame ) );
+				  iob->data, iob_len ( iob ), rate );
 	t->head = ( t->head + 1 ) % RTL_TX_RING;
 	t->used++;
 	rtl->tx_frames++;
@@ -462,22 +485,46 @@ static void rx_poll ( struct rtl_dev *rtl ) {
 			break;
 		__asm__ __volatile__ ( "" : : : "memory" );
 		if ( rx.report ) {
+			uint8_t id = rtl->rx_buf[i][rx.offset];
 			rtl->rx_reports++;
+			rtl->c2h_id[id < 7 ? id : 7]++;
 		} else if ( rx.error || rx.len <= 4 || rx.offset + rx.len > RTL_RX_BUF ) {
 			rtl->rx_errors++;
 		} else if ( ! ( iob = alloc_iob ( rx.len ) ) ) {
 			rtl->rx_nomem++;
 		} else {
-			memcpy ( iob_put ( iob, rx.len ), rtl->rx_buf[i] + rx.offset, rx.len );
+			const uint8_t *f = rtl->rx_buf[i] + rx.offset;
+			memcpy ( iob_put ( iob, rx.len ), f, rx.len );
 			rtl->rx_frames++;
 			if ( rx.signal )
 				rtl->signal = rx.signal;
+			/* the access point's signal (addr2: its frames), for the
+			   firmware's rate adaptation */
+			if ( rtl->linked && rx.len >= 16 && memcmp ( f + 10, rtl->dev->bssid, ETH_ALEN ) == 0 ) {
+				static const uint16_t rates[12] = { 10, 20, 55, 110, 60, 90, 120, 180, 240, 360, 480, 540 };
+				unsigned r;
+				if ( rx.signal )
+					rtl->ap_signal = rtl->ap_signal ? ( rtl->ap_signal * 7 + rx.signal ) / 8 : rx.signal;
+				if ( ( f[0] & 0x0c ) == 0x08 ) {		/* data */
+					rtl->ap_data++;
+					if ( f[1] & 0x08 )
+						rtl->ap_retry++;
+					for ( r = 0; r < 12 && rates[r] != rx.rate; r++ )
+						;
+					rtl->ap_rate[r]++;			/* (12: HT or unknown) */
+				}
+			}
 			net80211_rx ( rtl->dev, iob, rx.signal, rx.rate );
 		}
 		__asm__ __volatile__ ( "" : : : "memory" );
 		chip->rx_desc_init ( rtl, desc, rtl_bus ( rtl->rx_buf[i] ), RTL_RX_BUF, i == RTL_RX_RING - 1 );
 		rtl->rx_idx = ( i + 1 ) % RTL_RX_RING;
 	}
+}
+
+/* rtl_query_rxpwrpercentage */
+static unsigned rssi_percent ( int dbm ) {
+	return dbm <= -100 ? 0 : dbm >= 0 ? 100 : ( unsigned ) ( 100 + dbm );
 }
 
 static void rtl_poll ( struct net80211_device *dev ) {
@@ -487,6 +534,12 @@ static void rtl_poll ( struct net80211_device *dev ) {
 		return;
 	tx_poll ( rtl );
 	rx_poll ( rtl );
+	/* (the watchdog's rtl8723be_dm_check_rssi_monitor: every 2 s) */
+	if ( rtl->linked && rtl->ap_signal && rtl->chip->rssi_report &&
+	     ( uint32_t ) ( *K->ticks - rtl->rssi_sent ) >= 2000 ) {
+		rtl->rssi_sent = *K->ticks;
+		rtl->chip->rssi_report ( rtl, rssi_percent ( rtl->ap_signal ) );
+	}
 }
 
 static void rtl_irq ( struct net80211_device *dev __unused, int enable __unused ) {
@@ -502,8 +555,26 @@ static int rtl_config ( struct net80211_device *dev, int changed ) {
 		rtl->channel = current_channel ( dev );
 		rtl->chip->set_channel ( rtl, rtl->channel );
 	}
-	if ( changed & NET80211_CFG_ASSOC )
-		rtl->chip->set_link ( rtl, ( dev->state & NET80211_ASSOCIATED ) ? dev->bssid : NULL );
+	if ( changed & NET80211_CFG_ASSOC ) {
+		static const uint16_t rates[12] = { 10, 20, 55, 110, 60, 90, 120, 180, 240, 360, 480, 540 };
+		unsigned i, j;
+
+		rtl->linked = !! ( dev->state & NET80211_ASSOCIATED );
+		rtl->link_rates = 0;
+		rtl->ap_signal = 0;
+		rtl->ap_data = rtl->ap_retry = 0;
+		memset ( rtl->ap_rate, 0, sizeof ( rtl->ap_rate ) );
+		rtl->link_ht = rtl->linked && dev->ht;
+		rtl->link_sgi = rtl->link_ht && ( dev->ap_ht_info & IEEE80211_HT_CAP_SGI20 );
+		if ( rtl->linked )
+			for ( i = 0; i < dev->nr_rates; i++ )
+				for ( j = 0; j < 12; j++ )
+					if ( dev->rates[i] == rates[j] )
+						rtl->link_rates |= 1u << j;
+		if ( rtl->link_ht )
+			rtl->link_rates |= ( uint32_t ) dev->ap_mcs << 12;	/* (MCS 0-7, ours too) */
+		rtl->chip->set_link ( rtl, rtl->linked ? dev->bssid : NULL );
+	}
 	if ( changed & NET80211_CFG_PHY_PARAMS )
 		rtl->chip->set_slot ( rtl, !! ( dev->phy_flags & NET80211_PHY_USE_SHORT_SLOT ) );
 	/* (NET80211_CFG_RATE: each frame carries its rate) */
@@ -576,6 +647,8 @@ static void fill_hwinfo ( struct rtl_dev *rtl, struct net80211_hw_info *hw ) {
 	hw->modes = NET80211_MODE_B | NET80211_MODE_G;
 	hw->bands = NET80211_BAND_BIT_2GHZ;
 	hw->flags = NET80211_HW_RX_HAS_FCS;		/* (RCR_APPFCS) */
+	if ( rtl->chip->ht )
+		hw->flags |= NET80211_HW_HT;		/* (HT20, MCS 0-7: net80211 asks for it) */
 	hw->signal_type = NET80211_SIGNAL_DBM;
 	hw->signal_max = 0;
 	for ( i = 0; i < 13; i++ ) {
@@ -631,6 +704,25 @@ int vmd_driver_status ( struct net80211_device *dev, char *buf, unsigned len ) {
 		      rtl->rx_nomem, rtl->tx_frames, rtl->tx_full, rtl->tx[RTL_Q_MGMT].used, rtl->tx[RTL_Q_BE].used );
 	else
 		ADD ( "\r\n  radio off (VMWIFI turns it on)" );
+	if ( rtl->linked )
+		ADD ( "\r\n  joined (%s): the access point's rates %05x, its signal %d dBm; sent at the firmware's rate %lu,"
+		      " at fixed rates %lu", rtl->link_ht ? ( rtl->link_sgi ? "802.11n, short GI" : "802.11n" ) : "802.11g",
+		      rtl->link_rates, rtl->ap_signal, rtl->tx_fw_rate, rtl->tx_fixed_rate );
+	if ( rtl->linked ) {
+		static const char *const names[13] = { "1", "2", "5.5", "11", "6", "9", "12", "18", "24", "36", "48", "54", "HT" };
+		unsigned r;
+		ADD ( "\r\n  its data frames %lu, sent again %lu; Mbps:", rtl->ap_data, rtl->ap_retry );
+		for ( r = 0; r < 13; r++ )
+			if ( rtl->ap_rate[r] )
+				ADD ( " %s:%lu", names[r], rtl->ap_rate[r] );
+	}
+	if ( rtl->rx_reports ) {
+		unsigned r;
+		ADD ( "\r\n  firmware reports by ID:" );
+		for ( r = 0; r < 8; r++ )
+			if ( rtl->c2h_id[r] )
+				ADD ( " %u%s:%lu", r, r == 7 ? "+" : "", rtl->c2h_id[r] );
+	}
 	return n;
 #undef ADD
 }

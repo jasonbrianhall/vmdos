@@ -55,6 +55,9 @@ struct rtl8723be {
 	int8_t pwr_ht20_diff, pwr_ofdm_diff;
 	uint32_t rf_chnlval;		/* RF_CHNLBW as last written (rfreg_chnlval[0]) */
 	uint8_t h2c_box;		/* the next H2C mailbox (last_hmeboxnum) */
+	uint8_t ratr_index;		/* the data frames' rate set (RATR_INX_WIRELESS_*) */
+	uint32_t ra_mask;		/* the rates given the firmware */
+	unsigned rssi_pct;		/* the signal last told it */
 	unsigned h2c_lost;		/* commands the firmware didn't take */
 	int btcoexist;			/* Bluetooth on the card: REG_MULTI_FUNC_CTRL bit 18 */
 	int ant_num;			/* ANT_X2 / ANT_X1 */
@@ -983,16 +986,72 @@ static void set_mac ( struct rtl_dev *rtl, const uint8_t *mac ) {
 		rtl_wr8 ( rtl, REG_MACID + i, mac[i] );
 }
 
-/* HW_VAR_BSSID, _rtl8723be_set_media_status (station: linked or not) */
+/* rtlwifi/wifi.h: rate sets */
+#define RATR_INX_WIRELESS_NGB		0
+#define RATR_INX_WIRELESS_GB		4
+#define RATR_INX_WIRELESS_B		6
+#define H2C_8723B_MSRRPT		0x01
+#define H2C_8723B_RA_MASK		0x40
+#define H2C_RSSIBE_REPORT		0x42
+
+/* HW_VAR_BSSID, _rtl8723be_set_media_status (station: linked or not),
+   then the firmware's side (rtl8723be_set_fw_media_status_rpt_cmd,
+   rtl8723be_update_hal_rate_mask for MAC ID 0, the access point): its
+   rate adaptation picks the data rate from the rates it has, with
+   fallback on retries */
 static void set_link ( struct rtl_dev *rtl, const uint8_t *bssid ) {
+	struct rtl8723be *c = rtl->chip_priv;
 	static const uint8_t none[ETH_ALEN];
 	uint8_t msr = rtl_rd8 ( rtl, MSR ) & 0xfc;
+	uint8_t p[7];
+	uint32_t mask;
 	unsigned i;
 
 	for ( i = 0; i < ETH_ALEN; i++ )
 		rtl_wr8 ( rtl, REG_BSSID + i, bssid ? bssid[i] : none[i] );
 	rtl_wr8 ( rtl, MSR, msr | ( bssid ? MSR_INFRA : MSR_NOLINK ) );
 	rtl_wr8 ( rtl, REG_BCNTCFG + 1, 0x66 );
+
+	p[0] = bssid ? 1 : 0;			/* connected; MAC ID 0 */
+	p[1] = 0;
+	p[2] = 0;
+	h2c ( rtl, H2C_8723B_MSRRPT, 3, p );
+	c->rssi_pct = 0;
+	if ( ! bssid )
+		return;
+
+	mask = rtl->link_rates;
+	if ( rtl->link_ht ) {			/* (WIRELESS_MODE_N_24G, one stream, 20 MHz) */
+		c->ratr_index = RATR_INX_WIRELESS_NGB;
+		mask &= 0x000ff005;
+		p[1] = 1 | ( rtl->link_sgi ? 0x80 : 0x00 );
+	} else if ( mask & 0xff0 ) {		/* (WIRELESS_MODE_G: no 2 and 11 Mbps, as Linux) */
+		c->ratr_index = RATR_INX_WIRELESS_GB;
+		mask &= 0x00000ff5;
+		p[1] = 6;			/* (_rtl8723be_mrate_idx_to_arfr_id) */
+	} else {				/* (WIRELESS_MODE_B) */
+		c->ratr_index = RATR_INX_WIRELESS_B;
+		mask &= ( mask & 0x0000000c ) ? 0x0000000d : 0x0000000f;
+		p[1] = 8;
+	}
+	c->ra_mask = mask;
+	p[0] = 0;				/* MAC ID */
+	p[2] = 0;				/* 20 MHz; bandwidth updated */
+	p[3] = mask;
+	p[4] = mask >> 8;
+	p[5] = mask >> 16;
+	p[6] = mask >> 24;
+	h2c ( rtl, H2C_8723B_RA_MASK, 7, p );
+	rtl_wr8 ( rtl, REG_BCN_CTRL, rtl_rd8 ( rtl, REG_BCN_CTRL ) & ~BIT ( 3 ) );	/* (_rtl8723be_set_bcn_ctrl_reg) */
+}
+
+/* the access point's signal for the rate adaptation (rtl8723be_dm_check_rssi_monitor) */
+static void rssi_report ( struct rtl_dev *rtl, unsigned percent ) {
+	struct rtl8723be *c = rtl->chip_priv;
+	uint8_t p[3] = { 0, 0x20, percent };
+
+	c->rssi_pct = percent;
+	h2c ( rtl, H2C_RSSIBE_REPORT, 3, p );
 }
 
 /* HW_VAR_SLOT_TIME */
@@ -1058,9 +1117,10 @@ static void tx_ring_init ( struct rtl_dev *rtl, void *ring, unsigned n, uint32_t
 						dma + ( ( i + 1 ) % n ) * 64 );
 }
 
-/* rtl8723be_tx_fill_desc for one whole frame, at the rate given (no
-   fallback: net80211 picks it), hardware sequence numbers, no encryption
-   (net80211's); then the own bit (rtl_pci_tx) */
+/* rtl8723be_tx_fill_desc for one whole frame: at the rate given (no
+   fallback), or (rate 0) at the firmware's, with fallback; hardware
+   sequence numbers, no encryption (net80211's); then the own bit
+   (rtl_pci_tx) */
 static void tx_desc_fill ( struct rtl_dev *rtl, void *desc, enum rtl_queue q,
 			   const void *data, unsigned len, unsigned rate ) {
 	static const uint16_t rates[12] = { 10, 20, 55, 110, 60, 90, 120, 180, 240, 360, 480, 540 };
@@ -1069,26 +1129,31 @@ static void tx_desc_fill ( struct rtl_dev *rtl, void *desc, enum rtl_queue q,
 	uint32_t next = le32_to_cpu ( d[12] );
 	unsigned hw_rate = 0, i;
 
-	for ( i = 0; i < 12; i++ )
-		if ( rates[i] == rate )
-			hw_rate = i;
+	struct rtl8723be *c = rtl->chip_priv;
+	int fw_rate = ( rate == 0 );		/* (the firmware's rate adaptation) */
+
+	for ( i = 0; i < 20; i++ )		/* (the mask's bit = the descriptor's rate code) */
+		if ( ( i < 12 && rates[i] == rate ) || ( fw_rate && ( c->ra_mask & ( 1u << i ) ) ) )
+			hw_rate = i;			/* (firmware's: start at the highest) */
 	memset ( d, 0, TX_DESC_SIZE );
 	set_tx_desc_next_desc_address ( d, next );
 	set_tx_desc_offset ( d, USB_HWDESC_HEADER_LEN );
 	set_tx_desc_tx_rate ( d, hw_rate );
 	set_tx_desc_seq ( d, ( f[22] | ( f[23] << 8 ) ) >> 4 );
 	set_tx_desc_data_bw ( d, 0 );
+	if ( fw_rate && rtl->link_sgi )
+		set_tx_desc_data_shortgi ( d, 1 );
 	set_tx_desc_pkt_size ( d, len );
 	set_tx_desc_queue_sel ( d, q == RTL_Q_MGMT ? QSLT_MGNT : QSLT_BE );
 	set_tx_desc_data_rate_fb_limit ( d, 0x1f );
 	set_tx_desc_rts_rate_fb_limit ( d, 0xf );
-	set_tx_desc_disable_fb ( d, 1 );
-	set_tx_desc_use_rate ( d, 1 );
+	set_tx_desc_disable_fb ( d, ! fw_rate );
+	set_tx_desc_use_rate ( d, ! fw_rate );
 	set_tx_desc_first_seg ( d, 1 );
 	set_tx_desc_last_seg ( d, 1 );
 	set_tx_desc_tx_buffer_size ( d, len );
 	set_tx_desc_tx_buffer_address ( d, rtl_bus ( data ) );
-	set_tx_desc_rate_id ( d, 0 );
+	set_tx_desc_rate_id ( d, fw_rate ? c->ratr_index : 0 );	/* (ratr_index; MAC ID 0: the access point) */
 	set_tx_desc_macid ( d, 0 );
 	if ( ( f[0] & 0x8c ) != 0x88 ) {			/* (not QoS data) */
 		set_tx_desc_hwseq_en ( d, 1 );
@@ -1204,22 +1269,9 @@ static int status ( struct rtl_dev *rtl, char *buf, unsigned len ) {
 		      rtl_rd32 ( rtl, REG_RCR ), rtl_rd8 ( rtl, MSR ), c->rf_chnlval, rtl_rd32 ( rtl, 0x948 ),
 		      rtl_rd32 ( rtl, 0x92c ), rtl_rd8 ( rtl, 0x765 ), rtl_rd8 ( rtl, 0x67 ), rtl_rd8 ( rtl, 0x76e ),
 		      c->h2c_lost );
-	if ( rtl->open ) {
-		/* where receiving stops: the RF (read back), the baseband (CCA:
-		   it heard a frame start; dm.c's counters), the MAC and its DMA
-		   (HISR bit 0 RX OK, bit 1 no free RX descriptor; RXPKT_NUM),
-		   the first RX descriptor */
-		uint32_t ofdm = rtl_rd32 ( rtl, 0xda0 ), cck = rtl_rd32 ( rtl, 0xa60 );
-		ADD ( "\r\n  RF read back: 0x00 %05x, 0x18 %05x; baseband: OFDM CCA %u, CCK CCA %u,"
-		      " 0xc50 %08x; MAC: HISR %08x HISRE %08x, RXPKT_NUM %08x, RXDMA 0x286 %02x,"
-		      " RX desc 0 %08x %08x (ring %08x)",
-		      get_rfreg ( rtl, 0x00, RFREG_OFFSET_MASK ), get_rfreg ( rtl, 0x18, RFREG_OFFSET_MASK ),
-		      ofdm & 0xffff, ( ( cck & 0xff ) << 8 ) | ( ( cck & 0xff00 ) >> 8 ),
-		      rtl_rd32 ( rtl, 0xc50 ), rtl_rd32 ( rtl, REG_HISR ), rtl_rd32 ( rtl, REG_HISRE ),
-		      rtl_rd32 ( rtl, 0x284 ), rtl_rd8 ( rtl, REG_RXDMA_CONTROL ),
-		      le32_to_cpu ( ( ( volatile __le32 * ) rtl->rx_ring )[0] ),
-		      le32_to_cpu ( ( ( volatile __le32 * ) rtl->rx_ring )[6] ), rtl->rx_dma );
-	}
+	if ( rtl->linked )
+		ADD ( "\r\n  rate adaptation (firmware): rates %05x (set %u), signal told it %u%%",
+		      c->ra_mask, c->ratr_index, c->rssi_pct );
 	return n;
 #undef ADD
 }
@@ -1229,6 +1281,7 @@ const struct rtl_chip rtl8723be_chip = {
 	.firmware = firmware,
 	.efuse = &efuse,
 	.priv_size = sizeof ( struct rtl8723be ),
+	.ht = 1,
 	.read_version = read_version,
 	.efuse_power = efuse_power,
 	.read_info = read_info,
@@ -1247,6 +1300,7 @@ const struct rtl_chip rtl8723be_chip = {
 	.start = start,
 	.set_channel = set_channel,
 	.set_link = set_link,
+	.rssi_report = rssi_report,
 	.set_slot = set_slot,
 	.set_mac = set_mac,
 	.control = control,

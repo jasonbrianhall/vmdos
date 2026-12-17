@@ -74,6 +74,7 @@ struct rtl_chip {
 	const char *const *firmware;			/* files under C:\LIB\FIRMWARE, best first (0-terminated) */
 	const struct rtl_efuse_layout *efuse;
 	size_t priv_size;				/* its own state (rtl->chip_priv) */
+	int ht;						/* 802.11n: HT20, one stream (MCS 0-7) */
 
 	/* the chip's version, then its own efuse fields (rtl->efuse is read
 	   by then, when autoload worked) */
@@ -100,8 +101,9 @@ struct rtl_chip {
 	int ( * rx_desc_query ) ( struct rtl_dev *rtl, void *desc, const uint8_t *buf, struct rtl_rx *rx );
 	/* link a TX ring's n entries at bus address dma into a circle */
 	void ( * tx_ring_init ) ( struct rtl_dev *rtl, void *ring, unsigned n, uint32_t dma );
-	/* an 802.11 frame (no FCS) at data, len bytes, at rate (100 kbps),
-	   for the hardware */
+	/* an 802.11 frame (no FCS) at data, len bytes, at rate (100 kbps;
+	   0: the firmware's rate adaptation picks, with fallback), for the
+	   hardware */
 	void ( * tx_desc_fill ) ( struct rtl_dev *rtl, void *desc, enum rtl_queue q,
 				  const void *data, unsigned len, unsigned rate );
 	int ( * tx_desc_done ) ( struct rtl_dev *rtl, void *desc );	/* sent (or given up) */
@@ -110,7 +112,10 @@ struct rtl_chip {
 	   baseband, RF, MAC, rings (rtl->rx_dma, rtl->tx[q].dma), receive on */
 	int ( * start ) ( struct rtl_dev *rtl );
 	void ( * set_channel ) ( struct rtl_dev *rtl, unsigned channel );
-	void ( * set_link ) ( struct rtl_dev *rtl, const uint8_t *bssid );	/* 0: none */
+	/* joined bssid (rtl->link_rates: the rates it has), or 0: none */
+	void ( * set_link ) ( struct rtl_dev *rtl, const uint8_t *bssid );
+	/* the access point's signal, 0-100 (rate adaptation; 0: none) */
+	void ( * rssi_report ) ( struct rtl_dev *rtl, unsigned percent );
 	void ( * set_slot ) ( struct rtl_dev *rtl, int short_slot );
 	void ( * set_mac ) ( struct rtl_dev *rtl, const uint8_t *mac );
 
@@ -164,6 +169,20 @@ struct rtl_dev {
 	unsigned long rx_frames, rx_errors, rx_reports, rx_nomem;
 	unsigned long tx_frames, tx_full;
 	int signal;			/* the last frame's, dBm */
+
+	/* joined */
+	int linked;
+	uint32_t link_rates;		/* the access point's: bit 0 1 Mbps .. bit 11 54 Mbps,
+					   bits 12-19 MCS 0-7 (802.11n in use) */
+	int link_ht;			/* 802.11n in use (net80211's dev->ht) */
+	int link_sgi;			/* ... with the short guard interval (the AP can) */
+	int ap_signal;			/* its frames' signal, averaged, dBm (0: none yet) */
+	uint32_t rssi_sent;		/* when it was last told to the firmware (ms) */
+	unsigned long tx_fw_rate, tx_fixed_rate;
+	/* data frames from the access point: how many, how many sent again
+	   (its Retry bit: it missed our ACK), at which rate (1..54 Mbps, HT) */
+	unsigned long ap_data, ap_retry, ap_rate[13];
+	unsigned long c2h_id[8];	/* firmware reports by ID (0-6, 7: others) */
 };
 
 /* bus address of memory (identity-mapped: the same) */

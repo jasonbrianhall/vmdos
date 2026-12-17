@@ -11,3 +11,6 @@ RTLWIFI.VMD (Realtek rtlwifi family; so far the RTL8723BE, 10ec:b723) needs
 the chip's file from linux-firmware's rtlwifi folder, uncompressed (Linux
 keeps them as .xz or .zst): for the RTL8723BE
 C:\LIB\FIRMWARE\rtlwifi\rtl8723befw_36.bin (or the older rtl8723befw.bin).
+The vmdos build puts what's in dos/lib/firmware/ (in the source tree) here as
+it is: rtlwifi\rtl8723befw_36.bin comes with it (Realtek's licence:
+rtlwifi\LICENCE.rtlwifi_firmware.txt).

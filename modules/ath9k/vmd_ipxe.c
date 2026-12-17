@@ -591,6 +591,8 @@ static uint8_t rxframe[ETH_HLEN + 2304];
 
 /* a frame in from net80211 (an 802.11 data frame): EAPOL to the
    supplicant, the rest to DOS as Ethernet II */
+unsigned long rx_full;			/* frames lost: DOS's receive queue was full */
+
 void netdev_rx ( struct net_device *netdev, struct io_buffer *iobuf ) {
 	const void *dest, *src;
 	uint16_t proto;
@@ -614,7 +616,9 @@ void netdev_rx ( struct net_device *netdev, struct io_buffer *iobuf ) {
 		return;
 	}
 	len = iob_len ( iobuf );
-	if ( the_card && len + ETH_HLEN <= sizeof ( rxframe ) && K->rx_room ( the_card ) ) {
+	if ( the_card && len + ETH_HLEN <= sizeof ( rxframe ) && ! K->rx_room ( the_card ) )
+		rx_full++;			/* (DOS's queue full: the frame is lost) */
+	else if ( the_card && len + ETH_HLEN <= sizeof ( rxframe ) ) {
 		memcpy ( rxframe, dest, ETH_ALEN );
 		memcpy ( rxframe + ETH_ALEN, src, ETH_ALEN );
 		memcpy ( rxframe + 2 * ETH_ALEN, &proto, 2 );
@@ -1132,7 +1136,8 @@ static int a_control ( struct vmd_card *c, int op, void *vbuf, unsigned len ) {
 			if ( vmd_left )
 				n += snprintf ( buf + n, len - n, " (last: %s, reason %u)",
 						vmd_left_deauth ? "deauthenticated" : "disassociated", vmd_left_reason );
-			n += snprintf ( buf + n, len - n, "; up %lu min", ( unsigned long ) ( *K->ticks / 60000 ) );
+			n += snprintf ( buf + n, len - n, "; up %lu min; lost for want of room in DOS's queue %lu",
+					( unsigned long ) ( *K->ticks / 60000 ), rx_full );
 		}
 		n += snprintf ( buf + n, len - n, "\r\n  802.11n: %s; access point: HT %s (MCS mask %02x, short GI %s,"
 				" protection %d), WMM %s; in use: QoS %s, HT %s; QoS frames in %lu, A-MSDU dropped %lu;"

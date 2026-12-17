@@ -409,6 +409,11 @@ C_ONLY_MAP   += $(if $(LYNX_EXE),$(LYNX_EXE)=VMDOS/NET/LYNX.EXE third_party/lynx
 C_ONLY_DEPS  += $(BUILD)/modules/ATH9K.VMD $(BUILD)/modules/RTLWIFI.VMD dos/lib/FIRMWARE.TXT
 C_ONLY_MAP   += $(BUILD)/modules/ATH9K.VMD=LIB/MODULES/ATH9K.VMD dos/lib/FIRMWARE.TXT=LIB/FIRMWARE/README.TXT \
                 $(BUILD)/modules/RTLWIFI.VMD=LIB/MODULES/RTLWIFI.VMD
+# Firmware put on C: as it is: dos/lib/firmware/<Linux path>, uncompressed
+# (e.g. dos/lib/firmware/rtlwifi/rtl8723befw_36.bin -> C:\LIB\FIRMWARE\rtlwifi\...)
+FIRMWARE_FILES := $(shell find dos/lib/firmware -type f 2>/dev/null)
+C_ONLY_DEPS  += $(FIRMWARE_FILES)
+C_ONLY_MAP   += $(foreach f,$(FIRMWARE_FILES),$(f)=LIB/FIRMWARE/$(patsubst dos/lib/firmware/%,%,$(f)))
 # TCP/IP (IPv4 + IPv6) and the DOSBox IPX bridge, in C:\VMDOS\NET: built with
 # Open Watcom on mTCP (make net), committed prebuilt in net/bin.
 NET_FILES := net/bin/VMTCP.EXE net/bin/DHCP.EXE net/bin/PING.EXE net/bin/NSLOOKUP.EXE net/bin/NTPDATE.EXE net/bin/VMIPXBOX.EXE \
