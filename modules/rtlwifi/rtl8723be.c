@@ -868,6 +868,42 @@ static void hw_configure ( struct rtl_dev *rtl ) {
 	rtl_wr8 ( rtl, REG_MAX_AGGR_NUM, 0x1f );
 }
 
+/* the baseband's counters (dm.c: rtl8723be_dm_false_alarm_counter_statistics):
+   frame starts heard (CCA) and false alarms, OFDM and CCK, since the last
+   reset; then reset them (and start the CCK ones counting) */
+struct bb_counts { unsigned ofdm_cca, cck_cca, ofdm_fa, cck_fa; };
+static void bb_counters ( struct rtl_dev *rtl, struct bb_counts *n ) {
+	uint32_t v;
+
+	if ( n ) {
+		rtl_set_bbreg ( rtl, 0xc00, BIT ( 31 ), 1 );		/* hold */
+		rtl_set_bbreg ( rtl, 0xd00, BIT ( 31 ), 1 );
+		v = rtl_rd32 ( rtl, 0xcf0 );
+		n->ofdm_fa = ( v & 0xffff ) + ( v >> 16 );
+		v = rtl_rd32 ( rtl, 0xda0 );
+		n->ofdm_cca = v & 0xffff;
+		n->ofdm_fa += v >> 16;
+		v = rtl_rd32 ( rtl, 0xda4 );
+		n->ofdm_fa += ( v & 0xffff ) + ( v >> 16 );
+		n->ofdm_fa += rtl_rd32 ( rtl, 0xda8 ) & 0xffff;
+		rtl_set_bbreg ( rtl, 0xa2c, BIT ( 12 ), 1 );
+		rtl_set_bbreg ( rtl, 0xa2c, BIT ( 14 ), 1 );
+		n->cck_fa = rtl_rd8 ( rtl, 0xa5c ) | ( rtl_rd8 ( rtl, 0xa58 + 3 ) << 8 );
+		v = rtl_rd32 ( rtl, 0xa60 );
+		n->cck_cca = ( ( v & 0xff ) << 8 ) | ( ( v & 0xff00 ) >> 8 );
+	}
+	rtl_set_bbreg ( rtl, 0xc0c, BIT ( 31 ), 1 );			/* reset */
+	rtl_set_bbreg ( rtl, 0xc0c, BIT ( 31 ), 0 );
+	rtl_set_bbreg ( rtl, 0xd00, BIT ( 27 ), 1 );
+	rtl_set_bbreg ( rtl, 0xd00, BIT ( 27 ), 0 );
+	rtl_set_bbreg ( rtl, 0xc00, BIT ( 31 ), 0 );			/* release */
+	rtl_set_bbreg ( rtl, 0xd00, BIT ( 31 ), 0 );
+	rtl_set_bbreg ( rtl, 0xa2c, BIT ( 13 ) | BIT ( 12 ), 0 );
+	rtl_set_bbreg ( rtl, 0xa2c, BIT ( 13 ) | BIT ( 12 ), 2 );
+	rtl_set_bbreg ( rtl, 0xa2c, BIT ( 15 ) | BIT ( 14 ), 0 );
+	rtl_set_bbreg ( rtl, 0xa2c, BIT ( 15 ) | BIT ( 14 ), 2 );
+}
+
 #define RECEIVE_CONFIG	( RCR_APPFCS | RCR_APP_MIC | RCR_APP_ICV | RCR_APP_PHYST_RXFF | RCR_HTC_LOC_CTRL | \
 			  RCR_AMF | RCR_ACF | RCR_ADF | RCR_AICV | RCR_AB | RCR_AM | RCR_APM )	/* (sw.c) */
 #define TRANSMIT_CONFIG	( CFENDFORM | BIT ( 15 ) | BIT ( 24 ) | BIT ( 25 ) )
@@ -925,6 +961,18 @@ static int start ( struct rtl_dev *rtl ) {
 	rtl_wr32 ( rtl, REG_HIMR, 0 );				/* (polled) */
 	rtl_wr32 ( rtl, REG_HIMRE, 0 );
 	set_bw20 ( rtl );
+
+	/* rtl8723be_phy_set_rf_on: the switching regulator, a baseband
+	   reset pulse, TX unpaused. Linux runs it when it leaves inactive
+	   power save, which here never happens: without it the baseband hears
+	   nothing at all (no CCA, no false alarms; found on the hardware). */
+	rtl_wr8 ( rtl, REG_SPS0_CTRL, 0x2b );
+	rtl_wr8 ( rtl, REG_SYS_FUNC_EN, 0xe3 );
+	rtl_wr8 ( rtl, REG_SYS_FUNC_EN, 0xe2 );
+	rtl_wr8 ( rtl, REG_SYS_FUNC_EN, 0xe3 );
+	rtl_wr8 ( rtl, REG_TXPAUSE, 0x00 );
+
+	bb_counters ( rtl, NULL );			/* (counting from now) */
 	return 0;
 }
 
@@ -1062,6 +1110,63 @@ static void tx_kick ( struct rtl_dev *rtl, enum rtl_queue q ) {
 	rtl_wr16 ( rtl, REG_PCIE_CTRL_REG, BIT ( q == RTL_Q_MGMT ? LINUX_MGNT_QUEUE : LINUX_BE_QUEUE ) );
 }
 
+/* VMMOD rtlwifi args, for trying things on the hardware:
+     rd=ADDR          a register (32 bits)       wr=ADDR,VALUE   wr8=ADDR,VALUE
+     rf=REG           an RF register             rfw=REG,VALUE
+     ant=wifi|bt|pta  where the shared antenna goes (halbtc8723b1ant_set_ant_path)
+     cca              the baseband's counters since the last cca, then reset
+   (numbers in hex) */
+static int control ( struct rtl_dev *rtl, char *buf, unsigned len ) {
+	uint32_t a, v;
+	const char *p;
+
+	if ( strncmp ( buf, "rd=", 3 ) == 0 && rtl_hex ( buf + 3, &a ) ) {
+		snprintf ( buf, len, "%04x: %08x", a, rtl_rd32 ( rtl, a & ~3u ) );
+		return 0;
+	}
+	if ( ( strncmp ( buf, "wr=", 3 ) == 0 || strncmp ( buf, "wr8=", 4 ) == 0 ) &&
+	     ( p = rtl_hex ( buf + ( buf[2] == '8' ? 4 : 3 ), &a ) ) && *p == ',' && rtl_hex ( p + 1, &v ) ) {
+		if ( buf[2] == '8' )
+			rtl_wr8 ( rtl, a, v );
+		else
+			rtl_wr32 ( rtl, a & ~3u, v );
+		snprintf ( buf, len, "%04x: %08x", a & ~3u, rtl_rd32 ( rtl, a & ~3u ) );
+		return 0;
+	}
+	if ( strncmp ( buf, "rf=", 3 ) == 0 && rtl_hex ( buf + 3, &a ) ) {
+		snprintf ( buf, len, "RF %02x: %05x", a & 0xff, get_rfreg ( rtl, a, RFREG_OFFSET_MASK ) );
+		return 0;
+	}
+	if ( strncmp ( buf, "rfw=", 4 ) == 0 && ( p = rtl_hex ( buf + 4, &a ) ) && *p == ',' && rtl_hex ( p + 1, &v ) ) {
+		set_rfreg ( rtl, a, RFREG_OFFSET_MASK, v );
+		snprintf ( buf, len, "RF %02x: %05x", a & 0xff, get_rfreg ( rtl, a, RFREG_OFFSET_MASK ) );
+		return 0;
+	}
+	if ( strncmp ( buf, "ant=", 4 ) == 0 ) {
+		int path = strcmp ( buf + 4, "wifi" ) == 0 ? ANT_PATH_WIFI : strcmp ( buf + 4, "bt" ) == 0 ? ANT_PATH_BT :
+			   strcmp ( buf + 4, "pta" ) == 0 ? ANT_PATH_PTA : -1;
+		if ( path < 0 )
+			return snprintf ( buf, len, "ant=wifi, ant=bt or ant=pta" ), 1;
+		set_ant_path ( rtl, path, 0 );
+		snprintf ( buf, len, "antenna: 0x948 %08x, 0x765 %02x, 0x67 %02x, 0x76e %02x", rtl_rd32 ( rtl, 0x948 ),
+			   rtl_rd8 ( rtl, 0x765 ), rtl_rd8 ( rtl, 0x67 ), rtl_rd8 ( rtl, 0x76e ) );
+		return 0;
+	}
+	if ( strcmp ( buf, "cca" ) == 0 ) {
+		struct bb_counts n;
+		bb_counters ( rtl, &n );
+		snprintf ( buf, len, "since the last cca: OFDM CCA %u, false alarms %u; CCK CCA %u, false alarms %u",
+			   n.ofdm_cca, n.ofdm_fa, n.cck_cca, n.cck_fa );
+		return 0;
+	}
+	if ( strcmp ( buf, "help" ) == 0 ) {
+		snprintf ( buf, len, "rtlwifi (RTL8723BE): rd=ADDR, wr=ADDR,VAL, wr8=ADDR,VAL, rf=REG, rfw=REG,VAL,"
+			   " ant=wifi|bt|pta, cca (hex numbers)" );
+		return 0;
+	}
+	return -1;
+}
+
 /* ---------------------------------------------------------------- VMMOD rtlwifi */
 
 static int status ( struct rtl_dev *rtl, char *buf, unsigned len ) {
@@ -1099,6 +1204,22 @@ static int status ( struct rtl_dev *rtl, char *buf, unsigned len ) {
 		      rtl_rd32 ( rtl, REG_RCR ), rtl_rd8 ( rtl, MSR ), c->rf_chnlval, rtl_rd32 ( rtl, 0x948 ),
 		      rtl_rd32 ( rtl, 0x92c ), rtl_rd8 ( rtl, 0x765 ), rtl_rd8 ( rtl, 0x67 ), rtl_rd8 ( rtl, 0x76e ),
 		      c->h2c_lost );
+	if ( rtl->open ) {
+		/* where receiving stops: the RF (read back), the baseband (CCA:
+		   it heard a frame start; dm.c's counters), the MAC and its DMA
+		   (HISR bit 0 RX OK, bit 1 no free RX descriptor; RXPKT_NUM),
+		   the first RX descriptor */
+		uint32_t ofdm = rtl_rd32 ( rtl, 0xda0 ), cck = rtl_rd32 ( rtl, 0xa60 );
+		ADD ( "\r\n  RF read back: 0x00 %05x, 0x18 %05x; baseband: OFDM CCA %u, CCK CCA %u,"
+		      " 0xc50 %08x; MAC: HISR %08x HISRE %08x, RXPKT_NUM %08x, RXDMA 0x286 %02x,"
+		      " RX desc 0 %08x %08x (ring %08x)",
+		      get_rfreg ( rtl, 0x00, RFREG_OFFSET_MASK ), get_rfreg ( rtl, 0x18, RFREG_OFFSET_MASK ),
+		      ofdm & 0xffff, ( ( cck & 0xff ) << 8 ) | ( ( cck & 0xff00 ) >> 8 ),
+		      rtl_rd32 ( rtl, 0xc50 ), rtl_rd32 ( rtl, REG_HISR ), rtl_rd32 ( rtl, REG_HISRE ),
+		      rtl_rd32 ( rtl, 0x284 ), rtl_rd8 ( rtl, REG_RXDMA_CONTROL ),
+		      le32_to_cpu ( ( ( volatile __le32 * ) rtl->rx_ring )[0] ),
+		      le32_to_cpu ( ( ( volatile __le32 * ) rtl->rx_ring )[6] ), rtl->rx_dma );
+	}
 	return n;
 #undef ADD
 }
@@ -1128,4 +1249,5 @@ const struct rtl_chip rtl8723be_chip = {
 	.set_link = set_link,
 	.set_slot = set_slot,
 	.set_mac = set_mac,
+	.control = control,
 };

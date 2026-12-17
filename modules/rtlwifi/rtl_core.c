@@ -519,6 +519,45 @@ static struct net80211_device_operations rtl_ops = {
 	.config = rtl_config,
 };
 
+/* a hex number (0x optional): past it, or NULL when there's none */
+const char * rtl_hex ( const char *s, uint32_t *v ) {
+	const char *start;
+	uint32_t n = 0;
+
+	while ( *s == ' ' )
+		s++;
+	if ( s[0] == '0' && ( s[1] == 'x' || s[1] == 'X' ) )
+		s += 2;
+	for ( start = s; ; s++ ) {
+		char c = *s;
+		if ( c >= '0' && c <= '9' )
+			n = n << 4 | ( c - '0' );
+		else if ( c >= 'a' && c <= 'f' )
+			n = n << 4 | ( c - 'a' + 10 );
+		else if ( c >= 'A' && c <= 'F' )
+			n = n << 4 | ( c - 'A' + 10 );
+		else
+			break;
+	}
+	if ( s == start )
+		return NULL;
+	*v = n;
+	return s;
+}
+
+/* VMMOD rtlwifi rd=, wr=, ...: the chip's */
+int vmd_driver_control ( struct net80211_device *dev, char *buf, unsigned len ) {
+	struct rtl_dev *rtl = dev->priv;
+
+	if ( ! rtl->chip->control )
+		return -1;
+	if ( ! rtl->powered ) {
+		snprintf ( buf, len, "rtlwifi: the chip is off (VMWIFI /L turns the radio on)" );
+		return 1;
+	}
+	return rtl->chip->control ( rtl, buf, len );
+}
+
 /* DOS's address: the card takes it (the bridge joins again after) */
 void vmd_driver_set_mac ( struct net80211_device *dev, const uint8_t *mac ) {
 	struct rtl_dev *rtl = dev->priv;

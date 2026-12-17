@@ -72,6 +72,9 @@ extern int vsnprintf ( char *buf, size_t n, const char *fmt, va_list ap );
 extern const char *const vmd_driver_firmware[] __attribute__ (( weak ));
 extern int vmd_driver_status ( struct net80211_device *dev, char *buf, unsigned len ) __attribute__ (( weak ));
 extern void vmd_driver_set_mac ( struct net80211_device *dev, const uint8_t *mac ) __attribute__ (( weak ));
+/* VMMOD name args the bridge doesn't know: buf has them, and gets the
+   answer. 0 done, 1 failed, -1 not the driver's either. */
+extern int vmd_driver_control ( struct net80211_device *dev, char *buf, unsigned len ) __attribute__ (( weak ));
 
 /* ---------------------------------------------------------------- the C library bits iPXE names its own way */
 
@@ -1163,6 +1166,11 @@ static int a_control ( struct vmd_card *c, int op, void *vbuf, unsigned len ) {
 		snprintf ( buf, len, cfg_active ? "Active scanning: scans send probe requests too (finds hidden networks)."
 					      : "Passive scanning: scans only listen for beacons." );
 		return 0;
+	}
+	if ( vmd_driver_control ) {
+		int rc = vmd_driver_control ( dev, buf, len );
+		if ( rc >= 0 )
+			return rc;
 	}
 	return snprintf ( buf, len, VMD_NAME ": scan, active=0|1, ht=0|1, ba=0|1 (VMWIFI joins networks)" ), 1;
 }

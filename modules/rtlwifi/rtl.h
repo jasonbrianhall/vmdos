@@ -113,6 +113,10 @@ struct rtl_chip {
 	void ( * set_link ) ( struct rtl_dev *rtl, const uint8_t *bssid );	/* 0: none */
 	void ( * set_slot ) ( struct rtl_dev *rtl, int short_slot );
 	void ( * set_mac ) ( struct rtl_dev *rtl, const uint8_t *mac );
+
+	/* VMMOD rtlwifi args (for testing): 0 done, 1 failed, -1 unknown
+	   (0: none) */
+	int ( * control ) ( struct rtl_dev *rtl, char *buf, unsigned len );
 };
 
 struct rtl_txq {
@@ -192,6 +196,7 @@ static inline void rtl_wr32 ( struct rtl_dev *rtl, unsigned r, uint32_t v ) {
 }
 
 /* ---- the core's helpers for chips (rtl_core.c) */
+const char * rtl_hex ( const char *s, uint32_t *v );
 void rtl_set_bbreg ( struct rtl_dev *rtl, unsigned r, uint32_t mask, uint32_t v );
 int rtl_pwrseq ( struct rtl_dev *rtl, const struct wlan_pwr_cfg *cmd );
 uint8_t rtl_efuse_byte ( struct rtl_dev *rtl, unsigned addr );
