@@ -466,6 +466,9 @@ struct net80211_hw_info
 
 		/** Hardware doesn't support 802.11g short slot operation */
 		NET80211_HW_NO_SHORT_SLOT = (1 << 3),
+
+		/** vmdos: hardware does 802.11n (HT20, one stream, MCS 0-7) */
+		NET80211_HW_HT = (1 << 4),
 	} flags;
 
 	/** Signal strength information that can be provided by the device
@@ -1007,6 +1010,34 @@ struct net80211_device
 	 */
 	u16 last_rx_seq;
 
+	/** vmdos: 802.11n and QoS (WMM)
+	 *
+	 * ht_allow: ask for them (hardware can, and they're wanted: set by
+	 * the driver's owner). The access point's answer is in the
+	 * association reply; with it, qos makes data frames QoS data
+	 * frames (TID 0 out) and ht lets the driver use MCS rates.
+	 */
+	int ht_allow;
+	/** vmdos: accept the access point's block ack (A-MPDU) requests */
+	int ba_allow;
+	/** vmdos: the association reply had a WMM parameter element */
+	int ap_qos;
+	/** vmdos: the association reply had HT capabilities */
+	int ap_ht;
+	/** vmdos: the access point's HT capabilities info field */
+	u16 ap_ht_info;
+	/** vmdos: its MCS 0-7 receive mask (the first byte of its set) */
+	u8 ap_mcs;
+	/** vmdos: its HT operation's protection mode (0: none needed) */
+	u8 ap_ht_protect;
+	/** vmdos: QoS data frames in use */
+	int qos;
+	/** vmdos: HT rates in use */
+	int ht;
+	/** vmdos: block ack sessions the access point asked for: accepted, refused */
+	unsigned long ba_accepted, ba_refused;
+	/** vmdos: received QoS data frames; A-MSDUs dropped */
+	unsigned long rx_qos, rx_amsdu;
 	/** RX management packet queue
 	 *
 	 * Sometimes we want to keep probe, beacon, and action packets

@@ -468,6 +468,8 @@ static void ath9k_init_txpower_limits(struct ath_softc *sc)
 void ath9k_set_hw_capab(struct ath_softc *sc, struct net80211_device *dev __unused)
 {
 	sc->hwinfo->flags = NET80211_HW_RX_HAS_FCS;
+	if (sc->sc_ah->caps.hw_caps & ATH9K_HW_CAP_HT)	/* vmdos */
+		sc->hwinfo->flags |= NET80211_HW_HT;
 	sc->hwinfo->signal_type = NET80211_SIGNAL_DB;
 	sc->hwinfo->signal_max = 40; /* 35dB should give perfect 54Mbps */
 	sc->hwinfo->channel_change_time = 5000;

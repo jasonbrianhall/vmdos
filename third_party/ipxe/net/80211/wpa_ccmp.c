@@ -46,6 +46,11 @@ struct ccmp_ctx
 
 	/** Most recently received packet number */
 	u64 rx_seq;
+
+	/** vmdos: which of the 64 packet numbers up to rx_seq came (bit n:
+	    rx_seq - n), so frames reordered by aggregation or by priority
+	    still pass and replays still don't */
+	u64 rx_win;
 };
 
 /** Header structure at the beginning of CCMP frame data */
@@ -78,6 +83,8 @@ struct ccmp_nonce
 /** CCMP additional authentication data length (for non-QoS, non-WDS frames) */
 #define CCMP_AAD_LEN	22
 
+/** vmdos: and with QoS Control */
+#define CCMP_AAD_LEN_QOS	24
 /** CCMP additional authentication data structure */
 struct ccmp_aad
 {
@@ -87,6 +94,7 @@ struct ccmp_aad
 	u8 a3[6];		/**< Address 3 */
 	u16 seq;		/**< Sequence Control field */
 	/* Address 4 and QoS Control are included if present */
+	u16 qc;			/**< vmdos: QoS Control (TID only), QoS frames */
 } __attribute__ (( packed ));
 
 /** Mask for Frame Control field in AAD */
@@ -94,6 +102,46 @@ struct ccmp_aad
 
 /** Mask for Sequence Control field in AAD */
 #define CCMP_AAD_SEQ_MASK	0x000F
+
+/** vmdos: Frame Control mask for QoS frames: the Order bit too */
+#define CCMP_AAD_FC_MASK_QOS	0x438F
+
+/**
+ * vmdos: a frame's header length and, for QoS data frames, its TID
+ *
+ * @ret hdrlen	24, 26 with QoS Control; 0: a form we don't handle
+ */
+static int ccmp_header ( const struct ieee80211_frame *hdr, int *tid )
+{
+	int qos = ( ( hdr->fc & IEEE80211_FC_TYPE ) == IEEE80211_TYPE_DATA ) &&
+		  ( hdr->fc & IEEE80211_STYPE_QOS );
+
+	*tid = 0;
+	if ( ( hdr->fc & ( IEEE80211_FC_TODS | IEEE80211_FC_FROMDS ) ) ==
+	     ( IEEE80211_FC_TODS | IEEE80211_FC_FROMDS ) )
+		return 0;		/* (4 addresses) */
+	if ( ! qos )
+		return IEEE80211_TYP_FRAME_HEADER_LEN;
+	if ( hdr->fc & IEEE80211_FC_ORDER )
+		return 0;		/* (HT Control: never agreed to) */
+	*tid = hdr->data[0] & IEEE80211_QOS_TID;
+	return IEEE80211_TYP_FRAME_HEADER_LEN + IEEE80211_QOS_CTL_LEN;
+}
+
+/** vmdos: fill in the AAD; its length */
+static int ccmp_make_aad ( struct ccmp_aad *aad,
+			   const struct ieee80211_frame *hdr, int hdrlen, int tid )
+{
+	int qos = ( hdrlen > IEEE80211_TYP_FRAME_HEADER_LEN );
+
+	aad->fc = ( hdr->fc & ( qos ? CCMP_AAD_FC_MASK_QOS : CCMP_AAD_FC_MASK ) ) |
+		  IEEE80211_FC_PROTECTED;
+	memcpy ( aad->a1, hdr->addr1, 3 * ETH_ALEN ); /* all 3 at once */
+	aad->seq = hdr->seq & CCMP_AAD_SEQ_MASK;
+	aad->qc = tid;
+	return qos ? CCMP_AAD_LEN_QOS : CCMP_AAD_LEN;
+}
+
 
 
 /**
@@ -164,7 +212,7 @@ static int ccmp_init ( struct net80211_crypto *crypto, const void *key,
 
 	if ( rsc )
 		ctx->rx_seq = pn_to_u64 ( rsc );
-
+	ctx->rx_win = 1;			/* vmdos: rx_seq itself: seen */
 	cipher_setkey ( &aes_algorithm, ctx->aes_ctx, key, keylen );
 
 	return 0;
@@ -261,7 +309,7 @@ static void ccmp_feed_cbc_mac ( void *aes_ctx, u8 *B, u8 *X )
  */
 static void ccmp_cbc_mac ( struct ccmp_ctx *ctx, const void *nonce,
 			   const void *data, u16 datalen,
-			   const void *aad, void *mic )
+			   const void *aad, int aadlen, void *mic )
 {
 	u8 X[16], B[16];
 
@@ -279,14 +327,14 @@ static void ccmp_cbc_mac ( struct ccmp_ctx *ctx, const void *nonce,
 
 	/* First block: AAD length field and 14 bytes of AAD */
 	B[0] = 0;
-	B[1] = CCMP_AAD_LEN;
+	B[1] = aadlen;				/* vmdos: 22, or 24 with QoS */
 	memcpy ( B + 2, aad, 14 );
 
 	ccmp_feed_cbc_mac ( ctx->aes_ctx, B, X );
 
-	/* Second block: Remaining 8 bytes of AAD, 8 bytes zero pad */
-	memcpy ( B, aad + 14, 8 );
-	memset ( B + 8, 0, 8 );
+	/* Second block: Remaining 8 (10) bytes of AAD, zero pad */
+	memcpy ( B, aad + 14, aadlen - 14 );
+	memset ( B + aadlen - 14, 0, 16 - ( aadlen - 14 ) );
 
 	ccmp_feed_cbc_mac ( ctx->aes_ctx, B, X );
 
@@ -324,22 +372,28 @@ struct io_buffer * ccmp_encrypt ( struct net80211_crypto *crypto,
 	struct ccmp_ctx *ctx = crypto->priv;
 	struct ieee80211_frame *hdr = iob->data;
 	struct io_buffer *eiob;
-	const int hdrlen = IEEE80211_TYP_FRAME_HEADER_LEN;
+	int tid;
+	const int hdrlen = ccmp_header ( hdr, &tid );	/* vmdos: QoS too */
 	int datalen = iob_len ( iob ) - hdrlen;
 	struct ccmp_head head;
 	struct ccmp_nonce nonce;
 	struct ccmp_aad aad;
+	int aadlen;
 	u8 mic[8], tx_pn[6];
 	void *edata, *emic;
+
+	if ( ! hdrlen || datalen < 0 )
+		return NULL;
 
 	ctx->tx_seq++;
 	u64_to_pn ( ctx->tx_seq, tx_pn, PN_LSB );
 
-	/* Allocate memory */
-	eiob = alloc_iob ( iob_len ( iob ) + CCMP_HEAD_LEN + CCMP_MIC_LEN );
+	/* Allocate memory (vmdos: with room in front: ath9k pads a 26-byte
+	   header to 28) */
+	eiob = alloc_iob ( 4 + iob_len ( iob ) + CCMP_HEAD_LEN + CCMP_MIC_LEN );
 	if ( ! eiob )
 		return NULL;
-
+	iob_reserve ( eiob, 4 );
 	/* Copy frame header */
 	memcpy ( iob_put ( eiob, hdrlen ), iob->data, hdrlen );
 	hdr = eiob->data;
@@ -353,17 +407,16 @@ struct io_buffer * ccmp_encrypt ( struct net80211_crypto *crypto,
 	memcpy ( iob_put ( eiob, sizeof ( head ) ), &head, sizeof ( head ) );
 
 	/* Form nonce */
-	nonce.prio = 0;
+	nonce.prio = tid;
 	memcpy ( nonce.a2, hdr->addr2, ETH_ALEN );
 	u64_to_pn ( ctx->tx_seq, nonce.pn, PN_MSB );
 
 	/* Form additional authentication data */
-	aad.fc = hdr->fc & CCMP_AAD_FC_MASK;
-	memcpy ( aad.a1, hdr->addr1, 3 * ETH_ALEN ); /* all 3 at once */
-	aad.seq = hdr->seq & CCMP_AAD_SEQ_MASK;
+	aadlen = ccmp_make_aad ( &aad, hdr, hdrlen, tid );
 
 	/* Calculate MIC over the data */
-	ccmp_cbc_mac ( ctx, &nonce, iob->data + hdrlen, datalen, &aad, mic );
+	ccmp_cbc_mac ( ctx, &nonce, iob->data + hdrlen, datalen, &aad, aadlen,
+		       mic );
 
 	/* Copy and encrypt data and MIC */
 	edata = iob_put ( eiob, datalen );
@@ -392,12 +445,18 @@ static struct io_buffer * ccmp_decrypt ( struct net80211_crypto *crypto,
 	struct ccmp_ctx *ctx = crypto->priv;
 	struct ieee80211_frame *hdr;
 	struct io_buffer *iob;
-	const int hdrlen = IEEE80211_TYP_FRAME_HEADER_LEN;
+	int tid;
+	const int hdrlen = ccmp_header ( eiob->data, &tid );	/* vmdos */
 	int datalen = iob_len ( eiob ) - hdrlen - CCMP_HEAD_LEN - CCMP_MIC_LEN;
 	struct ccmp_head *head;
 	struct ccmp_nonce nonce;
 	struct ccmp_aad aad;
+	int aadlen;
+	u64 pn, behind;
 	u8 rx_pn[6], their_mic[8], our_mic[8];
+
+	if ( ! hdrlen || datalen < 0 )
+		return NULL;
 
 	iob = alloc_iob ( hdrlen + datalen );
 	if ( ! iob )
@@ -413,34 +472,34 @@ static struct io_buffer * ccmp_decrypt ( struct net80211_crypto *crypto,
 	memcpy ( rx_pn, head->pn_lo, 2 );
 	memcpy ( rx_pn + 2, head->pn_hi, 4 );
 
-	if ( pn_to_u64 ( rx_pn ) <= ctx->rx_seq ) {
-		DBGC ( ctx, "WPA-CCMP %p: packet received out of order "
-		       "(%012llx <= %012llx)\n", ctx, pn_to_u64 ( rx_pn ),
-		       ctx->rx_seq );
+	/* vmdos: a replay is a number already seen, within the window of
+	   64 behind the newest, or older than that (iPXE took only numbers
+	   above the newest: frames reordered by aggregation were lost) */
+	pn = pn_to_u64 ( rx_pn );
+	behind = ( pn <= ctx->rx_seq ) ? ctx->rx_seq - pn : 0;
+	if ( pn <= ctx->rx_seq &&
+	     ( behind >= 64 || ( ctx->rx_win >> behind ) & 1 ) ) {
+		DBGC ( ctx, "WPA-CCMP %p: packet number replayed or too old "
+		       "(%012llx, newest %012llx)\n", ctx, pn, ctx->rx_seq );
 		free_iob ( iob );
 		return NULL;
 	}
-
-	ctx->rx_seq = pn_to_u64 ( rx_pn );
-	DBGC2 ( ctx, "WPA-CCMP %p: RX packet number %012llx\n", ctx, ctx->rx_seq );
+	DBGC2 ( ctx, "WPA-CCMP %p: RX packet number %012llx\n", ctx, pn );
 
 	/* Form nonce */
-	nonce.prio = 0;
+	nonce.prio = tid;
 	memcpy ( nonce.a2, hdr->addr2, ETH_ALEN );
-	u64_to_pn ( ctx->rx_seq, nonce.pn, PN_MSB );
+	u64_to_pn ( pn, nonce.pn, PN_MSB );
 
 	/* Form additional authentication data */
-	aad.fc = ( hdr->fc & CCMP_AAD_FC_MASK ) | IEEE80211_FC_PROTECTED;
-	memcpy ( aad.a1, hdr->addr1, 3 * ETH_ALEN ); /* all 3 at once */
-	aad.seq = hdr->seq & CCMP_AAD_SEQ_MASK;
-
+	aadlen = ccmp_make_aad ( &aad, hdr, hdrlen, tid );
 	/* Copy-decrypt data and MIC */
 	ccmp_ctr_xor ( ctx, &nonce, eiob->data + hdrlen + sizeof ( *head ),
 		       iob_put ( iob, datalen ), datalen,
 		       eiob->tail - CCMP_MIC_LEN, their_mic );
 
 	/* Check MIC */
-	ccmp_cbc_mac ( ctx, &nonce, iob->data + hdrlen, datalen, &aad,
+	ccmp_cbc_mac ( ctx, &nonce, iob->data + hdrlen, datalen, &aad, aadlen,
 		       our_mic );
 
 	if ( memcmp ( their_mic, our_mic, CCMP_MIC_LEN ) != 0 ) {
@@ -449,6 +508,16 @@ static struct io_buffer * ccmp_decrypt ( struct net80211_crypto *crypto,
 		return NULL;
 	}
 
+	/* vmdos: genuine: note its number (only now: a forged frame's
+	   number would otherwise shut out the real ones) */
+	if ( pn > ctx->rx_seq ) {
+		u64 ahead = pn - ctx->rx_seq;
+		ctx->rx_win = ( ahead >= 64 ) ? 0 : ( ctx->rx_win << ahead );
+		ctx->rx_win |= 1;
+		ctx->rx_seq = pn;
+	} else {
+		ctx->rx_win |= ( 1ULL << behind );
+	}
 	DBGC2 ( ctx, "WPA-CCMP %p: decrypted packet %p -> %p\n", ctx,
 		eiob, iob );
 

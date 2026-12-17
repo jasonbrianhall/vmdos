@@ -56,7 +56,11 @@ struct ath9k_channel *ath9k_cmn_get_curchannel(struct net80211_device *dev,
 	chan_idx = curchan->hw_value;
 	channel = &ah->channels[chan_idx];
 	ath9k_cmn_update_ichannel(channel, curchan);
-
+	/* vmdos: HT20 when 802.11n is on (the HT rates' power targets; as
+	   Linux does for an HT network) */
+	if ((ah->caps.hw_caps & ATH9K_HW_CAP_HT) && dev->ht_allow)
+		channel->chanmode = (curchan->band == NET80211_BAND_2GHZ) ?
+			CHANNEL_G_HT20 : CHANNEL_A_HT20;
 	return channel;
 }
 
