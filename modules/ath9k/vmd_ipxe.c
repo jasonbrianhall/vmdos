@@ -1141,12 +1141,13 @@ static int a_control ( struct vmd_card *c, int op, void *vbuf, unsigned len ) {
 		}
 		n += snprintf ( buf + n, len - n, "\r\n  802.11n: %s; access point: HT %s (MCS mask %02x, short GI %s,"
 				" protection %d), WMM %s; in use: QoS %s, HT %s; QoS frames in %lu, A-MSDU dropped %lu;"
-				" block ack %lu accepted, %lu refused%s",
+				" block ack %lu accepted, %lu refused%s; reordered %lu, old %lu, never came %lu",
 				dev->ht_allow ? "asked for" : ( dev->hw->flags & NET80211_HW_HT ) ? "off (ht=0)" : "not in this chip",
 				dev->ap_ht ? "yes" : "no", dev->ap_mcs,
 				( dev->ap_ht_info & IEEE80211_HT_CAP_SGI20 ) ? "yes" : "no", dev->ap_ht_protect,
 				dev->ap_qos ? "yes" : "no", dev->qos ? "yes" : "no", dev->ht ? "yes" : "no",
-				dev->rx_qos, dev->rx_amsdu, dev->ba_accepted, dev->ba_refused, cfg_ba ? "" : " (ba=0)" );
+				dev->rx_qos, dev->rx_amsdu, dev->ba_accepted, dev->ba_refused, cfg_ba ? "" : " (ba=0)",
+				dev->rx_reordered, dev->rx_old, dev->rx_skipped );
 		if ( vmd_ath9k_status )
 			n += vmd_ath9k_status ( dev, buf + n, len - n );
 		if ( vmd_driver_status )
