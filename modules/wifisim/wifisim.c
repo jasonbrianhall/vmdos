@@ -298,6 +298,16 @@ static int sim_transmit ( struct net80211_device *dev, struct io_buffer *iob ) {
 	struct io_buffer *r, *plain = NULL;
 	struct bss *b;
 	unsigned i;
+	static unsigned ndata;
+
+	/* a real card's buffers run out under load: refuse every third data
+	   frame as one would (the iob stays the caller's) */
+	if ( ( fc & IEEE80211_FC_TYPE ) == IEEE80211_TYPE_DATA && ( fc & IEEE80211_FC_PROTECTED ) &&
+	     ++ndata % 3 == 0 )		/* (not the handshake: this AP doesn't resend) */
+#ifdef SIM_OLD_ATH9K
+		free_iob ( iob );	/* (what ath9k_tx did: the caller frees it too) */
+#endif
+		return -ENOBUFS;
 
 	switch ( fc & ( IEEE80211_FC_TYPE | IEEE80211_FC_SUBTYPE ) ) {
 	case IEEE80211_TYPE_MGMT | IEEE80211_STYPE_PROBE_REQ:

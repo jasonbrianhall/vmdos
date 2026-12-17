@@ -5,6 +5,9 @@ const struct vmd_kapi *K;
 
 /* ---- heap: first fit over one block, with coalescing ---- */
 struct blk { uint32_t size, free; struct blk *next, *prev; };   /* 16 bytes: payloads stay 16-aligned */
+#define B_FREE 0xF4EEB10Cu                 /* (blk.free: marks, so a double or stray free is caught) */
+#define B_USED 0xA110C8EDu
+static unsigned bad_frees;
 static struct blk *heap;
 static uint32_t heap_len;
 
@@ -17,7 +20,7 @@ int vmdlib_init(const struct vmd_kapi *k, uint32_t heap_bytes)
     if (!heap) return -2;
     heap_len = heap_bytes;
     heap->size = heap_bytes - sizeof *heap;
-    heap->free = 1;
+    heap->free = B_FREE;
     heap->next = heap->prev = 0;
     return 0;
 }
@@ -26,7 +29,7 @@ void vmdlib_heap(uint32_t *used, uint32_t *nused, uint32_t *free_, uint32_t *lar
 {
     *used = *nused = *free_ = *largest = 0;
     for (struct blk *b = heap; b; b = b->next) {
-        if (b->free) { *free_ += b->size; if (b->size > *largest) *largest = b->size; }
+        if (b->free == B_FREE) { *free_ += b->size; if (b->size > *largest) *largest = b->size; }
         else { *used += b->size; (*nused)++; }
     }
 }
@@ -42,17 +45,17 @@ void *malloc(size_t n)
     n = (n + 15) & ~(size_t)15;
     if (!n) n = 16;
     for (struct blk *b = heap; b; b = b->next) {
-        if (!b->free || b->size < n) continue;
+        if (b->free != B_FREE || b->size < n) continue;
         if (b->size >= n + sizeof *b + 16) {
             struct blk *r = (struct blk *)((uint8_t *)(b + 1) + n);
             r->size = b->size - n - sizeof *b;
-            r->free = 1;
+            r->free = B_FREE;
             r->next = b->next; r->prev = b;
             if (b->next) b->next->prev = r;
             b->next = r;
             b->size = n;
         }
-        b->free = 0;
+        b->free = B_USED;
         return b + 1;
     }
     if (K) K->log("vmdlib: out of heap (%u bytes wanted)\n", (unsigned)n);
@@ -63,13 +66,19 @@ void free(void *p)
 {
     if (!p) return;
     struct blk *b = (struct blk *)p - 1;
-    b->free = 1;
-    if (b->next && b->next->free) {
+    if (b->free != B_USED) {                 /* freed twice, or never ours: leave the heap alone */
+        if (K && bad_frees++ < 8)
+            K->log("vmdlib: bad free of %p (%s), from %p\n", p, b->free == B_FREE ? "freed already" : "not allocated",
+                   __builtin_return_address(0));
+        return;
+    }
+    b->free = B_FREE;
+    if (b->next && b->next->free == B_FREE) {
         b->size += sizeof *b + b->next->size;
         b->next = b->next->next;
         if (b->next) b->next->prev = b;
     }
-    if (b->prev && b->prev->free) {
+    if (b->prev && b->prev->free == B_FREE) {
         struct blk *a = b->prev;
         a->size += sizeof *b + b->size;
         a->next = b->next;

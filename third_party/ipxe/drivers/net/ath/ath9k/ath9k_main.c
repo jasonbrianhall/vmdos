@@ -376,7 +376,7 @@ void ath9k_tasklet(struct ath_softc *sc)
 }
 
 /* vmdos: counters and state for VMMOD ath9k */
-static unsigned long vmd_isr, vmd_tx, vmd_isr_none, vmd_resets;
+static unsigned long vmd_isr, vmd_tx, vmd_isr_none, vmd_resets, vmd_tx_full;
 static u32 vmd_raw_bits, vmd_bits;
 extern unsigned long vmd_rx_frames, vmd_rx_ok, vmd_rx_crc, vmd_rx_phy, vmd_rx_other;
 extern unsigned long vmd_tx_ok, vmd_tx_err;
@@ -410,8 +410,9 @@ int vmd_ath9k_status(struct net80211_device *dev, char *buf, unsigned len)
 		if (txq)
 			list_for_each_entry(bf, &txq->axq_q, list)
 				nwait++;
-		n += snprintf(buf + n, len - n, "\r\n  tx buffers free %u of %d, in flight %d, waiting %u",
-			      nfree, ATH_TXBUF, txq ? txq->axq_depth : -1, nwait);
+		n += snprintf(buf + n, len - n, "\r\n  tx buffers free %u of %d, in flight %d, waiting %u;"
+			      " frames refused for want of one %lu",
+			      nfree, ATH_TXBUF, txq ? txq->axq_depth : -1, nwait, vmd_tx_full);
 	}
 	n += snprintf(buf + n, len - n, "\r\n  interrupts %lu, sent %lu; received %lu: %lu good,"
 		      " %lu bad CRC, %lu PHY errors, %lu other",
@@ -744,12 +745,12 @@ static int ath9k_tx(struct net80211_device *dev, struct io_buffer *iob)
 	ret = ath_tx_start(dev, iob, &txctl);
 	if (ret) {
 		DBG("ath9k: TX failed\n");
-		goto exit;
+		vmd_tx_full++;
 	}
 
-	return ret;
-exit:
-	free_iob(iob);
+	/* vmdos: an error leaves the iob to the caller: netdev_tx completes
+	   (frees) it. Freeing it here too freed it twice whenever the 16 tx
+	   buffers were all in use, i.e. under load: a corrupted heap. */
 	return ret;
 }
 
