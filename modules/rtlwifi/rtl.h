@@ -26,10 +26,13 @@ extern const struct vmd_kapi *K;	/* (vmdlib) */
 
 #define RTL_EFUSE_MAP_MAX	512	/* the largest logical efuse map (HWSET_MAX_SIZE) */
 
-/* DMA rings (Linux: rtl_pci's, smaller: one card, frames up to 2346 bytes
-   without 802.11n's A-MSDUs) */
+/* DMA rings (Linux: rtl_pci's, fewer entries). Each RX buffer is told
+   to the chip as 9100 bytes, as Linux does (an 8 KB A-MSDU), and lies in
+   its own 16 KB of pages, outside the module's heap: a frame the chip
+   writes past what it should can't reach the heap's block headers. */
 #define RTL_RX_RING		32
-#define RTL_RX_BUF		4096
+#define RTL_RX_BUF		9100		/* (rtl_pci: rxbuffersize) */
+#define RTL_RX_ALLOC		16384
 #define RTL_TX_RING		16
 enum rtl_queue {			/* the TX queues used (Linux has 9) */
 	RTL_Q_MGMT = 0,			/* management frames */
@@ -129,6 +132,8 @@ struct rtl_txq {
 	uint32_t dma;
 	struct io_buffer *iob[RTL_TX_RING];
 	unsigned head, tail, used;	/* next to fill, next to finish, in flight */
+	uint32_t busy_since;		/* (ms) the tail frame was given to the chip; */
+	int stuck_told;			/* ... it was reported stuck */
 };
 
 struct rtl_dev {
@@ -167,7 +172,7 @@ struct rtl_dev {
 	unsigned rx_idx;
 	struct rtl_txq tx[RTL_NQ];
 	unsigned long rx_frames, rx_errors, rx_reports, rx_nomem;
-	unsigned long tx_frames, tx_full;
+	unsigned long tx_frames, tx_full, tx_stuck;
 	int signal;			/* the last frame's, dBm */
 
 	/* joined */
@@ -216,6 +221,7 @@ static inline void rtl_wr32 ( struct rtl_dev *rtl, unsigned r, uint32_t v ) {
 
 /* ---- the core's helpers for chips (rtl_core.c) */
 const char * rtl_hex ( const char *s, uint32_t *v );
+void * rtl_pages ( size_t n );			/* zeroed DMA-able pages, outside the heap */
 void rtl_set_bbreg ( struct rtl_dev *rtl, unsigned r, uint32_t mask, uint32_t v );
 int rtl_pwrseq ( struct rtl_dev *rtl, const struct wlan_pwr_cfg *cmd );
 uint8_t rtl_efuse_byte ( struct rtl_dev *rtl, unsigned addr );

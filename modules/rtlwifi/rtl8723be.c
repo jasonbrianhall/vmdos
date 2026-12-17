@@ -55,6 +55,8 @@ struct rtl8723be {
 	int8_t pwr_ht20_diff, pwr_ofdm_diff;
 	uint32_t rf_chnlval;		/* RF_CHNLBW as last written (rfreg_chnlval[0]) */
 	uint8_t h2c_box;		/* the next H2C mailbox (last_hmeboxnum) */
+	uint8_t bcn_ctrl;		/* REG_BCN_CTRL as last written (reg_bcn_ctrl_val) */
+	void *spare_rings;		/* the queues not used: a ring each, empty */
 	uint8_t ratr_index;		/* the data frames' rate set (RATR_INX_WIRELESS_*) */
 	uint32_t ra_mask;		/* the rates given the firmware */
 	unsigned rssi_pct;		/* the signal last told it */
@@ -852,6 +854,8 @@ static void bb_config ( struct rtl_dev *rtl ) {
 
 /* _rtl8723be_hw_configure */
 static void hw_configure ( struct rtl_dev *rtl ) {
+	struct rtl8723be *c = rtl->chip_priv;
+
 	rtl_wr32 ( rtl, REG_RRSR, RATE_ALL_CCK | RATE_ALL_OFDM_AG );
 	rtl_wr32 ( rtl, REG_ARFR0 + 4, 0xfffff000 );
 	rtl_wr32 ( rtl, REG_ARFR1 + 4, 0x003ff000 );
@@ -862,7 +866,8 @@ static void hw_configure ( struct rtl_dev *rtl ) {
 	rtl_wr32 ( rtl, REG_DARFRC + 4, 0x07060504 );
 	rtl_wr32 ( rtl, REG_RARFRC, 0x01000000 );
 	rtl_wr32 ( rtl, REG_RARFRC + 4, 0x07060504 );
-	rtl_wr8 ( rtl, REG_BCN_CTRL, 0x1d );
+	c->bcn_ctrl = 0x1d;
+	rtl_wr8 ( rtl, REG_BCN_CTRL, c->bcn_ctrl );
 	rtl_wr8 ( rtl, REG_TBTT_PROHIBIT + 1, 0xff );
 	rtl_wr16 ( rtl, REG_NAV_PROT_LEN, 0x0040 );
 	rtl_wr32 ( rtl, REG_FAST_EDCA_CTRL, 0x03086666 );
@@ -907,6 +912,8 @@ static void bb_counters ( struct rtl_dev *rtl, struct bb_counts *n ) {
 	rtl_set_bbreg ( rtl, 0xa2c, BIT ( 15 ) | BIT ( 14 ), 2 );
 }
 
+static void tx_ring_init ( struct rtl_dev *rtl, void *ring, unsigned n, uint32_t dma );
+
 #define RECEIVE_CONFIG	( RCR_APPFCS | RCR_APP_MIC | RCR_APP_ICV | RCR_APP_PHYST_RXFF | RCR_HTC_LOC_CTRL | \
 			  RCR_AMF | RCR_ACF | RCR_ADF | RCR_AICV | RCR_AB | RCR_AM | RCR_APM )	/* (sw.c) */
 #define TRANSMIT_CONFIG	( CFENDFORM | BIT ( 15 ) | BIT ( 24 ) | BIT ( 25 ) )
@@ -922,13 +929,24 @@ static int start ( struct rtl_dev *rtl ) {
 	rtl_wr32 ( rtl, REG_RCR, RECEIVE_CONFIG );
 	rtl_wr16 ( rtl, REG_RXFLTMAP2, 0xffff );
 	rtl_wr32 ( rtl, REG_TCR, TRANSMIT_CONFIG );
-	rtl_wr32 ( rtl, REG_BCNQ_DESA, rtl->tx[RTL_Q_BE].dma );
+	/* the queues not used (beacon, VO, VI, BK, high) each get a ring of
+	   their own, empty (2 entries, own clear): never one of ours, which
+	   the chip's other engines would then work on too (the beacon
+	   engine did: HISR's beacon-sent bit) */
+	{
+		static const uint16_t spare[5] = { REG_BCNQ_DESA, REG_VOQ_DESA, REG_VIQ_DESA, REG_BKQ_DESA, REG_HQ_DESA };
+		unsigned i;
+		if ( ! c->spare_rings && ! ( c->spare_rings = rtl_pages ( 5 * 2 * 64 ) ) )
+			return -ENOMEM;
+		memset ( c->spare_rings, 0, 5 * 2 * 64 );
+		for ( i = 0; i < 5; i++ ) {
+			uint8_t *r = ( uint8_t * ) c->spare_rings + i * 2 * 64;
+			tx_ring_init ( rtl, r, 2, rtl_bus ( r ) );
+			rtl_wr32 ( rtl, spare[i], rtl_bus ( r ) );
+		}
+	}
 	rtl_wr32 ( rtl, REG_MGQ_DESA, rtl->tx[RTL_Q_MGMT].dma );
-	rtl_wr32 ( rtl, REG_VOQ_DESA, rtl->tx[RTL_Q_BE].dma );
-	rtl_wr32 ( rtl, REG_VIQ_DESA, rtl->tx[RTL_Q_BE].dma );
 	rtl_wr32 ( rtl, REG_BEQ_DESA, rtl->tx[RTL_Q_BE].dma );
-	rtl_wr32 ( rtl, REG_BKQ_DESA, rtl->tx[RTL_Q_BE].dma );
-	rtl_wr32 ( rtl, REG_HQ_DESA, rtl->tx[RTL_Q_BE].dma );
 	rtl_wr32 ( rtl, REG_RX_DESA, rtl->rx_dma );
 	rtl_wr8 ( rtl, REG_PCIE_CTRL_REG + 3, rtl_rd8 ( rtl, REG_PCIE_CTRL_REG + 3 ) | 0x77 );
 	rtl_wr32 ( rtl, REG_INT_MIG, 0 );
@@ -1009,6 +1027,13 @@ static void set_link ( struct rtl_dev *rtl, const uint8_t *bssid ) {
 
 	for ( i = 0; i < ETH_ALEN; i++ )
 		rtl_wr8 ( rtl, REG_BSSID + i, bssid ? bssid[i] : none[i] );
+	/* (_rtl8723be_stop_tx_beacon, _rtl8723be_enable_bcn_sub_func: a
+	   station sends no beacons) */
+	rtl_wr8 ( rtl, REG_FWHW_TXQ_CTRL + 2, rtl_rd8 ( rtl, REG_FWHW_TXQ_CTRL + 2 ) & ~BIT ( 6 ) );
+	rtl_wr8 ( rtl, REG_TBTT_PROHIBIT + 1, 0x64 );
+	rtl_wr8 ( rtl, REG_TBTT_PROHIBIT + 2, rtl_rd8 ( rtl, REG_TBTT_PROHIBIT + 2 ) & ~BIT ( 0 ) );
+	c->bcn_ctrl &= ~BIT ( 1 );
+	rtl_wr8 ( rtl, REG_BCN_CTRL, c->bcn_ctrl );
 	rtl_wr8 ( rtl, MSR, msr | ( bssid ? MSR_INFRA : MSR_NOLINK ) );
 	rtl_wr8 ( rtl, REG_BCNTCFG + 1, 0x66 );
 
@@ -1042,7 +1067,8 @@ static void set_link ( struct rtl_dev *rtl, const uint8_t *bssid ) {
 	p[5] = mask >> 16;
 	p[6] = mask >> 24;
 	h2c ( rtl, H2C_8723B_RA_MASK, 7, p );
-	rtl_wr8 ( rtl, REG_BCN_CTRL, rtl_rd8 ( rtl, REG_BCN_CTRL ) & ~BIT ( 3 ) );	/* (_rtl8723be_set_bcn_ctrl_reg) */
+	c->bcn_ctrl |= BIT ( 3 );		/* (_rtl8723be_set_bcn_ctrl_reg ( BIT ( 3 ), 0 ): sync to its beacons) */
+	rtl_wr8 ( rtl, REG_BCN_CTRL, c->bcn_ctrl );
 }
 
 /* the access point's signal for the rate adaptation (rtl8723be_dm_check_rssi_monitor) */

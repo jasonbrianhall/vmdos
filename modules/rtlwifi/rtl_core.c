@@ -42,6 +42,12 @@ FILE_LICENCE ( GPL2_ONLY );
 #include <ipxe/ethernet.h>
 #include "rtl.h"
 
+/* zeroed pages from the kernel, outside the module's heap (identity-mapped:
+   their address is the bus address) */
+void * rtl_pages ( size_t n ) {
+	return K->page_alloc ( ( n + 4095 ) & ~( size_t ) 4095 );
+}
+
 /* Firmware VMMOD loads for us: every chip's (VMMOD skips the missing ones).
    Each chip lists its own, best first, in its rtl_chip. */
 const char *const vmd_driver_firmware[] = {
@@ -292,16 +298,16 @@ static int rings_alloc ( struct rtl_dev *rtl ) {
 
 	if ( rtl->rx_ring )
 		return 0;
-	rtl->rx_ring = malloc_phys ( chip->rx_desc_size * RTL_RX_RING, 256 );
+	/* (pages from the kernel, not the heap: see rtl.h) */
+	rtl->rx_ring = rtl_pages ( chip->rx_desc_size * RTL_RX_RING );
 	if ( ! rtl->rx_ring )
 		return -ENOMEM;
-	memset ( rtl->rx_ring, 0, chip->rx_desc_size * RTL_RX_RING );
 	rtl->rx_dma = rtl_bus ( rtl->rx_ring );
 	for ( i = 0; i < RTL_RX_RING; i++ )
-		if ( ! ( rtl->rx_buf[i] = malloc_phys ( RTL_RX_BUF, 64 ) ) )
+		if ( ! ( rtl->rx_buf[i] = rtl_pages ( RTL_RX_ALLOC ) ) )
 			return -ENOMEM;
 	for ( q = 0; q < RTL_NQ; q++ ) {
-		rtl->tx[q].ring = malloc_phys ( chip->tx_desc_size * RTL_TX_RING, 256 );
+		rtl->tx[q].ring = rtl_pages ( chip->tx_desc_size * RTL_TX_RING );
 		if ( ! rtl->tx[q].ring )
 			return -ENOMEM;
 		rtl->tx[q].dma = rtl_bus ( rtl->tx[q].ring );
@@ -436,6 +442,8 @@ static int rtl_transmit ( struct net80211_device *dev, struct io_buffer *iob ) {
 		rtl->tx_full++;
 		return -ENOBUFS;
 	}
+	if ( ! t->used )
+		t->busy_since = *K->ticks;
 	t->iob[t->head] = iob;
 	rate = tx_rate ( rtl, dev, frame, iob_len ( iob ) );
 	if ( rate )
@@ -464,6 +472,16 @@ static void tx_poll ( struct rtl_dev *rtl ) {
 			t->iob[t->tail] = NULL;
 			t->tail = ( t->tail + 1 ) % RTL_TX_RING;
 			t->used--;
+			t->busy_since = *K->ticks;
+			t->stuck_told = 0;
+		}
+		/* the chip holding a frame for 2 s: stuck. Said once, and the
+		   queue looked at again (a lost kick) */
+		if ( t->used && ( uint32_t ) ( *K->ticks - t->busy_since ) >= 2000 && ! t->stuck_told ) {
+			t->stuck_told = 1;
+			rtl->tx_stuck++;
+			LOG ( "TX queue %u stuck: %u frames held by the chip for 2 s\n", q, t->used );
+			rtl->chip->tx_kick ( rtl, q );
 		}
 	}
 }
@@ -699,9 +717,9 @@ int vmd_driver_status ( struct net80211_device *dev, char *buf, unsigned len ) {
 		n += rtl->chip->status ( rtl, buf + n, len - n );
 	if ( rtl->open )
 		ADD ( "\r\n  radio on, channel %u; received %lu frames (last %d dBm), %lu errors, %lu firmware reports,"
-		      " %lu dropped (no memory); sent %lu, ring full %lu times, in flight %u/%u",
+		      " %lu dropped (no memory); sent %lu, ring full %lu times, stuck %lu times, in flight %u/%u",
 		      rtl->channel, rtl->rx_frames, rtl->signal, rtl->rx_errors, rtl->rx_reports,
-		      rtl->rx_nomem, rtl->tx_frames, rtl->tx_full, rtl->tx[RTL_Q_MGMT].used, rtl->tx[RTL_Q_BE].used );
+		      rtl->rx_nomem, rtl->tx_frames, rtl->tx_full, rtl->tx_stuck, rtl->tx[RTL_Q_MGMT].used, rtl->tx[RTL_Q_BE].used );
 	else
 		ADD ( "\r\n  radio off (VMWIFI turns it on)" );
 	if ( rtl->linked )
