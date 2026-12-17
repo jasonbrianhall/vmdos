@@ -501,6 +501,14 @@ static inline void ath_read_cachesize(struct ath_common *common, int *csz)
 }
 
 extern struct net80211_device_operations ath9k_ops;
+
+/* vmdos: milliseconds (iPXE's currticks() * 1000 wrapped 32 bits after
+   70 minutes, stopping calibration and the tx hang check) */
+static inline unsigned long ath_ms(void)
+{
+	return (unsigned long)(((unsigned long long)currticks() * 1000) / TICKS_PER_SEC);
+}
+#define ath_due(now, t) ((t) && (long)((unsigned long)(now) - (unsigned long)(t)) >= 0)
 extern int ath9k_modparam_nohwcrypt;
 extern int is_ath9k_unloaded;
 

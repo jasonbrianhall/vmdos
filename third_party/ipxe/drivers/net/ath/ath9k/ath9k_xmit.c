@@ -587,7 +587,7 @@ static void ath_tx_start_dma(struct ath_softc *sc, struct ath_buf *bf,
 	bf->bf_state.bfs_paprd = txctl->paprd;
 
 	if (txctl->paprd)
-		bf->bf_state.bfs_paprd_timestamp = ( currticks() * 1000 ) / TICKS_PER_SEC;
+		bf->bf_state.bfs_paprd_timestamp = ath_ms();
 
 	ath9k_hw_set_clrdmask(sc->sc_ah, bf->bf_desc, 1);
 
@@ -792,7 +792,7 @@ static void ath_tx_complete_poll_work(struct ath_softc *sc)
 		ath_reset(sc, 1);
 	}
 
-	sc->tx_complete_work_timer = ( currticks() * 1000 ) / TICKS_PER_SEC + ATH_TX_COMPLETE_POLL_INT;
+	sc->tx_complete_work_timer = ath_ms() + ATH_TX_COMPLETE_POLL_INT;
 }
 
 

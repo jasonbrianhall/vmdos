@@ -561,9 +561,23 @@ static void note_progress ( struct net80211_device *dev );
 
 /* net80211 keeps management frames (beacons, every network's, ten a second
    each) for a probe to read while dev->keep_mgmt is on: should it be left on,
-   they'd fill the heap. A probe reads only the latest: cap them. */
+   they'd fill the heap. A probe reads only the latest: cap them, and with no
+   probe running, turn keeping off. */
+#ifndef MAX_MGMT_QUEUED
 #define MAX_MGMT_QUEUED 64
-static unsigned mgmt_trimmed;
+#endif
+static unsigned mgmt_trimmed, mgmt_unstuck;
+unsigned long vmd_left;			/* (net80211: deauthentications and disassociations) */
+unsigned vmd_left_reason, vmd_left_deauth;
+static unsigned long link_ups, link_downs;
+static int link_was;
+static struct net80211_probe_ctx *scan_ctx;
+
+static int probing ( struct net80211_device *dev ) {
+	return scan_ctx ||
+	       ( ( dev->state & NET80211_WORKING ) && ! ( dev->state & NET80211_PROBED ) &&
+		 dev->ctx.probe );
+}
 
 static void trim_mgmt ( struct net80211_device *dev ) {
 	struct io_buffer *iob;
@@ -571,15 +585,18 @@ static void trim_mgmt ( struct net80211_device *dev ) {
 
 	if ( ! dev )
 		return;
+	if ( dev->keep_mgmt && ! probing ( dev ) ) {
+		if ( mgmt_unstuck++ == 0 )
+			LOG ( "keeping management frames with no scan running: stopped\n" );
+		net80211_keep_mgmt ( dev, 0 );
+	}
 	list_for_each_entry ( iob, &dev->mgmt_queue, list )
 		n++;
-	while ( n-- > MAX_MGMT_QUEUED ) {
-		iob = list_first_entry ( &dev->mgmt_queue, struct io_buffer, list );
-		list_del ( &iob->list );
-		free_iob ( iob );
-		if ( mgmt_trimmed++ == 0 )
-			LOG ( "management frames piling up (keep_mgmt %d, probing %d): dropping the oldest\n",
-			      dev->keep_mgmt, dev->ctx.probe != NULL );
+	if ( ! dev->keep_mgmt )
+		n += MAX_MGMT_QUEUED;		/* (all of them) */
+	while ( n-- > MAX_MGMT_QUEUED && ( iob = net80211_mgmt_dequeue ( dev, NULL ) ) ) {
+		free_iob ( iob );		/* (and its signal record) */
+		mgmt_trimmed++;
 	}
 }
 static void run ( struct net_device *netdev ) {
@@ -589,6 +606,13 @@ static void run ( struct net_device *netdev ) {
 		netdev->op->poll ( netdev );
 	note_progress ( dev );			/* (after each step: a try can pass and fail within a tick) */
 	trim_mgmt ( dev );
+	if ( !! netdev_link_ok ( netdev ) != link_was ) {
+		link_was = !! netdev_link_ok ( netdev );
+		if ( link_was )
+			link_ups++;
+		else
+			link_downs++;
+	}
 	scan_step ( dev );
 	timers_poll();
 	for ( i = 0; i < 8 && step_one(); i++ )
@@ -780,6 +804,13 @@ static const char *const sec_names[] = { "open", "WEP", "WPA", "WPA2", "Enterpri
    set, net80211_autoassociate wouldn't start it again) */
 static void stop_assoc ( struct net80211_device *dev ) {
 	process_del ( &dev->proc_assoc );
+	/* (a probe it was in the middle of: ended, or it'd keep management
+	   frames forever) */
+	if ( ( dev->state & NET80211_WORKING ) && ! ( dev->state & NET80211_PROBED ) &&
+	     dev->ctx.probe ) {
+		net80211_free_wlan ( net80211_probe_finish_best ( dev->ctx.probe ) );
+		dev->ctx.probe = NULL;
+	}
 	dev->state &= ~NET80211_WORKING;
 }
 
@@ -805,7 +836,6 @@ static void start_joining ( struct net80211_device *dev ) {
 }
 
 #define MAX_NETS 40
-static struct net80211_probe_ctx *scan_ctx;
 static struct vmd_wifi_net scan_nets[MAX_NETS];
 static int scan_count = -1;		/* -1: none yet */
 
@@ -905,6 +935,7 @@ static int w_disconnect ( struct vmd_card *c ) {
 		return 2;
 	joining = 0;
 	cfg_ssid[0] = cfg_key[0] = 0;
+	stop_assoc ( net80211_get ( netdev ) );	/* (and a probe it was in) */
 	if ( netdev->state & NETDEV_OPEN ) {
 		netdev->op->close ( netdev );	/* (leaves the network: radio off) */
 		netdev->state &= ~NETDEV_OPEN;
@@ -1012,9 +1043,15 @@ static int a_control ( struct vmd_card *c, int op, void *vbuf, unsigned len ) {
 			list_for_each_entry ( iob, &dev->mgmt_queue, list )
 				q++;
 			n += snprintf ( buf + n, len - n, "\r\n  heap: %u KB used in %u blocks, %u KB free (largest %u KB);"
-					" management frames queued %u (keeping them: %d, dropped %u)",
+					" management frames queued %u (keeping them: %d, dropped %u, stuck %u)",
 					( unsigned ) ( used >> 10 ), ( unsigned ) nused, ( unsigned ) ( fr >> 10 ),
-					( unsigned ) ( big >> 10 ), q, dev->keep_mgmt, mgmt_trimmed );
+					( unsigned ) ( big >> 10 ), q, dev->keep_mgmt, mgmt_trimmed, mgmt_unstuck );
+			n += snprintf ( buf + n, len - n, "\r\n  link %s: up %lu times, down %lu; the AP sent us away %lu times",
+					netdev_link_ok ( netdev ) ? "up" : "down", link_ups, link_downs, vmd_left );
+			if ( vmd_left )
+				n += snprintf ( buf + n, len - n, " (last: %s, reason %u)",
+						vmd_left_deauth ? "deauthenticated" : "disassociated", vmd_left_reason );
+			n += snprintf ( buf + n, len - n, "; up %lu min", ( unsigned long ) ( *K->ticks / 60000 ) );
 		}
 		if ( vmd_ath9k_status )
 			n += vmd_ath9k_status ( dev, buf + n, len - n );
