@@ -1,0 +1,17 @@
+Linux drivers/net/wireless/realtek/rtlwifi, the parts RTLWIFI.VMD uses
+(modules/rtlwifi), from
+
+  https://github.com/torvalds/linux  db76e4b3b62c3466ba829ce49da26324be6ae1f2  (Dec 16 2026)
+
+Copied unchanged apart from lines marked "vmdos:":
+
+  pwrseqcmd.h                 (includes vmd_rtl.h in place of wifi.h)
+  rtl8723be/pwrseq.c, pwrseq.h  power sequences (card enable/disable, LPS)
+  rtl8723be/reg.h, def.h      registers, EEPROM (efuse) offsets, descriptor enums
+  rtl8723be/table.c, table.h  MAC, baseband (PHY_REG, AGC) and RF register tables
+                              (include vmd_rtl.h in place of linux/kernel.h, types.h)
+  rtl8723be/trx.h             TX and RX descriptor fields
+
+vmd_rtl.h is vmdos's: the types, BIT(), GENMASK() and descriptor bit helpers
+(linux/bitfield.h) the files above take from wifi.h and the kernel.
+Licence: GPL-2.0 (SPDX lines in each file).

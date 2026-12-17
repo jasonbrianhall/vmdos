@@ -406,8 +406,14 @@ LYNX_EXE     := $(wildcard third_party/lynx/bin/LYNX.EXE)
 C_ONLY_DEPS  += $(LYNX_EXE) $(if $(LYNX_EXE),third_party/lynx/LYNX.CFG)
 C_ONLY_MAP   += $(if $(LYNX_EXE),$(LYNX_EXE)=VMDOS/NET/LYNX.EXE third_party/lynx/LYNX.CFG=VMDOS/NET/LYNX.CFG)
 # loadable modules (VMMOD LOAD name) in C:\LIB\MODULES, firmware for them in C:\LIB\FIRMWARE
-C_ONLY_DEPS  += $(BUILD)/modules/ATH9K.VMD dos/lib/FIRMWARE.TXT
-C_ONLY_MAP   += $(BUILD)/modules/ATH9K.VMD=LIB/MODULES/ATH9K.VMD dos/lib/FIRMWARE.TXT=LIB/FIRMWARE/README.TXT
+C_ONLY_DEPS  += $(BUILD)/modules/ATH9K.VMD $(BUILD)/modules/RTLWIFI.VMD dos/lib/FIRMWARE.TXT
+C_ONLY_MAP   += $(BUILD)/modules/ATH9K.VMD=LIB/MODULES/ATH9K.VMD dos/lib/FIRMWARE.TXT=LIB/FIRMWARE/README.TXT \
+                $(BUILD)/modules/RTLWIFI.VMD=LIB/MODULES/RTLWIFI.VMD
+# Firmware put on C: as it is: dos/lib/firmware/<Linux path>, uncompressed
+# (e.g. dos/lib/firmware/rtlwifi/rtl8723befw_36.bin -> C:\LIB\FIRMWARE\rtlwifi\...)
+FIRMWARE_FILES := $(shell find dos/lib/firmware -type f 2>/dev/null)
+C_ONLY_DEPS  += $(FIRMWARE_FILES)
+C_ONLY_MAP   += $(foreach f,$(FIRMWARE_FILES),$(f)=LIB/FIRMWARE/$(patsubst dos/lib/firmware/%,%,$(f)))
 # TCP/IP (IPv4 + IPv6) and the DOSBox IPX bridge, in C:\VMDOS\NET: built with
 # Open Watcom on mTCP (make net), committed prebuilt in net/bin.
 NET_FILES := net/bin/VMTCP.EXE net/bin/DHCP.EXE net/bin/PING.EXE net/bin/NSLOOKUP.EXE net/bin/NTPDATE.EXE net/bin/VMIPXBOX.EXE \
@@ -877,6 +883,36 @@ $(BUILD)/modules/ATH9K.VMD: $(BUILD)/modules/ath9k/vmd_ipxe.o $(IPXE_OBJS) $(BUI
 	@if nm $@ | grep -q ' U '; then echo "$@: undefined symbols:"; nm $@ | grep ' U '; rm -f $@; exit 1; fi
 modules: $(BUILD)/modules/ATH9K.VMD
 -include $(wildcard $(BUILD)/ipxe/*/*.d $(BUILD)/ipxe/*/*/*.d $(BUILD)/ipxe/*/*/*/*.d $(BUILD)/ipxe/*/*/*/*/*.d)
+
+# RTLWIFI.VMD: Realtek's rtlwifi family of PCIe WiFi chips, ported from
+# Linux rtlwifi: a core and a part per chip (modules/rtlwifi; Linux's headers
+# and tables in third_party/rtlwifi), as an iPXE 802.11 driver around the
+# same bridge as ATH9K.VMD (built again with its name) and iPXE's 802.11
+# stack and WPA. So far: RTL8723BE (wants rtlwifi/rtl8723befw_36.bin in
+# LIB\FIRMWARE, from linux-firmware).
+RTLWIFI      := third_party/rtlwifi
+RTLWIFI_CHIPS := rtl8723be
+RTLWIFI_OBJS := $(BUILD)/modules/rtlwifi/vmd_ipxe.o $(BUILD)/modules/rtlwifi/rtl_core.o \
+                $(foreach c,$(RTLWIFI_CHIPS),$(BUILD)/modules/rtlwifi/$(c).o \
+                  $(BUILD)/modules/rtlwifi/$(c)_pwrseq.o $(BUILD)/modules/rtlwifi/$(c)_table.o)
+$(BUILD)/modules/rtlwifi/vmd_ipxe.o: modules/ath9k/vmd_ipxe.c src/vmd.h | $(BUILD)
+	@mkdir -p $(dir $@)
+	$(CC) $(IPXE_CFLAGS) -Wall -Wno-unused-parameter -DOBJECT=vmd_ipxe \
+	      -DVMD_NAME='"rtlwifi"' -DVMD_DESC='"Realtek WiFi (rtlwifi)"' -c $< -o $@
+$(BUILD)/modules/rtlwifi/%.o: modules/rtlwifi/%.c modules/rtlwifi/rtl.h src/vmd.h | $(BUILD)
+	@mkdir -p $(dir $@)
+	$(CC) $(filter-out -w,$(IPXE_CFLAGS)) -I$(RTLWIFI) -Wall -Wno-unused-parameter -Werror -DOBJECT=$* -c $< -o $@
+$(BUILD)/modules/rtlwifi/%_pwrseq.o: $(RTLWIFI)/%/pwrseq.c | $(BUILD)
+	@mkdir -p $(dir $@)
+	$(CC) $(IPXE_CFLAGS) -I$(RTLWIFI) -DOBJECT=$*_pwrseq -c $< -o $@
+$(BUILD)/modules/rtlwifi/%_table.o: $(RTLWIFI)/%/table.c | $(BUILD)
+	@mkdir -p $(dir $@)
+	$(CC) $(IPXE_CFLAGS) -I$(RTLWIFI) -DOBJECT=$*_table -c $< -o $@
+$(BUILD)/modules/RTLWIFI.VMD: $(RTLWIFI_OBJS) $(filter-out $(BUILD)/ipxe/drivers/%,$(IPXE_OBJS)) \
+              $(BUILD)/modules/vmdlib.o modules/vmd.ld
+	ld -m elf_i386 -r -T modules/vmd.ld -o $@ $(filter %.o,$^) $(LIBGCC)
+	@if nm $@ | grep -q ' U '; then echo "$@: undefined symbols:"; nm $@ | grep ' U '; rm -f $@; exit 1; fi
+modules: $(BUILD)/modules/RTLWIFI.VMD
 
 # WIFISIM.VMD: ATH9K.VMD's 802.11 side tested on a pretend card and access
 # point (modules/wifisim), for QEMU with -device pcnet. Not put on C:.

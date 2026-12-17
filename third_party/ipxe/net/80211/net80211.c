@@ -174,6 +174,13 @@ static void net80211_handle_mgmt ( struct net80211_device *dev,
 static union ieee80211_ie * net80211_marshal_ht ( union ieee80211_ie *ie );
 static int net80211_handle_ba ( struct net80211_device *dev,
 				struct io_buffer *iob );
+static void net80211_reorder_reset ( struct net80211_device *dev, int tid,
+				     int seq );		/* vmdos */
+static void net80211_reorder_rx ( struct net80211_device *dev, int tid,
+				  struct io_buffer *iob, int signal, u16 rate );
+static void net80211_reorder_poll ( struct net80211_device *dev );
+static void net80211_rx_deliver ( struct net80211_device *dev,
+				  struct io_buffer *iob, int signal, u16 rate );
 /** @} */
 /**
  * @defgroup net80211_frag 802.11 fragment handling functions
@@ -290,6 +297,12 @@ static void net80211_netdev_close ( struct net_device *netdev )
 	if ( dev->state & NET80211_WORKING )
 		process_del ( &dev->proc_assoc );
 
+	{	/* vmdos: frames held for reordering go */
+		int tid;
+		for ( tid = 0; tid < 8; tid++ )
+			net80211_reorder_reset ( dev, tid, -1 );
+	}
+
 	/* Send disassociation frame to AP, to be polite */
 	if ( dev->state & NET80211_ASSOCIATED )
 		net80211_send_disassoc ( dev, IEEE80211_REASON_LEAVING, 0 );
@@ -362,6 +375,7 @@ static void net80211_netdev_poll ( struct net_device *netdev )
 
 	if ( dev->op->poll )
 		dev->op->poll ( dev );
+	net80211_reorder_poll ( dev );		/* vmdos */
 }
 
 /**
@@ -896,8 +910,12 @@ static inline void net80211_set_state ( struct net80211_device *dev,
 	if ( clear & NET80211_ASSOCIATED )
 		netdev_link_down ( dev->netdev );
 
-	if ( ( clear | set ) & NET80211_ASSOCIATED )
+	if ( ( clear | set ) & NET80211_ASSOCIATED ) {
+		int tid;
+		for ( tid = 0; tid < 8; tid++ )		/* vmdos: no block ack yet */
+			net80211_reorder_reset ( dev, tid, -1 );
 		dev->op->config ( dev, NET80211_CFG_ASSOC );
+	}
 
 	if ( status != 0 ) {
 		if ( status & NET80211_IS_REASON )
@@ -2505,6 +2523,148 @@ static union ieee80211_ie * net80211_marshal_ht ( union ieee80211_ie *ie )
 }
 
 /**
+ * vmdos: pass on the frames held from the window's head while they're
+ * there (the head moves past each)
+ */
+static void net80211_reorder_release ( struct net80211_device *dev,
+				       struct net80211_reorder *r )
+{
+	unsigned i;
+
+	while ( r->held && r->buf[i = r->head & 63] ) {
+		struct io_buffer *iob = r->buf[i];
+		r->buf[i] = NULL;
+		r->held--;
+		r->head = ( r->head + 1 ) & 0xfff;
+		net80211_rx_deliver ( dev, iob, r->signal[i], r->rate[i] );
+	}
+	if ( r->held )
+		r->since = currticks();
+}
+
+/**
+ * vmdos: the window's head moved on to seq: what's held before it goes
+ * on now (the rest never came)
+ */
+static void net80211_reorder_skip_to ( struct net80211_device *dev,
+				       struct net80211_reorder *r, u16 seq )
+{
+	while ( r->head != seq ) {
+		unsigned i = r->head & 63;
+		if ( r->buf[i] ) {
+			struct io_buffer *iob = r->buf[i];
+			r->buf[i] = NULL;
+			r->held--;
+			net80211_rx_deliver ( dev, iob, r->signal[i], r->rate[i] );
+		} else if ( r->held ) {
+			dev->rx_skipped++;
+		}
+		r->head = ( r->head + 1 ) & 0xfff;
+		if ( ! r->held ) {
+			r->head = seq;
+			break;
+		}
+	}
+}
+
+/**
+ * vmdos: a frame of a TID with block ack: passed on in sequence
+ */
+static void net80211_reorder_rx ( struct net80211_device *dev, int tid,
+				  struct io_buffer *iob, int signal, u16 rate )
+{
+	struct net80211_reorder *r = &dev->reorder[tid];
+	struct ieee80211_frame *hdr = iob->data;
+	u16 seq = IEEE80211_SEQNR ( hdr->seq );
+	u16 d = ( seq - r->head ) & 0xfff;
+	unsigned i;
+
+	if ( d >= 2048 ) {			/* before the window: seen */
+		dev->rx_old++;
+		free_iob ( iob );
+		return;
+	}
+	if ( d >= 64 && ! r->held ) {		/* past it, nothing held: it starts here */
+		r->head = seq;
+	} else if ( d >= 64 ) {			/* past it: the window moves */
+		net80211_reorder_skip_to ( dev, r, ( seq - 63 ) & 0xfff );
+	}
+	if ( seq == r->head && ! r->held ) {	/* in order: straight on */
+		r->head = ( r->head + 1 ) & 0xfff;
+		net80211_rx_deliver ( dev, iob, signal, rate );
+		return;
+	}
+	i = seq & 63;
+	if ( r->buf[i] ) {			/* held already: a copy */
+		dev->rx_old++;
+		free_iob ( iob );
+		return;
+	}
+	if ( seq != r->head )
+		dev->rx_reordered++;
+	if ( ! r->held )
+		r->since = currticks();
+	r->buf[i] = iob;
+	r->signal[i] = signal;
+	r->rate[i] = rate;
+	r->held++;
+	net80211_reorder_release ( dev, r );
+}
+
+/**
+ * vmdos: frames held 100 ms for one that doesn't come go on without it
+ */
+static void net80211_reorder_poll ( struct net80211_device *dev )
+{
+	unsigned tid, i;
+
+	for ( tid = 0; tid < 8; tid++ ) {
+		struct net80211_reorder *r = &dev->reorder[tid];
+		if ( ! r->held || currticks() - r->since < TICKS_PER_SEC / 10 )
+			continue;
+		/* (all of them: what's missing by now isn't coming) */
+		while ( r->held ) {
+			for ( i = 0; i < 64 && ! r->buf[( r->head + i ) & 63]; i++ )
+				;
+			net80211_reorder_skip_to ( dev, r, ( r->head + i ) & 0xfff );
+			net80211_reorder_release ( dev, r );
+		}
+	}
+}
+
+/**
+ * vmdos: a TID's window starts (block ack accepted at seq) or ends
+ * (seq < 0): what it held is passed on, or dropped when not associated
+ */
+static void net80211_reorder_reset ( struct net80211_device *dev, int tid,
+				     int seq )
+{
+	struct net80211_reorder *r = &dev->reorder[tid];
+	unsigned i;
+
+	for ( i = 0; i < 64 && r->held; i++ ) {
+		struct io_buffer *iob = r->buf[( r->head + i ) & 63];
+		if ( ! iob )
+			continue;
+		r->buf[( r->head + i ) & 63] = NULL;
+		r->held--;
+		if ( dev->state & NET80211_ASSOCIATED )
+			net80211_rx_deliver ( dev, iob, r->signal[( r->head + i ) & 63],
+					      r->rate[( r->head + i ) & 63] );
+		else
+			free_iob ( iob );
+	}
+	for ( i = 0; i < 64; i++ ) {		/* (anything left: dropped) */
+		if ( r->buf[i] )
+			free_iob ( r->buf[i] );
+		r->buf[i] = NULL;
+	}
+	r->held = 0;
+	r->active = ( seq >= 0 );
+	r->head = ( seq >= 0 ) ? seq : 0;
+}
+
+/**
  * vmdos: answer the access point's block ack (A-MPDU) requests
  *
  * @ret handled	The frame was a block ack action (the caller frees it)
@@ -2528,6 +2688,11 @@ static int net80211_handle_ba ( struct net80211_device *dev,
 	if ( iob_len ( iob ) < IEEE80211_TYP_FRAME_HEADER_LEN + 2 ||
 	     a[0] != IEEE80211_ACTION_CAT_BA )
 		return 0;
+	if ( a[1] == IEEE80211_ACTION_DELBA && len >= 4 ) {
+		/* (the session ends: its window too) */
+		net80211_reorder_reset ( dev, ( ( a[2] | ( a[3] << 8 ) ) >> 12 ) & 7, -1 );
+		return 1;
+	}
 	if ( a[1] != IEEE80211_ACTION_ADDBA_REQ || len < 9 ||
 	     ! ( dev->state & NET80211_ASSOCIATED ) ||
 	     memcmp ( hdr->addr2, dev->bssid, ETH_ALEN ) != 0 )
@@ -2554,10 +2719,14 @@ static int net80211_handle_ba ( struct net80211_device *dev,
 	p[6] = param >> 8;
 	p[7] = a[5];				/* timeout, as asked */
 	p[8] = a[6];
-	if ( ok )
+	if ( ok ) {
 		dev->ba_accepted++;
-	else
+		/* (its window starts at the request's starting sequence) */
+		net80211_reorder_reset ( dev, ( param >> 2 ) & 7,
+					 ( a[7] | ( a[8] << 8 ) ) >> 4 );
+	} else {
 		dev->ba_refused++;
+	}
 	DBGC ( dev, "802.11 %p block ack for TID %d %s\n", dev,
 	       ( param >> 2 ) & 15, ok ? "accepted" : "refused" );
 	net80211_tx_mgmt ( dev, IEEE80211_STYPE_ACTION, dev->bssid, r );
@@ -2832,6 +3001,7 @@ void net80211_rx ( struct net80211_device *dev, struct io_buffer *iob,
 {
 	struct ieee80211_frame *hdr = iob->data;
 	u16 type = hdr->fc & IEEE80211_FC_TYPE;
+	int reorder_tid = -1;
 	if ( ( hdr->fc & IEEE80211_FC_VERSION ) != IEEE80211_THIS_VERSION )
 		goto drop;	/* drop invalid-version packets */
 
@@ -2895,12 +3065,43 @@ void net80211_rx ( struct net80211_device *dev, struct io_buffer *iob,
 			goto drop;
 		}
 		dev->rx_qos++;
+		/* (unicast from the access point, on a TID with block ack) */
+		if ( ! ( hdr->addr1[0] & 1 ) && dev->reorder[qc & 7].active &&
+		     ( qc & 0x0f ) < 8 &&
+		     memcmp ( hdr->addr2, dev->bssid, ETH_ALEN ) == 0 )
+			reorder_tid = qc & 7;
 		memmove ( iob->data + extra, iob->data,
 			  IEEE80211_TYP_FRAME_HEADER_LEN );
 		iob_pull ( iob, extra );
 		hdr = iob->data;
 		hdr->fc &= ~( IEEE80211_STYPE_QOS | IEEE80211_FC_ORDER );
 	}
+
+	/* vmdos: in sequence, when the access point aggregates (block ack) */
+	if ( reorder_tid >= 0 ) {
+		net80211_reorder_rx ( dev, reorder_tid, iob, signal, rate );
+		return;
+	}
+	net80211_rx_deliver ( dev, iob, signal, rate );
+	return;
+
+ drop_crypt:
+	netdev_rx_err ( dev->netdev, NULL, EINVAL_CRYPTO_REQUEST );
+ drop:
+	DBGC2 ( dev, "802.11 %p dropped packet fc=%04x seq=%04x\n", dev,
+		hdr->fc, hdr->seq );
+	free_iob ( iob );
+	return;
+}
+
+/**
+ * vmdos: the rest of net80211_rx (fragments, management, data onward)
+ */
+static void net80211_rx_deliver ( struct net80211_device *dev,
+				  struct io_buffer *iob, int signal, u16 rate )
+{
+	struct ieee80211_frame *hdr = iob->data;
+	u16 type = hdr->fc & IEEE80211_FC_TYPE;
 
 	/* Fragments go into the frag cache or get dropped. */
 	if ( IEEE80211_FRAG ( hdr->seq ) != 0
@@ -2930,10 +3131,6 @@ void net80211_rx ( struct net80211_device *dev, struct io_buffer *iob,
 	}
 
 	/* No association? Drop it. */
-	goto drop;
-
- drop_crypt:
-	netdev_rx_err ( dev->netdev, NULL, EINVAL_CRYPTO_REQUEST );
  drop:
 	DBGC2 ( dev, "802.11 %p dropped packet fc=%04x seq=%04x\n", dev,
 		hdr->fc, hdr->seq );

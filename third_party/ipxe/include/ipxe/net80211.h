@@ -1036,6 +1036,23 @@ struct net80211_device
 	int ht;
 	/** vmdos: block ack sessions the access point asked for: accepted, refused */
 	unsigned long ba_accepted, ba_refused;
+	/** vmdos: the receive reorder window of each TID with block ack
+	 *
+	 * Inside an aggregate, a frame the access point sends again comes
+	 * after the ones following it: frames are held here and passed on
+	 * in sequence (as mac80211's reorder buffer does), at most 100 ms.
+	 */
+	struct net80211_reorder {
+		int active;			/* a block ack session for this TID */
+		u16 head;			/* the next sequence number to pass on */
+		unsigned held;			/* frames waiting in buf */
+		unsigned long since;		/* (currticks) the oldest came */
+		struct io_buffer *buf[64];	/* by sequence number mod 64 */
+		int signal[64];
+		u16 rate[64];
+	} reorder[8];
+	/** vmdos: frames passed on late, dropped as already seen, given up on */
+	unsigned long rx_reordered, rx_old, rx_skipped;
 	/** vmdos: received QoS data frames; A-MSDUs dropped */
 	unsigned long rx_qos, rx_amsdu;
 	/** RX management packet queue
