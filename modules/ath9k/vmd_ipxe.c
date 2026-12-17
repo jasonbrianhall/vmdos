@@ -13,7 +13,10 @@
    the card is in VMNIC's list with its radio off, until VMWIFI scans or
    joins. VMMOD ath9k shows the driver's own diagnostics (the chip's
    counters and registers); VMMOD ath9k active=1 scans actively (hidden
-   networks). Then the packet driver (VMPKT) works on it like on a wired card. */
+   networks). Then the packet driver (VMPKT) works on it like on a wired card.
+
+   RTLWIFI.VMD (modules/rtlwifi) is built from this file too, around
+   its own driver: VMD_NAME, VMD_DESC and the vmd_driver_* hooks below. */
 
 FILE_LICENCE ( GPL2_OR_LATER );
 
@@ -50,7 +53,25 @@ extern void vmdlib_exit ( void );
 extern void vmdlib_heap ( uint32_t *used, uint32_t *nused, uint32_t *free_, uint32_t *largest );
 extern int vsnprintf ( char *buf, size_t n, const char *fmt, va_list ap );
 
-#define LOG( ... ) K->log ( "ath9k: " __VA_ARGS__ )
+/* The same bridge serves every iPXE-style 802.11 driver: the Makefile
+   builds it once per module with its name and description (RTLWIFI.VMD:
+   -DVMD_NAME='"rtlwifi"'). Without them it's ATH9K.VMD's (and WIFISIM's). */
+#ifndef VMD_NAME
+#define VMD_NAME "ath9k"
+#endif
+#ifndef VMD_DESC
+#define VMD_DESC "Atheros WiFi"
+#endif
+
+#define LOG( ... ) K->log ( VMD_NAME ": " __VA_ARGS__ )
+
+/* What a driver may add (each optional: weak, 0 when the driver has none):
+   firmware it wants from C:\LIB\FIRMWARE (0-terminated list), lines for
+   VMMOD's status, and taking a new MAC address. ath9k has its own names
+   for the last two (vmd_ath9k_status, vmd_ath9k_set_mac). */
+extern const char *const vmd_driver_firmware[] __attribute__ (( weak ));
+extern int vmd_driver_status ( struct net80211_device *dev, char *buf, unsigned len ) __attribute__ (( weak ));
+extern void vmd_driver_set_mac ( struct net80211_device *dev, const uint8_t *mac ) __attribute__ (( weak ));
 
 /* ---------------------------------------------------------------- the C library bits iPXE names its own way */
 
@@ -349,34 +370,72 @@ void adjust_pci_device ( struct pci_device *pci ) {
 	pci_write_config_word ( pci, PCI_COMMAND, cmd );
 }
 
-/* The size of memory BAR 0, by the usual sizing (all ones written, the
-   mask read back), with decoding off meanwhile. */
-static uint32_t bar0_size ( struct vmd_pci *p ) {
+/* The size of a memory BAR (reg: PCI_BASE_ADDRESS_n), by the usual sizing
+   (all ones written, the mask read back), with decoding off meanwhile. */
+static uint32_t bar_size ( struct vmd_pci *p, unsigned int reg ) {
 	uint32_t cmd = K->pci_read ( p, PCI_COMMAND );
-	uint32_t bar = K->pci_read ( p, PCI_BASE_ADDRESS_0 );
+	uint32_t bar = K->pci_read ( p, reg );
 	uint32_t mask;
 
 	K->pci_write ( p, PCI_COMMAND, cmd & ~( uint32_t ) ( PCI_COMMAND_MEM | PCI_COMMAND_IO ) );
-	K->pci_write ( p, PCI_BASE_ADDRESS_0, 0xffffffff );
-	mask = K->pci_read ( p, PCI_BASE_ADDRESS_0 ) & ~0xfu;
-	K->pci_write ( p, PCI_BASE_ADDRESS_0, bar );
+	K->pci_write ( p, reg, 0xffffffff );
+	mask = K->pci_read ( p, reg ) & ~0xfu;
+	K->pci_write ( p, reg, bar );
 	K->pci_write ( p, PCI_COMMAND, cmd );
 	return mask ? ( ~mask + 1 ) : 0;
 }
 
-/* iPXE's ath9k asks for 64 KiB, but the AR9003 family's registers go past
-   that (0x16000.., 0x18000..): iPXE gets away with it as all memory is
-   mapped under the BIOS. Here only what's mapped is there, so all of it. */
-void * pci_ioremap ( struct pci_device *pci, unsigned long bus_addr __unused, size_t len ) {
+/* A BAR's bus address (memory below 4 GiB, or I/O ports) */
+unsigned long pci_bar_start ( struct pci_device *pci, unsigned int reg ) {
 	struct vmd_pci p;
-	uint32_t size;
+	uint32_t bar;
 
 	vpci_of ( pci, &p );
-	size = bar0_size ( &p );
+	bar = K->pci_read ( &p, reg );
+	if ( bar & PCI_BASE_ADDRESS_SPACE_IO )
+		return bar & ~PCI_BASE_ADDRESS_IO_MASK;
+	if ( ( bar & PCI_BASE_ADDRESS_MEM_TYPE_MASK ) == PCI_BASE_ADDRESS_MEM_TYPE_64 &&
+	     K->pci_read ( &p, reg + 4 ) )
+		return 0;			/* (above 4 GiB: out of reach) */
+	return bar & ~PCI_BASE_ADDRESS_MEM_MASK;
+}
+unsigned long pci_bar_size ( struct pci_device *pci, unsigned int reg ) {
+	struct vmd_pci p;
+	vpci_of ( pci, &p );
+	return bar_size ( &p, reg );
+}
+
+/* Which BAR starts at bus_addr (BAR 0 when none does, as before) */
+static int bar_of ( struct vmd_pci *p, unsigned long bus_addr ) {
+	int i;
+	for ( i = 0; i < 6; i++ ) {
+		uint32_t bar = K->pci_read ( p, PCI_BASE_ADDRESS ( i ) );
+		if ( ! ( bar & PCI_BASE_ADDRESS_SPACE_IO ) && bus_addr &&
+		     ( bar & ~PCI_BASE_ADDRESS_MEM_MASK ) == bus_addr )
+			return i;
+		if ( ( bar & ( PCI_BASE_ADDRESS_SPACE_IO | PCI_BASE_ADDRESS_MEM_TYPE_MASK ) ) ==
+		     PCI_BASE_ADDRESS_MEM_TYPE_64 )
+			i++;			/* (its upper half) */
+	}
+	return 0;
+}
+
+/* iPXE's ath9k asks for 64 KiB, but the AR9003 family's registers go past
+   that (0x16000.., 0x18000..): iPXE gets away with it as all memory is
+   mapped under the BIOS. Here only what's mapped is there, so all of it.
+   (ath9k passes BAR 0's address; the Realtek chips' registers are in BAR 2.) */
+void * pci_ioremap ( struct pci_device *pci, unsigned long bus_addr, size_t len ) {
+	struct vmd_pci p;
+	uint32_t size;
+	int bar;
+
+	vpci_of ( pci, &p );
+	bar = bar_of ( &p, bus_addr );
+	size = bar_size ( &p, PCI_BASE_ADDRESS ( bar ) );
 	if ( size > len && size <= ( 16u << 20 ) )
 		len = size;
-	K->log ( "ath9k: registers: %u KB mapped\n", ( unsigned ) ( len >> 10 ) );
-	return ( void * ) K->map_bar ( &p, 0, len );
+	LOG ( "registers: BAR %d, %u KB mapped\n", bar, ( unsigned ) ( len >> 10 ) );
+	return ( void * ) K->map_bar ( &p, bar, len );
 }
 
 /* ---------------------------------------------------------------- what we don't have */
@@ -716,6 +775,8 @@ static void a_set_mac ( struct vmd_card *c, const uint8_t *a ) {
 	memcpy ( c->mac, a, ETH_ALEN );
 	if ( vmd_ath9k_set_mac )
 		vmd_ath9k_set_mac ( dev, a );
+	if ( vmd_driver_set_mac )
+		vmd_driver_set_mac ( dev, a );
 	if ( dev && joining )
 		net80211_autoassociate ( dev );
 }
@@ -1018,7 +1079,7 @@ static int a_control ( struct vmd_card *c, int op, void *vbuf, unsigned len ) {
 	int n = 0;
 
 	if ( ! dev )
-		return snprintf ( buf, len, "ath9k: no card" ), 1;
+		return snprintf ( buf, len, VMD_NAME ": no card" ), 1;
 	if ( op == VMD_CTL_SCAN ) {
 		int i, k = w_scan_results ( c, scan_nets, 0 );
 		if ( k == -VMD_CTL_PENDING ) {
@@ -1080,6 +1141,8 @@ static int a_control ( struct vmd_card *c, int op, void *vbuf, unsigned len ) {
 				dev->rx_qos, dev->rx_amsdu, dev->ba_accepted, dev->ba_refused, cfg_ba ? "" : " (ba=0)" );
 		if ( vmd_ath9k_status )
 			n += vmd_ath9k_status ( dev, buf + n, len - n );
+		if ( vmd_driver_status )
+			n += vmd_driver_status ( dev, buf + n, len - n );
 		return 0;
 	}
 	if ( strncmp ( buf, "ht=", 3 ) == 0 || strncmp ( buf, "ba=", 3 ) == 0 ) {
@@ -1101,7 +1164,7 @@ static int a_control ( struct vmd_card *c, int op, void *vbuf, unsigned len ) {
 					      : "Passive scanning: scans only listen for beacons." );
 		return 0;
 	}
-	return snprintf ( buf, len, "ath9k: scan, active=0|1, ht=0|1, ba=0|1 (VMWIFI joins networks)" ), 1;
+	return snprintf ( buf, len, VMD_NAME ": scan, active=0|1, ht=0|1, ba=0|1 (VMWIFI joins networks)" ), 1;
 }
 
 static const struct vmd_netdev_ops ops = {
@@ -1115,7 +1178,7 @@ static int a_init ( const struct vmd_kapi *k ) {
 		return 10;
 	rng_stir ( NULL, 0 );
 	if ( ! k->register_netdev ( &ops ) ) {
-		K->log ( "ath9k: no supported Atheros wireless card found\n" );
+		LOG ( "no supported card found (" VMD_DESC ")\n" );
 		vmdlib_exit();
 		return VMD_ERR_NODEV;
 	}
@@ -1123,7 +1186,7 @@ static int a_init ( const struct vmd_kapi *k ) {
 }
 
 const struct vmd_module vmd_module = {
-	VMD_MAGIC, VMD_ABI, "ath9k",
-	"Atheros WiFi, built " __DATE__ " " __TIME__ ", gcc " __VERSION__,	/* (VMMOD shows which build runs) */
-	NULL, a_init,
+	VMD_MAGIC, VMD_ABI, VMD_NAME,
+	VMD_DESC ", built " __DATE__ " " __TIME__ ", gcc " __VERSION__,	/* (VMMOD shows which build runs) */
+	vmd_driver_firmware, a_init,	/* (0 when the driver needs none) */
 };
