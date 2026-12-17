@@ -21,13 +21,64 @@
 #include <stddef.h>
 
 #define VMD_MAGIC 0x31444D56u       /* "VMD1" */
-#define VMD_ABI   1
+#define VMD_ABI   2                 /* 2: vmd_netdev_ops.wifi */
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 struct vmd_pci { uint8_t bus, dev, fn; };
+
+/* ---- wireless cards: what every wireless driver offers, so one tool
+   (VMWIFI.EXE, through INT 2Fh AX=5677h) works with all of them. The
+   records are the same bytes in DOS (net/vmwifi/vmwifi.h): packed, fixed
+   sizes. ---- */
+enum {                              /* vmd_wifi_net.security, vmd_wifi_status.security */
+    VMD_WIFI_OPEN = 0, VMD_WIFI_WEP = 1, VMD_WIFI_WPA = 2, VMD_WIFI_WPA2 = 3,
+    VMD_WIFI_ENTERPRISE = 4,        /* 802.1X: listed, not joinable */
+};
+enum {                              /* signal units */
+    VMD_WIFI_SIG_NONE = 0, VMD_WIFI_SIG_DBM = 1,
+    VMD_WIFI_SIG_DB = 2,            /* above the noise floor */
+    VMD_WIFI_SIG_REL = 3,           /* 0..signal_max */
+};
+struct vmd_wifi_net {               /* 48 bytes: a network a scan saw */
+    char ssid[33];                  /* NUL-ended; "" hidden */
+    uint8_t bssid[6];
+    uint8_t channel;
+    int8_t signal;
+    uint8_t sigtype, sigmax;
+    uint8_t security;
+    uint8_t _pad[4];
+} __attribute__ (( packed ));
+enum {                              /* vmd_wifi_status.state */
+    VMD_WIFI_OFF = 0,               /* radio off / no network asked for */
+    VMD_WIFI_SEARCHING = 1,         /* looking for the network */
+    VMD_WIFI_JOINING = 2,           /* found: authenticating, associating, handshaking */
+    VMD_WIFI_JOINED = 3,
+    VMD_WIFI_FAILED = 4,            /* the last try failed (error, error_text): it tries again */
+};
+struct vmd_wifi_status {            /* 96 bytes */
+    uint8_t state;
+    uint8_t security;
+    uint8_t channel;
+    int8_t signal;
+    uint8_t sigtype, sigmax;
+    uint8_t bssid[6];
+    char ssid[33];                  /* the one asked for (joined, when JOINED) */
+    uint8_t _pad1;
+    int16_t error;                  /* the driver's code for the last failure (0: none) */
+    char error_text[48];            /* what it means, for people */
+} __attribute__ (( packed ));
+
+struct vmd_card;
+struct vmd_wifi_ops {
+    int (*scan_start)(struct vmd_card *c);                          /* 0: started */
+    int (*scan_results)(struct vmd_card *c, struct vmd_wifi_net *n, int max);   /* how many, or -VMD_CTL_PENDING while it scans */
+    int (*connect)(struct vmd_card *c, const char *ssid, const char *key);  /* 0: trying (status says how it goes); key "": open */
+    int (*status)(struct vmd_card *c, struct vmd_wifi_status *s);
+    int (*disconnect)(struct vmd_card *c);                          /* leave the network, radio off */
+};
 
 /* One network card driven by a module. The kernel allocates it (zeroed),
    fills the PCI fields and ops, and calls ops->start; start fills mac[],
@@ -54,6 +105,7 @@ struct vmd_netdev_ops {
     int  (*send)(struct vmd_card *c, const uint8_t *frame, unsigned len);   /* an Ethernet II frame */
     void (*tick)(struct vmd_card *c);                  /* every card, every tick (0: none) */
     int  (*control)(struct vmd_card *c, int op, void *buf, unsigned len);   /* VMMOD's commands (0: none) */
+    const struct vmd_wifi_ops *wifi;                   /* a wireless card's (0: wired) */
 };
 
 /* control ops (VMMOD.COM passes them through: INT 2Fh AX=564Fh BL=9) */

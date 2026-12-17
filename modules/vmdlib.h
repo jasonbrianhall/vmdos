@@ -11,6 +11,7 @@
 extern const struct vmd_kapi *K;    /* set by vmdlib_init (call it first in init) */
 int vmdlib_init(const struct vmd_kapi *k, uint32_t heap_bytes);   /* 0: ok */
 void vmdlib_exit(void);              /* give the heap back (init failing) */
+void vmdlib_heap(uint32_t *used, uint32_t *nused, uint32_t *free_, uint32_t *largest);   /* bytes, blocks */
 
 void *memcpy(void *d, const void *s, size_t n);
 void *memmove(void *d, const void *s, size_t n);

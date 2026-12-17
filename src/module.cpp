@@ -301,6 +301,93 @@ vmd_card* card_of(const char* name, const char** rest)
 
 } // namespace
 
+// ---- wireless cards (INT 2Fh AX=5677h, VMWIFI.EXE) ----
+// Any module card whose ops have .wifi. CL: the card's number (VMNIC's - 1).
+//   BL=0  list: ES:DI <- 32 bytes a card (number, in use, state, link,
+//         MAC[6], name[20], 2 spare), at most CX bytes; AX = how many
+//   BL=1  start a scan                                   AX=0 / error
+//   BL=2  its results: ES:DI <- struct vmd_wifi_net each, DX at most;
+//         AX = how many, or 0FFFFh while it's still scanning (ask again)
+//   BL=3  connect: DS:SI -> ssid (33 bytes) then passphrase (64), NUL-ended
+//   BL=4  status: ES:DI <- struct vmd_wifi_status
+//   BL=5  disconnect (radio off)
+// Errors (AX): 1 no such wireless card, 2 the driver can't, 3 bad request.
+static_assert(sizeof(vmd_wifi_net) == 48, "vmd_wifi_net: VMWIFI's struct wnet");
+static_assert(sizeof(vmd_wifi_status) == 96, "vmd_wifi_status: VMWIFI's struct wstatus");
+namespace {
+ModCard* wifi_card(int number)
+{
+    for (int i = 0; i < nmcards; i++)
+        if (mcards[i].vc.ops->wifi && net::card_number(*mcards[i].c) == number) return &mcards[i];
+    return 0;
+}
+}
+
+extern "C" void wifi_api(struct regs* r)
+{
+    int fn = BL(r);
+    BX(r) = 0x564D;
+    if (fn == 0) {
+        uint8_t* o = (uint8_t*)gptr(LIN(r->v86_es, DI(r)));
+        unsigned room = CX(r), n = 0;
+        for (int i = 0; i < nmcards; i++) {
+            ModCard& m = mcards[i];
+            if (!m.vc.ops->wifi) continue;
+            if ((n + 1) * 32 <= room) {
+                uint8_t* p = o + n * 32;
+                vmd_wifi_status st;
+                memset(p, 0, 32);
+                memset(&st, 0, sizeof st);
+                if (m.vc.ops->wifi->status) m.vc.ops->wifi->status(&m.vc, &st);
+                p[0] = (uint8_t)net::card_number(*m.c);
+                p[1] = net::card_in_use(*m.c);
+                p[2] = st.state;
+                p[3] = net::card_has_link(*m.c);
+                memcpy(p + 4, m.c->mac, 6);
+                memcpy(p + 10, m.vc.name, 20);
+                p[29] = 0;
+            }
+            n++;
+        }
+        AX(r) = (uint16_t)n;
+        return;
+    }
+    ModCard* m = wifi_card(CL(r));
+    if (!m) { AX(r) = 1; return; }
+    const vmd_wifi_ops* w = m->vc.ops->wifi;
+    int e = 2;
+    switch (fn) {
+    case 1:
+        e = w->scan_start ? w->scan_start(&m->vc) : 2;
+        break;
+    case 2: {
+        int max = DX(r);
+        int k = w->scan_results ? w->scan_results(&m->vc, (vmd_wifi_net*)gptr(LIN(r->v86_es, DI(r))), max) : -2;
+        if (k == -VMD_CTL_PENDING) { AX(r) = 0xFFFF; return; }
+        AX(r) = (uint16_t)(k < 0 ? 0 : k);
+        return; }
+    case 3: {
+        char ssid[33], key[64];
+        const char* in = (const char*)gptr(LIN(r->v86_ds, SI(r)));
+        memcpy(ssid, in, 33); ssid[32] = 0;
+        memcpy(key, in + 33, 64); key[63] = 0;
+        e = w->connect ? w->connect(&m->vc, ssid, key) : 2;
+        memset(key, 0, sizeof key);
+        break; }
+    case 4: {
+        vmd_wifi_status* s = (vmd_wifi_status*)gptr(LIN(r->v86_es, DI(r)));
+        memset(s, 0, sizeof *s);
+        e = w->status ? w->status(&m->vc, s) : 2;
+        break; }
+    case 5:
+        e = w->disconnect ? w->disconnect(&m->vc) : 2;
+        break;
+    default:
+        e = 3;
+    }
+    AX(r) = (uint16_t)(e < 0 ? 3 : e);
+}
+
 extern "C" void module_tick(void)
 {
     for (int i = 0; i < nmcards; i++)

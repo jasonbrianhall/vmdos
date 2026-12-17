@@ -38,7 +38,7 @@ int ath9k_setpower(struct ath_softc *sc, enum ath9k_power_mode mode)
 static void ath_start_ani(struct ath_common *common)
 {
 	struct ath_hw *ah = common->ah;
-	unsigned long timestamp = ( currticks() * 1000 ) / TICKS_PER_SEC;
+	unsigned long timestamp = ath_ms();
 	struct ath_softc *sc = (struct ath_softc *) common->priv;
 
 	if (!(sc->sc_flags & SC_OP_ANI_RUN))
@@ -185,7 +185,7 @@ int ath_set_channel(struct ath_softc *sc, struct net80211_device *dev,
 
 	if (!(sc->sc_flags & (SC_OP_OFFCHANNEL))) {
 		sc->tx_complete_work(sc);
-		sc->hw_pll_work_timer = (currticks() * 1000 ) / TICKS_PER_SEC + 500;
+		sc->hw_pll_work_timer = ath_ms() + 500;
 		ath_start_ani(common);
 	}
 
@@ -207,7 +207,7 @@ void ath_ani_calibrate(struct ath_softc *sc)
 	int longcal = 0;
 	int shortcal = 0;
 	int aniflag = 0;
-	unsigned int timestamp = (currticks() * 1000 ) / TICKS_PER_SEC;
+	unsigned int timestamp = ath_ms();
 	u32 cal_interval, short_cal_interval, long_cal_interval;
 
 	if (ah->caldata && ah->caldata->nfcal_interference)
@@ -334,7 +334,7 @@ void ath_hw_pll_work(struct ath_softc *sc)
 
 		ath_hw_pll_rx_hang_check(sc, pll_sqsum);
 
-		sc->hw_pll_work_timer = (currticks() * 1000 ) / TICKS_PER_SEC + 200;
+		sc->hw_pll_work_timer = ath_ms() + 200;
 	}
 }
 
@@ -376,7 +376,7 @@ void ath9k_tasklet(struct ath_softc *sc)
 }
 
 /* vmdos: counters and state for VMMOD ath9k */
-static unsigned long vmd_isr, vmd_tx, vmd_isr_none, vmd_resets;
+static unsigned long vmd_isr, vmd_tx, vmd_isr_none, vmd_resets, vmd_tx_full;
 static u32 vmd_raw_bits, vmd_bits;
 extern unsigned long vmd_rx_frames, vmd_rx_ok, vmd_rx_crc, vmd_rx_phy, vmd_rx_other;
 extern unsigned long vmd_tx_ok, vmd_tx_err;
@@ -401,6 +401,19 @@ int vmd_ath9k_status(struct net80211_device *dev, char *buf, unsigned len)
 			      sc->rx.rx_edma[ATH9K_RX_QUEUE_HP].rx_fifo_hwsize,
 			      sc->rx.rx_edma[ATH9K_RX_QUEUE_LP].rx_fifo_len,
 			      sc->rx.rx_edma[ATH9K_RX_QUEUE_LP].rx_fifo_hwsize);
+	{
+		struct ath_buf *bf;
+		struct ath_txq *txq = sc->tx.txq_map[0];
+		unsigned nfree = 0, nwait = 0;
+		list_for_each_entry(bf, &sc->tx.txbuf, list)
+			nfree++;
+		if (txq)
+			list_for_each_entry(bf, &txq->axq_q, list)
+				nwait++;
+		n += snprintf(buf + n, len - n, "\r\n  tx buffers free %u of %d, in flight %d, waiting %u;"
+			      " frames refused for want of one %lu",
+			      nfree, ATH_TXBUF, txq ? txq->axq_depth : -1, nwait, vmd_tx_full);
+	}
 	n += snprintf(buf + n, len - n, "\r\n  interrupts %lu, sent %lu; received %lu: %lu good,"
 		      " %lu bad CRC, %lu PHY errors, %lu other",
 		      vmd_isr, vmd_tx, vmd_rx_frames, vmd_rx_ok, vmd_rx_crc,
@@ -414,6 +427,21 @@ int vmd_ath9k_status(struct net80211_device *dev, char *buf, unsigned len)
 		      REG_READ(ah, AR_DIAG_SW), REG_READ(ah, AR_RX_FILTER), REG_READ(ah, AR_STA_ID1),
 		      REG_READ(ah, AR_MACMISC), REG_READ(ah, AR_OBS_BUS_1), REG_READ(ah, AR_RXCFG));
 	return n;
+}
+
+/* vmdos: take another station address (the one DOS already uses, after
+   VMNIC switched cards): the chip's, now and at every reset after */
+void vmd_ath9k_set_mac(struct net80211_device *dev, const u8 *mac)
+{
+	struct ath_softc *sc = dev->priv;
+	struct ath_hw *ah = sc->sc_ah;
+	struct ath_common *common = ath9k_hw_common(ah);
+
+	memcpy(common->macaddr, mac, ETH_ALEN);
+	REG_WRITE(ah, AR_STA_ID0, get_unaligned_le32(common->macaddr));
+	REG_WRITE(ah, AR_STA_ID1, (REG_READ(ah, AR_STA_ID1) & 0xffff0000) |
+		  get_unaligned_le16(common->macaddr + 4));
+	ath_hw_setbssidmask(common);
 }
 
 void ath_isr(struct net80211_device *dev)
@@ -436,7 +464,7 @@ void ath_isr(struct net80211_device *dev)
 	struct ath_hw *ah = sc->sc_ah;
 	struct ath_common *common = ath9k_hw_common(ah);
 	enum ath9k_int status;
-	unsigned long timestamp = (currticks() * 1000 ) / TICKS_PER_SEC;
+	unsigned long timestamp = ath_ms();
 	int sched = 0;
 
 	/*
@@ -449,15 +477,15 @@ void ath_isr(struct net80211_device *dev)
 
 
 	/* Check calibration */
-	if(timestamp >= (unsigned int)common->ani.timer && common->ani.timer)
+	if(ath_due(timestamp, common->ani.timer))		/* vmdos: wrap-safe */
 		ath_ani_calibrate(sc);
 
 	/* Check tx_complete_work */
-	if(timestamp >= (unsigned int)sc->tx_complete_work_timer && sc->tx_complete_work_timer)
+	if(ath_due(timestamp, sc->tx_complete_work_timer))
 		sc->tx_complete_work(sc);
 
 	/* Check hw_pll_work */
-	if(timestamp >= (unsigned int)sc->hw_pll_work_timer && sc->hw_pll_work_timer)
+	if(ath_due(timestamp, sc->hw_pll_work_timer))
 		sc->hw_pll_work(sc);
 
 	/* shared irq, not for us */
@@ -717,12 +745,12 @@ static int ath9k_tx(struct net80211_device *dev, struct io_buffer *iob)
 	ret = ath_tx_start(dev, iob, &txctl);
 	if (ret) {
 		DBG("ath9k: TX failed\n");
-		goto exit;
+		vmd_tx_full++;
 	}
 
-	return ret;
-exit:
-	free_iob(iob);
+	/* vmdos: an error leaves the iob to the caller: netdev_tx completes
+	   (frees) it. Freeing it here too freed it twice whenever the 16 tx
+	   buffers were all in use, i.e. under load: a corrupted heap. */
 	return ret;
 }
 

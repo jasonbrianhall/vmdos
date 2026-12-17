@@ -7,14 +7,13 @@
    them: memory, timers, processes, PCI, settings, and a network device
    that hands Ethernet frames to and from vmdos (struct vmd_kapi).
 
-   From DOS:
-     VMMOD LOAD ATH9K                 load it; the card joins VMNIC's list
-     VMMOD ath9k ssid=MyNetwork       the network to join (blank: the strongest open one)
-     VMMOD ath9k key=passphrase       its WPA/WPA2 passphrase (blank: none)
-     VMMOD ath9k active=1             active scanning (for hidden networks)
-     VMMOD ath9k scan                 the networks in range
-     VMMOD ath9k                      what it's doing
-   Then the packet driver (VMPKT) works on it like on a wired card. */
+   From DOS, VMWIFI.EXE does the wireless part (scans, joins: through the
+   kernel's generic wifi calls, struct vmd_wifi_ops): after
+     VMMOD LOAD ATH9K
+   the card is in VMNIC's list with its radio off, until VMWIFI scans or
+   joins. VMMOD ath9k shows the driver's own diagnostics (the chip's
+   counters and registers); VMMOD ath9k active=1 scans actively (hidden
+   networks). Then the packet driver (VMPKT) works on it like on a wired card. */
 
 FILE_LICENCE ( GPL2_OR_LATER );
 
@@ -48,6 +47,7 @@ FILE_LICENCE ( GPL2_OR_LATER );
 extern const struct vmd_kapi *K;
 extern int vmdlib_init ( const struct vmd_kapi *k, uint32_t heap_bytes );
 extern void vmdlib_exit ( void );
+extern void vmdlib_heap ( uint32_t *used, uint32_t *nused, uint32_t *free_, uint32_t *largest );
 extern int vsnprintf ( char *buf, size_t n, const char *fmt, va_list ap );
 
 #define LOG( ... ) K->log ( "ath9k: " __VA_ARGS__ )
@@ -256,6 +256,7 @@ static void timers_poll ( void ) {
 
 static char cfg_ssid[33], cfg_key[64];
 static int cfg_active;
+static int joining;			/* a network was asked for (VMWIFI's connect) */
 
 const struct setting_type setting_type_string = { .name = "string" };
 const struct setting_type setting_type_int8 = { .name = "int8" };
@@ -465,7 +466,10 @@ void unregister_netdev ( struct net_device *netdev ) {
 		the_netdev = NULL;
 }
 
+static void note_failure ( struct net_device *netdev, int rc );
+
 void netdev_link_err ( struct net_device *netdev, int rc ) {
+	note_failure ( netdev, rc );
 	if ( netdev->link_rc != rc && ( rc == 0 || netdev->link_rc == 0 ) )
 		LOG ( "link %s (%d)\n", rc == 0 ? "up" : "down", rc );
 	netdev->link_rc = rc;
@@ -509,6 +513,8 @@ int net_tx ( struct io_buffer *iobuf, struct net_device *netdev,
 	return netdev_tx ( netdev, iobuf );
 }
 
+static void progress_eapol ( void );
+
 /* the vmdos card the netdev is (set at start) */
 static struct vmd_card *the_card;
 static uint8_t rxframe[ETH_HLEN + 2304];
@@ -527,6 +533,7 @@ void netdev_rx ( struct net_device *netdev, struct io_buffer *iobuf ) {
 		return;
 	}
 	if ( proto == htons ( ETH_P_EAPOL ) ) {
+		progress_eapol();		/* (a handshake message: we were associated) */
 		for_each_table_entry ( np, NET_PROTOCOLS ) {
 			if ( np->net_proto == proto ) {
 				np->rx ( iobuf, netdev, dest, src, flags );
@@ -550,15 +557,66 @@ void netdev_rx ( struct net_device *netdev, struct io_buffer *iobuf ) {
 /* ---------------------------------------------------------------- the vmdos card */
 
 static void scan_step ( struct net80211_device *dev );
+static void note_progress ( struct net80211_device *dev );
 
+/* net80211 keeps management frames (beacons, every network's, ten a second
+   each) for a probe to read while dev->keep_mgmt is on: should it be left on,
+   they'd fill the heap. A probe reads only the latest: cap them, and with no
+   probe running, turn keeping off. */
+#ifndef MAX_MGMT_QUEUED
+#define MAX_MGMT_QUEUED 64
+#endif
+static unsigned mgmt_trimmed, mgmt_unstuck;
+unsigned long vmd_left;			/* (net80211: deauthentications and disassociations) */
+unsigned vmd_left_reason, vmd_left_deauth;
+static unsigned long link_ups, link_downs;
+static int link_was;
+static struct net80211_probe_ctx *scan_ctx;
+
+static int probing ( struct net80211_device *dev ) {
+	return scan_ctx ||
+	       ( ( dev->state & NET80211_WORKING ) && ! ( dev->state & NET80211_PROBED ) &&
+		 dev->ctx.probe );
+}
+
+static void trim_mgmt ( struct net80211_device *dev ) {
+	struct io_buffer *iob;
+	unsigned n = 0;
+
+	if ( ! dev )
+		return;
+	if ( dev->keep_mgmt && ! probing ( dev ) ) {
+		if ( mgmt_unstuck++ == 0 )
+			LOG ( "keeping management frames with no scan running: stopped\n" );
+		net80211_keep_mgmt ( dev, 0 );
+	}
+	list_for_each_entry ( iob, &dev->mgmt_queue, list )
+		n++;
+	if ( ! dev->keep_mgmt )
+		n += MAX_MGMT_QUEUED;		/* (all of them) */
+	while ( n-- > MAX_MGMT_QUEUED && ( iob = net80211_mgmt_dequeue ( dev, NULL ) ) ) {
+		free_iob ( iob );		/* (and its signal record) */
+		mgmt_trimmed++;
+	}
+}
 static void run ( struct net_device *netdev ) {
+	struct net80211_device *dev = net80211_get ( netdev );
 	int i;
 	if ( netdev->state & NETDEV_OPEN )
 		netdev->op->poll ( netdev );
-	scan_step ( net80211_get ( netdev ) );
+	note_progress ( dev );			/* (after each step: a try can pass and fail within a tick) */
+	trim_mgmt ( dev );
+	if ( !! netdev_link_ok ( netdev ) != link_was ) {
+		link_was = !! netdev_link_ok ( netdev );
+		if ( link_was )
+			link_ups++;
+		else
+			link_downs++;
+	}
+	scan_step ( dev );
 	timers_poll();
 	for ( i = 0; i < 8 && step_one(); i++ )
-		;
+		note_progress ( dev );
 }
 
 static int a_match ( uint32_t id, uint32_t sub __unused ) {
@@ -623,19 +681,35 @@ static int a_start ( struct vmd_card *c ) {
 	memcpy ( c->mac, netdev->ll_addr, ETH_ALEN );
 	snprintf ( c->name, sizeof ( c->name ), "WiFi %s", pci->id->name );
 
-	if ( ( rc = netdev->op->open ( netdev ) ) != 0 ) {
-		LOG ( "open failed (%d)\n", rc );
-		return 1;			/* (it's there: VMNIC shows it, without a link) */
-	}
-	netdev->state |= NETDEV_OPEN;
-	if ( ! cfg_ssid[0] )
-		LOG ( "no network set: joining the strongest open one (VMMOD ath9k ssid=... key=...)\n" );
+	/* the radio stays off until VMWIFI scans or joins */
+	LOG ( "ready: VMWIFI joins a network\n" );
 	return 1;
 }
 
 static int a_link ( struct vmd_card *c ) {
 	struct net_device *netdev = c->priv;
 	return netdev && netdev_link_ok ( netdev );
+}
+
+/* The address DOS uses: when it already had another card's (VMNIC switched),
+   the card takes that one and joins again with it, so frames to DOS's
+   address (ARP replies, ping, DNS) reach it. */
+extern void vmd_ath9k_set_mac ( struct net80211_device *dev, const uint8_t *mac ) __attribute__ (( weak ));
+
+static void a_set_mac ( struct vmd_card *c, const uint8_t *a ) {
+	struct net_device *netdev = c->priv;
+	struct net80211_device *dev;
+
+	if ( ! netdev || memcmp ( netdev->ll_addr, a, ETH_ALEN ) == 0 )
+		return;
+	dev = net80211_get ( netdev );
+	LOG ( "taking address %s (DOS's) and joining again\n", eth_ntoa ( a ) );
+	memcpy ( netdev->ll_addr, a, ETH_ALEN );
+	memcpy ( c->mac, a, ETH_ALEN );
+	if ( vmd_ath9k_set_mac )
+		vmd_ath9k_set_mac ( dev, a );
+	if ( dev && joining )
+		net80211_autoassociate ( dev );
 }
 
 static void a_poll ( struct vmd_card *c ) {
@@ -669,83 +743,251 @@ static int a_send ( struct vmd_card *c, const uint8_t *f, unsigned len ) {
 	return netdev_tx ( netdev, iobuf ) == 0;
 }
 
-static void apply_settings ( void ) {
-	struct settings_applicator *applicator;
-	for_each_table_entry ( applicator, SETTINGS_APPLICATORS )
-		applicator->apply();
+/* ---------------------------------------------------------------- wireless: vmd_wifi_ops (VMWIFI)
+
+   The card joins only the network it's asked for (connect): until then,
+   and after disconnect, the association process stays stopped. Scans run
+   from the tick (a DOS call can't wait: time doesn't pass inside it), with
+   association paused meanwhile and restarted after if it was joining. */
+
+static int scan_ctx_requested;	/* VMMOD's scan: started by it */			/* a network was asked for */
+static unsigned progress;		/* how far this try got (NET80211_PROBED ... CRYPTO_SYNCED) */
+static unsigned fail_stage;		/* ... and the last failed one */
+static int fail_rc;
+
+#define STAGES ( NET80211_PROBED | NET80211_AUTHENTICATED | NET80211_ASSOCIATED | NET80211_CRYPTO_SYNCED )
+#define STAGE_JOINED 0x10000		/* (it was joined: a failure after is a dropped connection) */
+
+static void note_progress ( struct net80211_device *dev ) {
+	if ( dev && joining ) {
+		progress |= dev->state & STAGES;
+		if ( netdev_link_ok ( dev->netdev ) ) {
+			progress |= STAGE_JOINED;
+			fail_rc = 0;
+		}
+	}
 }
 
+static void progress_eapol ( void ) {
+	if ( joining )
+		progress |= NET80211_PROBED | NET80211_AUTHENTICATED | NET80211_ASSOCIATED;
+}
 
-static const char *secname ( enum net80211_security_proto h, enum net80211_crypto_alg c ) {
+/* (net80211 reports each failed try here) */
+static void note_failure ( struct net_device *netdev, int rc ) {
+	struct net80211_device *dev;
+	if ( ! rc || ! joining || ! netdev->ll_protocol || ! ( dev = net80211_get ( netdev ) ) )
+		return;
+	note_progress ( dev );
+	if ( rc == -ENOTCONN )
+		return;			/* (link down: the reason follows, if it's a failure) */
+	/* the furthest any try got since this join began: what went wrong */
+	fail_stage |= progress;
+	fail_rc = rc;
+	progress = 0;
+}
+
+static int sec_of ( enum net80211_security_proto h, enum net80211_crypto_alg c ) {
 	if ( h == NET80211_SECPROT_EAP )
-		return "WPA-Enterprise (not supported)";
+		return VMD_WIFI_ENTERPRISE;
 	if ( c == NET80211_CRYPT_CCMP )
-		return "WPA2";
+		return VMD_WIFI_WPA2;
 	if ( c == NET80211_CRYPT_TKIP )
-		return "WPA";
+		return VMD_WIFI_WPA;
 	if ( c == NET80211_CRYPT_WEP )
-		return "WEP";
-	if ( h == NET80211_SECPROT_NONE && c == NET80211_CRYPT_NONE )
-		return "open";
-	return "?";
+		return VMD_WIFI_WEP;
+	return VMD_WIFI_OPEN;
+}
+static const char *const sec_names[] = { "open", "WEP", "WPA", "WPA2", "Enterprise" };
+
+/* stop the association process (iPXE's WORKING flag says it runs: left
+   set, net80211_autoassociate wouldn't start it again) */
+static void stop_assoc ( struct net80211_device *dev ) {
+	process_del ( &dev->proc_assoc );
+	/* (a probe it was in the middle of: ended, or it'd keep management
+	   frames forever) */
+	if ( ( dev->state & NET80211_WORKING ) && ! ( dev->state & NET80211_PROBED ) &&
+	     dev->ctx.probe ) {
+		net80211_free_wlan ( net80211_probe_finish_best ( dev->ctx.probe ) );
+		dev->ctx.probe = NULL;
+	}
+	dev->state &= ~NET80211_WORKING;
 }
 
-/* Scanning runs from the tick (the DOS call that asks can't wait: time
-   doesn't pass inside it): VMMOD ath9k scan starts it, and asked again
-   shows the result. Association is paused meanwhile and restarted after. */
-static struct net80211_probe_ctx *scan_ctx;
-static char scan_text[1536];
-static int scan_ready;
+static void radio_on ( struct net_device *netdev ) {
+	struct net80211_device *dev = net80211_get ( netdev );
+	if ( netdev->state & NETDEV_OPEN )
+		return;
+	if ( netdev->op->open ( netdev ) != 0 ) {
+		LOG ( "the radio didn't start\n" );
+		return;
+	}
+	netdev->state |= NETDEV_OPEN;
+	if ( ! joining )
+		stop_assoc ( dev );			/* (open starts it: nothing to join yet) */
+}
+
+static void start_joining ( struct net80211_device *dev ) {
+	progress = fail_stage = 0;
+	fail_rc = 0;
+	joining = 1;
+	radio_on ( dev->netdev );
+	net80211_autoassociate ( dev );
+}
+
+#define MAX_NETS 40
+static struct vmd_wifi_net scan_nets[MAX_NETS];
+static int scan_count = -1;		/* -1: none yet */
 
 static void scan_finish ( struct net80211_device *dev ) {
 	struct list_head *list = net80211_probe_finish_all ( scan_ctx );
 	struct net80211_wlan *wlan;
-	unsigned n = 0, len = sizeof ( scan_text );
+	int n = 0;
 
 	scan_ctx = NULL;
-	if ( ! list || list_empty ( list ) ) {
-		snprintf ( scan_text, len, "No networks found." );
-	} else {
-		n += snprintf ( scan_text + n, len - n, "%-32s %-17s %3s %4s %s\r\n",
-				"Network", "Access point", "Ch", "Sig", "Security" );
+	if ( list ) {
 		list_for_each_entry ( wlan, list, list ) {
-			if ( n + 90 >= len )
+			struct vmd_wifi_net *w = &scan_nets[n];
+			if ( n == MAX_NETS )
 				break;
-			n += snprintf ( scan_text + n, len - n, "%-32s %s %3d %4d %s\r\n",
-					wlan->essid[0] ? wlan->essid : "(hidden)", eth_ntoa ( wlan->bssid ),
-					wlan->channel, wlan->signal, secname ( wlan->handshaking, wlan->crypto ) );
+			memset ( w, 0, sizeof ( *w ) );
+			strncpy ( w->ssid, wlan->essid, sizeof ( w->ssid ) - 1 );
+			memcpy ( w->bssid, wlan->bssid, ETH_ALEN );
+			w->channel = wlan->channel;
+			w->signal = wlan->signal;
+			w->sigtype = dev->hw->signal_type == NET80211_SIGNAL_DBM ? VMD_WIFI_SIG_DBM :
+				     dev->hw->signal_type == NET80211_SIGNAL_DB ? VMD_WIFI_SIG_DB :
+				     dev->hw->signal_type == NET80211_SIGNAL_ARBITRARY ? VMD_WIFI_SIG_REL : VMD_WIFI_SIG_NONE;
+			w->sigmax = dev->hw->signal_max;
+			w->security = sec_of ( wlan->handshaking, wlan->crypto );
+			n++;
 		}
-	}
-	if ( list )
 		net80211_free_wlanlist ( list );
-	scan_ready = 1;
-	net80211_autoassociate ( dev );		/* back to the network (or looking for one) */
+	}
+	scan_count = n;
+	if ( joining )
+		net80211_autoassociate ( dev );		/* back to the network it was joining */
 }
 
 static void scan_step ( struct net80211_device *dev ) {
+	note_progress ( dev );
 	if ( scan_ctx && net80211_probe_step ( scan_ctx ) != 0 )
 		scan_finish ( dev );
 }
 
-static int a_scan ( struct net80211_device *dev, char *buf, unsigned len ) {
-	if ( scan_ready ) {
-		snprintf ( buf, len, "%s", scan_text );
-		scan_ready = 0;
-		return 0;
+static int w_scan_start ( struct vmd_card *c ) {
+	struct net_device *netdev = c->priv;
+	struct net80211_device *dev;
+	if ( ! netdev )
+		return 2;
+	if ( scan_ctx )
+		return 0;			/* (one's running: its results will do) */
+	dev = net80211_get ( netdev );
+	radio_on ( netdev );
+	stop_assoc ( dev );			/* (it would hop channels too) */
+	scan_count = -1;
+	/* (the channel list: the association process makes it, but this may
+	   run before any: iPXE's own iwlist does the same) */
+	if ( net80211_prepare_probe ( dev, dev->hw->bands, cfg_active ) != 0 ) {
+		if ( joining )
+			net80211_autoassociate ( dev );
+		return 2;
 	}
-	if ( scan_ctx ) {
-		buf[0] = 0;
-		return VMD_CTL_PENDING;		/* (VMMOD waits and asks again) */
-	}
-	process_del ( &dev->proc_assoc );	/* (it would hop channels too) */
 	scan_ctx = net80211_probe_start ( dev, "", cfg_active );
 	if ( ! scan_ctx ) {
-		net80211_autoassociate ( dev );
-		return snprintf ( buf, len, "Couldn't start a scan." ), 1;
+		if ( joining )
+			net80211_autoassociate ( dev );
+		return 2;
 	}
-	snprintf ( buf, len, "Scanning" );
-	return VMD_CTL_PENDING;
+	return 0;
 }
+
+static int w_scan_results ( struct vmd_card *c, struct vmd_wifi_net *n, int max ) {
+	int i;
+	if ( scan_ctx )
+		return -VMD_CTL_PENDING;
+	if ( scan_count < 0 )
+		return 0;
+	for ( i = 0; i < scan_count && i < max; i++ )
+		n[i] = scan_nets[i];
+	return i;
+}
+
+static int w_connect ( struct vmd_card *c, const char *ssid, const char *key ) {
+	struct net_device *netdev = c->priv;
+	size_t l = strlen ( key );
+	if ( ! netdev || ! ssid[0] )
+		return 3;
+	if ( l && ( l < 8 || l > 63 ) )
+		return 3;			/* (WPA passphrases: 8..63) */
+	strncpy ( cfg_ssid, ssid, sizeof ( cfg_ssid ) - 1 );
+	cfg_ssid[sizeof ( cfg_ssid ) - 1] = 0;
+	strncpy ( cfg_key, key, sizeof ( cfg_key ) - 1 );
+	cfg_key[sizeof ( cfg_key ) - 1] = 0;
+	LOG ( "joining \"%s\"%s\n", cfg_ssid, l ? " (passphrase set)" : "" );
+	start_joining ( net80211_get ( netdev ) );
+	return 0;
+}
+
+static int w_disconnect ( struct vmd_card *c ) {
+	struct net_device *netdev = c->priv;
+	if ( ! netdev )
+		return 2;
+	joining = 0;
+	cfg_ssid[0] = cfg_key[0] = 0;
+	stop_assoc ( net80211_get ( netdev ) );	/* (and a probe it was in) */
+	if ( netdev->state & NETDEV_OPEN ) {
+		netdev->op->close ( netdev );	/* (leaves the network: radio off) */
+		netdev->state &= ~NETDEV_OPEN;
+	}
+	netdev_link_err ( netdev, -ENOTCONN );
+	LOG ( "disconnected\n" );
+	return 0;
+}
+
+static int w_status ( struct vmd_card *c, struct vmd_wifi_status *s ) {
+	struct net_device *netdev = c->priv;
+	struct net80211_device *dev = netdev ? net80211_get ( netdev ) : NULL;
+	if ( ! dev )
+		return 2;
+	strncpy ( s->ssid, cfg_ssid, sizeof ( s->ssid ) - 1 );
+	s->sigtype = dev->hw->signal_type == NET80211_SIGNAL_DBM ? VMD_WIFI_SIG_DBM :
+		     dev->hw->signal_type == NET80211_SIGNAL_DB ? VMD_WIFI_SIG_DB : VMD_WIFI_SIG_REL;
+	s->sigmax = dev->hw->signal_max;
+	if ( ! joining || ! ( netdev->state & NETDEV_OPEN ) ) {
+		s->state = VMD_WIFI_OFF;
+	} else if ( netdev_link_ok ( netdev ) ) {
+		s->state = VMD_WIFI_JOINED;
+		strncpy ( s->ssid, dev->essid, sizeof ( s->ssid ) - 1 );
+		memcpy ( s->bssid, dev->bssid, ETH_ALEN );
+		s->channel = dev->channels[dev->channel].channel_nr;
+		s->signal = dev->last_signal;
+		s->security = dev->crypto ? ( dev->crypto->algorithm == NET80211_CRYPT_CCMP ? VMD_WIFI_WPA2 :
+					      dev->crypto->algorithm == NET80211_CRYPT_TKIP ? VMD_WIFI_WPA : VMD_WIFI_WEP )
+					  : VMD_WIFI_OPEN;
+	} else if ( fail_rc ) {
+		s->state = VMD_WIFI_FAILED;
+		s->error = ( int16_t ) ( fail_rc >> 16 ) ^ ( int16_t ) fail_rc;
+		snprintf ( s->error_text, sizeof ( s->error_text ), "%s",
+			   ( fail_stage & STAGE_JOINED ) ? "the connection dropped: joining again" :
+			   ! ( fail_stage & NET80211_PROBED ) ? "network not found" :
+			   ! ( fail_stage & NET80211_AUTHENTICATED ) ? "the access point refused authentication" :
+			   ! ( fail_stage & NET80211_ASSOCIATED ) ? "the access point refused to associate" :
+			   cfg_key[0] ? "security handshake failed: wrong passphrase?" :
+			   "the network needs a passphrase" );
+	} else {
+		s->state = ( progress & NET80211_PROBED ) ? VMD_WIFI_JOINING : VMD_WIFI_SEARCHING;
+	}
+	return 0;
+}
+
+static const struct vmd_wifi_ops wifi_ops = {
+	.scan_start = w_scan_start, .scan_results = w_scan_results,
+	.connect = w_connect, .status = w_status, .disconnect = w_disconnect,
+};
+
+/* ---------------------------------------------------------------- VMMOD ath9k: the driver's own diagnostics
+   (joining networks is VMWIFI's: these are kept for testing) */
 
 /* the chip's own counters (ath9k_main.c: absent in WIFISIM) */
 extern int vmd_ath9k_status ( struct net80211_device *dev, char *buf, unsigned len ) __attribute__ (( weak ));
@@ -754,61 +996,79 @@ static int a_control ( struct vmd_card *c, int op, void *vbuf, unsigned len ) {
 	struct net_device *netdev = c->priv;
 	struct net80211_device *dev = netdev ? net80211_get ( netdev ) : NULL;
 	char *buf = vbuf;
+	struct vmd_wifi_status st;
+	static const char *const states[] = { "off", "searching", "joining", "joined", "failed" };
+	int n = 0;
 
 	if ( ! dev )
 		return snprintf ( buf, len, "ath9k: no card" ), 1;
-
+	if ( op == VMD_CTL_SCAN ) {
+		int i, k = w_scan_results ( c, scan_nets, 0 );
+		if ( k == -VMD_CTL_PENDING ) {
+			buf[0] = 0;
+			return VMD_CTL_PENDING;
+		}
+		if ( scan_count < 0 || ! scan_ctx_requested ) {
+			scan_ctx_requested = 1;
+			w_scan_start ( c );
+			snprintf ( buf, len, "Scanning" );
+			return VMD_CTL_PENDING;
+		}
+		scan_ctx_requested = 0;
+		if ( ! scan_count )
+			return snprintf ( buf, len, "No networks found." ), 0;
+		n += snprintf ( buf + n, len - n, "%-32s %-17s %3s %4s %s\r\n", "Network", "Access point", "Ch", "Sig", "Security" );
+		for ( i = 0; i < scan_count && n + 90 < ( int ) len; i++ )
+			n += snprintf ( buf + n, len - n, "%-32s %s %3d %4d %s\r\n",
+					scan_nets[i].ssid[0] ? scan_nets[i].ssid : "(hidden)", eth_ntoa ( scan_nets[i].bssid ),
+					scan_nets[i].channel, scan_nets[i].signal, sec_names[scan_nets[i].security] );
+		return 0;
+	}
 	if ( op == VMD_CTL_STATUS ) {
-		int n = 0;
-		if ( netdev_link_ok ( netdev ) ) {
-			n += snprintf ( buf + n, len - n, "%s: joined \"%s\" (%s), channel %d, signal %d, %s",
-					c->name, dev->essid, eth_ntoa ( dev->bssid ), dev->channels[dev->channel].channel_nr,
-					dev->last_signal, dev->crypto ? "encrypted" : "open" );
-		} else {
-			n += snprintf ( buf + n, len - n, "%s: not joined (%s%s%s)%s",
-					c->name, cfg_ssid[0] ? "looking for \"" : "looking for any open network",
-					cfg_ssid, cfg_ssid[0] ? "\"" : "",
-					"" );
-		if ( dev->assoc_rc )
-			n += snprintf ( buf + n, len - n, " (last try: error %d)", dev->assoc_rc );
+		memset ( &st, 0, sizeof ( st ) );
+		w_status ( c, &st );
+		n += snprintf ( buf + n, len - n, "%s: %s", c->name, states[st.state] );
+		if ( st.state == VMD_WIFI_JOINED )
+			n += snprintf ( buf + n, len - n, " \"%s\" (%s), channel %d, signal %d, %s",
+					st.ssid, eth_ntoa ( st.bssid ), st.channel, st.signal, sec_names[st.security] );
+		else if ( st.ssid[0] )
+			n += snprintf ( buf + n, len - n, " \"%s\"%s%s", st.ssid,
+					st.state == VMD_WIFI_FAILED ? ": " : "", st.state == VMD_WIFI_FAILED ? st.error_text : "" );
+		n += snprintf ( buf + n, len - n, " (VMWIFI joins networks)" );
+		{
+			uint32_t used, nused, fr, big;
+			unsigned q = 0;
+			struct io_buffer *iob;
+			vmdlib_heap ( &used, &nused, &fr, &big );
+			list_for_each_entry ( iob, &dev->mgmt_queue, list )
+				q++;
+			n += snprintf ( buf + n, len - n, "\r\n  heap: %u KB used in %u blocks, %u KB free (largest %u KB);"
+					" management frames queued %u (keeping them: %d, dropped %u, stuck %u)",
+					( unsigned ) ( used >> 10 ), ( unsigned ) nused, ( unsigned ) ( fr >> 10 ),
+					( unsigned ) ( big >> 10 ), q, dev->keep_mgmt, mgmt_trimmed, mgmt_unstuck );
+			n += snprintf ( buf + n, len - n, "\r\n  link %s: up %lu times, down %lu; the AP sent us away %lu times",
+					netdev_link_ok ( netdev ) ? "up" : "down", link_ups, link_downs, vmd_left );
+			if ( vmd_left )
+				n += snprintf ( buf + n, len - n, " (last: %s, reason %u)",
+						vmd_left_deauth ? "deauthenticated" : "disassociated", vmd_left_reason );
+			n += snprintf ( buf + n, len - n, "; up %lu min", ( unsigned long ) ( *K->ticks / 60000 ) );
 		}
 		if ( vmd_ath9k_status )
 			n += vmd_ath9k_status ( dev, buf + n, len - n );
 		return 0;
 	}
-	if ( op == VMD_CTL_SCAN )
-		return a_scan ( dev, buf, len );
-
-	/* key=value */
-	if ( strncmp ( buf, "ssid=", 5 ) == 0 ) {
-		strncpy ( cfg_ssid, buf + 5, sizeof ( cfg_ssid ) - 1 );
-		cfg_ssid[sizeof ( cfg_ssid ) - 1] = 0;
-		LOG ( "network: \"%s\"\n", cfg_ssid );
-		if ( cfg_ssid[0] )
-			snprintf ( buf, len, "Joining \"%s\" (VMMOD ath9k shows how it's going).", cfg_ssid );
-		else
-			snprintf ( buf, len, "Joining the strongest open network." );
-	} else if ( strncmp ( buf, "key=", 4 ) == 0 ) {
-		size_t l = strlen ( buf + 4 );
-		if ( l && ( l < 8 || l > 63 ) )
-			return snprintf ( buf, len, "A WPA passphrase has 8 to 63 characters." ), 1;
-		strcpy ( cfg_key, buf + 4 );
-		LOG ( "passphrase %s\n", l ? "set" : "cleared" );
-		snprintf ( buf, len, l ? "Passphrase set." : "Passphrase cleared: open networks only." );
-	} else if ( strncmp ( buf, "active=", 7 ) == 0 ) {
+	if ( strncmp ( buf, "active=", 7 ) == 0 ) {
 		cfg_active = buf[7] == '1';
 		snprintf ( buf, len, cfg_active ? "Active scanning: scans send probe requests too (finds hidden networks)."
 					      : "Passive scanning: scans only listen for beacons." );
-	} else {
-		return snprintf ( buf, len, "ath9k: ssid=name, key=passphrase, active=0|1 or scan" ), 1;
+		return 0;
 	}
-	apply_settings();
-	return 0;
+	return snprintf ( buf, len, "ath9k: scan, active=0|1 (VMWIFI joins networks)" ), 1;
 }
 
 static const struct vmd_netdev_ops ops = {
-	.match = a_match, .start = a_start, .link = a_link, .poll = a_poll,
-	.send = a_send, .tick = a_tick, .control = a_control,
+	.match = a_match, .start = a_start, .link = a_link, .poll = a_poll, .set_mac = a_set_mac,
+	.send = a_send, .tick = a_tick, .control = a_control, .wifi = &wifi_ops,
 };
 
 static int a_init ( const struct vmd_kapi *k ) {
@@ -825,5 +1085,7 @@ static int a_init ( const struct vmd_kapi *k ) {
 }
 
 const struct vmd_module vmd_module = {
-	VMD_MAGIC, VMD_ABI, "ath9k", "Atheros 802.11n wireless (iPXE ath9k + AR9565)", NULL, a_init,
+	VMD_MAGIC, VMD_ABI, "ath9k",
+	"Atheros WiFi, built " __DATE__ " " __TIME__ ", gcc " __VERSION__,	/* (VMMOD shows which build runs) */
+	NULL, a_init,
 };

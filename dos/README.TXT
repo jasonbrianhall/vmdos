@@ -62,9 +62,10 @@ DOS COMMANDS (in C:\VMDOS, on the PATH)
   VMPKT                 Packet driver for the network card (INT 60h)
   VMIPX                 IPX for network games (load VMPKT first)
   VMNIC [n | AUTO]      List the network cards, or pick the one to use
-  VMMOD LOAD ATH9K      Load a driver from C:\LIB\MODULES (ATH9K: Atheros WiFi)
-  VMMOD ath9k ssid=Net  Join that network (key=passphrase for WPA/WPA2;
-                          VMMOD ath9k scan lists them; VMMOD alone, what's loaded)
+  VMMOD LOAD ATH9K      Load a driver from C:\LIB\MODULES (ATH9K: Atheros WiFi;
+                          VMMOD alone lists what's loaded)
+  VMWIFI                Pick a wireless network and join it (any wireless driver):
+                          VMWIFI "name" passphrase, /L lists, /S status, /D leaves
   VMSB 16 | PRO         Sound Blaster 16 or Pro (VMSB alone shows which)
   VMMIC [n | OFF | AUTO] List the microphones (each jack, and USB), or pick one
   VMSB MIC              Mic level meter (written for parrot but the parrot game doesn't

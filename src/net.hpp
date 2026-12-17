@@ -135,7 +135,10 @@ void card_started(Card& c);                     // log it; use it if nothing els
 void card_rx(Card& c, const uint8_t* f, unsigned len);   // a frame in from it
 bool card_room(Card& c);
 bool ready();
-bool start_card(Card& c);                       // its driver's init (card_start)                                   // the network is up (not net=off)
+bool start_card(Card& c);                       // its driver's init (card_start)
+int card_number(const Card& c);                 // its index (VMNIC's number - 1)
+bool card_in_use(const Card& c);                // DOS's card
+bool card_has_link(Card& c);                                   // the network is up (not net=off)
 
 extern const NicDriver nic_e1000, nic_igb, nic_igc, nic_rtl8139, nic_r8169, nic_tg3, nic_alx, nic_atl1c, nic_virtio, nic_netvsc, nic_tulip, nic_ne2k, nic_usb;
 

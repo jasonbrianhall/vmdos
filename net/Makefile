@@ -1,4 +1,5 @@
-# vmdos network tools for DOS: VMTCP, DHCP, PING, NSLOOKUP, NTPDATE, VMIPXBOX, VMDOSNET.
+# vmdos network tools for DOS: VMTCP, DHCP, PING, NSLOOKUP, NTPDATE, VMIPXBOX, VMDOSNET,
+# and VMWIFI (wireless networks: on its own, no mTCP).
 # Built with Open Watcom (16-bit, small model) on top of mTCP
 # (third_party/mtcp). The results are committed in net/bin/, so building
 # vmdos doesn't need Open Watcom; this rebuilds them:
@@ -18,7 +19,7 @@ export PATH := $(WBIN):$(PATH)
 
 MTCP    := ../third_party/mtcp
 OUT     := ../build/net
-PROGS   := VMTCP DHCP PING NSLOOKUP NTPDATE VMIPXBOX VMDOSNET
+PROGS   := VMTCP DHCP PING NSLOOKUP NTPDATE VMIPXBOX VMDOSNET VMWIFI
 
 # mTCP's options (its MAKEFILEs): 8088 code, small model, small and warning-free.
 COPTS   := -0 -ms -s -oh -ok -os -oa -ei -zp2 -zpw -we -zq -wcd=7 \
@@ -86,6 +87,14 @@ $(eval $(call prog,NTPDATE,n/ntpdate,$(NOBJS),4096))
 $(eval $(call prog,VMIPXBOX,n/vmipxbox,$(NOBJS),4096))
 $(eval $(call prog,VMDOSNET,n/vmdosnet,$(NOBJS),4096))
 $(eval $(call prog,DHCP,d/dhcp,$(D)/dhcp6.obj $(DOBJS),4096))
+
+# VMWIFI: small model, on its own (the kernel's INT 2Fh AX=5677h)
+W := $(OUT)/w
+$(W):
+	mkdir -p $@
+$(W)/vmwifi.obj: vmwifi/vmwifi.cpp vmwifi/vmwifi.h lib/vmapi.h | $(W)
+	$(WPP) -0 -ms -s -os -we -zq -i=lib -i=vmwifi -fo=$@ $<
+$(eval $(call prog,VMWIFI,w/vmwifi,,4096))
 
 clean:
 	rm -rf $(OUT)
