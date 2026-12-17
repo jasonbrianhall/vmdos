@@ -2455,6 +2455,13 @@ static void net80211_handle_mgmt ( struct net80211_device *dev,
 	case IEEE80211_STYPE_DEAUTH:
 	case IEEE80211_STYPE_DISASSOC:
 		disassoc = ( struct ieee80211_disassoc * ) hdr->data;
+		{	/* vmdos: for VMMOD ath9k */
+			extern unsigned long vmd_left;
+			extern unsigned vmd_left_reason, vmd_left_deauth;
+			vmd_left++;
+			vmd_left_reason = disassoc->reason;
+			vmd_left_deauth = is_deauth;
+		}
 		net80211_set_state ( dev, is_deauth ? NET80211_AUTHENTICATED :
 				     NET80211_ASSOCIATED, 0,
 				     NET80211_IS_REASON | disassoc->reason );

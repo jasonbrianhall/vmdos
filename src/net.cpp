@@ -475,6 +475,9 @@ void card_rx(Card& c, const uint8_t* f, unsigned len)
 }
 bool ready() { return qbuf != 0; }
 bool start_card(Card& c) { return card_start(c); }
+int card_number(const Card& c) { return (int)(&c - cards); }
+bool card_in_use(const Card& c) { return active >= 0 && &c == &cards[active]; }
+bool card_has_link(Card& c) { return card_link(c); }
 } // namespace net
 
 extern "C" void module_tick(void);
