@@ -447,6 +447,75 @@ u8 ath_txchainmask_reduction(struct ath_softc *sc, u8 chainmask, u32 rate)
 		return chainmask;
 }
 
+/* vmdos: 802.11n rates (Linux's ath_pkt_duration and its table) */
+static const u16 bits_per_symbol[][2] = {
+	/* 20MHz 40MHz */
+	{    26,   54 },     /*  0: BPSK */
+	{    52,  108 },     /*  1: QPSK 1/2 */
+	{    78,  162 },     /*  2: QPSK 3/4 */
+	{   104,  216 },     /*  3: 16-QAM 1/2 */
+	{   156,  324 },     /*  4: 16-QAM 3/4 */
+	{   208,  432 },     /*  5: 64-QAM 2/3 */
+	{   234,  486 },     /*  6: 64-QAM 3/4 */
+	{   260,  540 },     /*  7: 64-QAM 5/6 */
+};
+
+static u32 ath_pkt_duration(u8 rix, int pktlen, int width, int half_gi)
+{
+	u32 nbits, nsymbits, duration, nsymbols;
+	int streams;
+
+	/* find number of symbols: PLCP + data */
+	streams = HT_RC_2_STREAMS(rix);
+	nbits = (pktlen << 3) + OFDM_PLCP_BITS;
+	nsymbits = bits_per_symbol[rix % 8][width] * streams;
+	nsymbols = (nbits + nsymbits - 1) / nsymbits;
+
+	if (!half_gi)
+		duration = SYMBOL_TIME(nsymbols);
+	else
+		duration = SYMBOL_TIME_HALFGI(nsymbols);
+
+	/* addup duration for legacy/ht training and signal fields */
+	duration += L_STF + L_LTF + L_SIG + HT_SIG + HT_STF + HT_LTF(streams);
+
+	return duration;
+}
+
+/* vmdos: HT rate control. The first three of the descriptor's four rate
+   series are MCS rates (the best that's working, then lower), the last a
+   legacy one. Every 20 frames: down a step if more than 3 in 10 needed a
+   retry or a lower series, up a step if under 1 in 10 did. */
+unsigned vmd_mcs_top = 4;
+unsigned long vmd_ht_tx, vmd_ht_series[4], vmd_ht_failed;
+static unsigned ht_n, ht_bad;
+
+static unsigned vmd_mcs_best(struct ath_softc *sc, unsigned want)
+{
+	u8 mask = sc->dev->ap_mcs ? sc->dev->ap_mcs : 0x01;
+	while (want > 0 && !(mask & (1 << want)))
+		want--;
+	return want;
+}
+
+void vmd_ht_tx_done(struct ath_tx_status *ts, int txok)
+{
+	if (txok)
+		vmd_ht_series[ts->ts_rateindex & 3]++;
+	else
+		vmd_ht_failed++;
+	ht_n++;
+	if (!txok || ts->ts_rateindex != 0 || ts->ts_longretry != 0)
+		ht_bad++;
+	if (ht_n >= 20) {
+		if (ht_bad * 10 > ht_n * 3 && vmd_mcs_top > 0)
+			vmd_mcs_top--;
+		else if (ht_bad * 10 < ht_n && vmd_mcs_top < 7)
+			vmd_mcs_top++;
+		ht_n = ht_bad = 0;
+	}
+}
+
 static void ath_buf_set_rate(struct ath_softc *sc, struct ath_buf *bf, int len)
 {
 	struct ath_common *common = ath9k_hw_common(sc->sc_ah);
@@ -455,9 +524,12 @@ static void ath_buf_set_rate(struct ath_softc *sc, struct ath_buf *bf, int len)
 	int i, flags = 0;
 	u8 rix = 0, ctsrate = 0;
 	int is_pspoll;
+	struct ieee80211_frame *h = bf->bf_mpdu->data;	/* vmdos */
+	int ht = sc->dev->ht &&
+		 (h->fc & IEEE80211_FC_TYPE) == IEEE80211_TYPE_DATA &&
+		 (h->fc & IEEE80211_STYPE_QOS);
 
 	memset(series, 0, sizeof(struct ath9k_11n_rate_series) * 4);
-
 	is_pspoll = 0;
 
 	/*
@@ -508,6 +580,32 @@ static void ath_buf_set_rate(struct ath_softc *sc, struct ath_buf *bf, int len)
 			phy, rate->bitrate * 100, len, rix, is_sp);
 	}
 
+	if (ht) {				/* vmdos: MCS in series 0-2 */
+		int sgi = !!(sc->dev->ap_ht_info & IEEE80211_HT_CAP_SGI20);
+		int protect = (sc->sc_flags & SC_OP_PROTECT_ENABLE) ||
+			      sc->dev->ap_ht_protect == 1 || sc->dev->ap_ht_protect == 3;
+		unsigned top = vmd_mcs_best(sc, vmd_mcs_top);
+		u8 mcs[3];
+
+		mcs[0] = top;
+		mcs[1] = vmd_mcs_best(sc, top > 0 ? top - 1 : 0);
+		mcs[2] = vmd_mcs_best(sc, top > 2 ? top - 3 : 0);
+		for (i = 0; i < 3; i++) {
+			series[i].Tries = 2;
+			series[i].Rate = 0x80 | mcs[i];
+			series[i].RateFlags = sgi ? ATH9K_RATESERIES_HALFGI : 0;
+			if (protect)
+				series[i].RateFlags |= ATH9K_RATESERIES_RTS_CTS;
+			series[i].ChSel = ath_txchainmask_reduction(sc,
+					common->tx_chainmask, series[i].Rate);
+			series[i].PktDuration = ath_pkt_duration(mcs[i], len, 0, sgi);
+		}
+		series[3].Tries = 4;		/* (the legacy rate, as set above) */
+		if (protect)
+			flags |= ATH9K_TXDESC_CTSENA;
+		bf->bf_state.vmd_ht = 1;
+		vmd_ht_tx++;
+	}
 	/* For AR5416 - RTS cannot be followed by a frame larger than 8K */
 	if (bf_isaggr(bf) && (len > sc->sc_ah->caps.rts_aggr_limit))
 		flags &= ~ATH9K_TXDESC_RTSENA;
@@ -540,13 +638,35 @@ static struct ath_buf *ath_tx_setup_buffer(struct net80211_device *dev,
 			[NET80211_CRYPT_CCMP] = ATH9K_KEY_TYPE_AES,
 			[NET80211_CRYPT_UNKNOWN] = ATH9K_KEY_TYPE_CLEAR,
 	};
+	struct ieee80211_frame *h = iob->data;
+	unsigned framelen = iob_len(iob) + FCS_LEN, pad = 0;
+
+	/* vmdos: a QoS data frame's 26-byte header goes padded to 28 (the
+	   hardware takes the padding out; the frame's length leaves it out) */
+	if ((h->fc & IEEE80211_FC_TYPE) == IEEE80211_TYPE_DATA &&
+	    (h->fc & IEEE80211_STYPE_QOS)) {
+		unsigned hl = IEEE80211_TYP_FRAME_HEADER_LEN + IEEE80211_QOS_CTL_LEN;
+		if (iob_len(iob) > hl && (hl & 3)) {
+			if (iob_headroom(iob) < (hl & 3)) {
+				DBG("ath9k: no room to pad a QoS header\n");
+				return NULL;
+			}
+			pad = hl & 3;
+			iob_push(iob, pad);
+			memmove(iob->data, iob->data + pad, hl);
+		}
+	}
 
 	bf = ath_tx_get_buffer(sc);
 	if (!bf) {
 		DBG("ath9k: TX buffers are full\n");
+		if (pad) {			/* (back as it came: the caller may resend it) */
+			memmove(iob->data + pad, iob->data,
+				IEEE80211_TYP_FRAME_HEADER_LEN + IEEE80211_QOS_CTL_LEN);
+			iob_pull(iob, pad);
+		}
 		return NULL;
 	}
-
 	ATH_TXBUF_RESET(bf);
 
 	bf->bf_flags = setup_tx_flags(iob);
@@ -559,7 +679,7 @@ static struct ath_buf *ath_tx_setup_buffer(struct net80211_device *dev,
 	ds = bf->bf_desc;
 	ath9k_hw_set_desc_link(ah, ds, 0);
 
-	ath9k_hw_set11n_txdesc(ah, ds, iob_len(iob) + FCS_LEN, frm_type, MAX_RATE_POWER,
+	ath9k_hw_set11n_txdesc(ah, ds, framelen, frm_type, MAX_RATE_POWER,
 			       ATH9K_TXKEYIX_INVALID, net80211_keytype_to_ath[dev->crypto->algorithm], bf->bf_flags);
 
 	ath9k_hw_filltxdesc(ah, ds,
@@ -789,6 +909,7 @@ static void ath_tx_complete_poll_work(struct ath_softc *sc)
 	if (needreset) {
 		DBG("ath9k: "
 			"tx hung, resetting the chip\n");
+		vmd_reset_txhang++;		/* vmdos */
 		ath_reset(sc, 1);
 	}
 
@@ -869,6 +990,8 @@ void ath_tx_edma_tasklet(struct ath_softc *sc)
 			vmd_tx_ok++;
 		else
 			vmd_tx_err++;
+		if (bf->bf_state.vmd_ht)		/* vmdos */
+			vmd_ht_tx_done(&ts, txok);
 		if (ts.ts_status & ATH9K_TXERR_XRETRY)
 			bf->bf_state.bf_type |= BUF_XRETRY;
 		ath_tx_complete_buf(sc, bf, txq, &bf_head, &ts, txok, 0);

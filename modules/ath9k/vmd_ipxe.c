@@ -60,6 +60,14 @@ void * __memcpy ( void *d, const void *s, size_t n ) {
 	__asm__ __volatile__ ( "cld; rep movsb" : "+D" ( d ), "+S" ( s ), "+c" ( n ) : : "memory" );
 	return r;
 }
+/* (a constant-length memmove forward, as QoS header handling does) */
+void * __memcpy_reverse ( void *d, const void *s, size_t n ) {
+	uint8_t *a = d;
+	const uint8_t *b = s;
+	while ( n-- )
+		a[n] = b[n];
+	return d;
+}
 void * __memmove ( void *d, const void *s, size_t n ) {
 	uint8_t *a = d;
 	const uint8_t *b = s;
@@ -827,10 +835,19 @@ static void radio_on ( struct net_device *netdev ) {
 		stop_assoc ( dev );			/* (open starts it: nothing to join yet) */
 }
 
+/* 802.11n (VMMOD ath9k ht=0|1) and block ack (ba=0|1): on unless turned off */
+static int cfg_ht = 1, cfg_ba = 1;
+
+static void apply_ht ( struct net80211_device *dev ) {
+	dev->ht_allow = cfg_ht && ( dev->hw->flags & NET80211_HW_HT );
+	dev->ba_allow = cfg_ba;
+}
+
 static void start_joining ( struct net80211_device *dev ) {
 	progress = fail_stage = 0;
 	fail_rc = 0;
 	joining = 1;
+	apply_ht ( dev );
 	radio_on ( dev->netdev );
 	net80211_autoassociate ( dev );
 }
@@ -1053,8 +1070,29 @@ static int a_control ( struct vmd_card *c, int op, void *vbuf, unsigned len ) {
 						vmd_left_deauth ? "deauthenticated" : "disassociated", vmd_left_reason );
 			n += snprintf ( buf + n, len - n, "; up %lu min", ( unsigned long ) ( *K->ticks / 60000 ) );
 		}
+		n += snprintf ( buf + n, len - n, "\r\n  802.11n: %s; access point: HT %s (MCS mask %02x, short GI %s,"
+				" protection %d), WMM %s; in use: QoS %s, HT %s; QoS frames in %lu, A-MSDU dropped %lu;"
+				" block ack %lu accepted, %lu refused%s",
+				dev->ht_allow ? "asked for" : ( dev->hw->flags & NET80211_HW_HT ) ? "off (ht=0)" : "not in this chip",
+				dev->ap_ht ? "yes" : "no", dev->ap_mcs,
+				( dev->ap_ht_info & IEEE80211_HT_CAP_SGI20 ) ? "yes" : "no", dev->ap_ht_protect,
+				dev->ap_qos ? "yes" : "no", dev->qos ? "yes" : "no", dev->ht ? "yes" : "no",
+				dev->rx_qos, dev->rx_amsdu, dev->ba_accepted, dev->ba_refused, cfg_ba ? "" : " (ba=0)" );
 		if ( vmd_ath9k_status )
 			n += vmd_ath9k_status ( dev, buf + n, len - n );
+		return 0;
+	}
+	if ( strncmp ( buf, "ht=", 3 ) == 0 || strncmp ( buf, "ba=", 3 ) == 0 ) {
+		int on = buf[3] == '1';
+		if ( buf[0] == 'h' )
+			cfg_ht = on;
+		else
+			cfg_ba = on;
+		apply_ht ( dev );
+		snprintf ( buf, len, "%s %s%s.", buf[0] == 'h' ? "802.11n (HT20, QoS):" : "Block ack (aggregation):",
+			   on ? "on" : "off", joining ? "; joining again" : ", from the next join" );
+		if ( joining )
+			net80211_autoassociate ( dev );
 		return 0;
 	}
 	if ( strncmp ( buf, "active=", 7 ) == 0 ) {
@@ -1063,7 +1101,7 @@ static int a_control ( struct vmd_card *c, int op, void *vbuf, unsigned len ) {
 					      : "Passive scanning: scans only listen for beacons." );
 		return 0;
 	}
-	return snprintf ( buf, len, "ath9k: scan, active=0|1 (VMWIFI joins networks)" ), 1;
+	return snprintf ( buf, len, "ath9k: scan, active=0|1, ht=0|1, ba=0|1 (VMWIFI joins networks)" ), 1;
 }
 
 static const struct vmd_netdev_ops ops = {

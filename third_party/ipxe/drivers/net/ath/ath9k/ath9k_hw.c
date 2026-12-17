@@ -1650,7 +1650,8 @@ int ath9k_hw_fill_cap_info(struct ath_hw *ah)
 	common->crypt_caps |= ATH_CRYPT_CAP_CIPHER_AESCCM;
 
 	pCap->hw_caps &= ~ATH9K_HW_CAP_HT;
-
+	if (AR_SREV_9565(ah))			/* vmdos: 802.11n, HT20 (tested there) */
+		pCap->hw_caps |= ATH9K_HW_CAP_HT;
 	if (AR_SREV_9565(ah))			/* vmdos */
 		pCap->num_gpio_pins = AR9565_NUM_GPIO;
 	else if (AR_SREV_9271(ah))

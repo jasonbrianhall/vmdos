@@ -2,8 +2,10 @@
 
    A pretend wireless card on QEMU's PCnet (-device pcnet, 1022:2000) with
    two pretend access points behind it:
-     "vmdos-sim"  open,       channel 6
-     "vmdos-wpa"  WPA2-PSK (CCMP), channel 11, passphrase "vmdospass1"
+     "vmdos-sim"  open,       channel 6  (802.11g: no HT, no WMM)
+     "vmdos-wpa"  WPA2-PSK (CCMP), channel 11, passphrase "vmdospass1",
+                  802.11n and WMM: QoS data frames both ways, and a block
+                  ack request after the handshake
    They send beacons, answer probes, authentication and association; the
    WPA one runs the 4-way handshake (its own PMK, PTK, MIC and key wrap,
    from iPXE's crypto, checked against the 802.11i test vectors at start)
@@ -54,6 +56,9 @@ struct bss {
 	u8 bssid[ETH_ALEN];
 	int channel;
 	const char *passphrase;		/* 0: open */
+	int ht;				/* 802.11n and WMM */
+	int sta_qos;			/* the station asked for both: QoS data frames */
+	unsigned qos_in, plain_in, reordered;
 	/* the handshake with the (one) station */
 	u8 pmk[32], anonce[32], gtk[16];
 	struct wpa_ptk ptk;
@@ -65,8 +70,8 @@ struct bss {
 };
 
 static struct bss bsses[] = {
-	{ "vmdos-sim", { 0x02, 0, 0, 0, 0, 0x01 }, 6, NULL },
-	{ "vmdos-wpa", { 0x02, 0, 0, 0, 0, 0x02 }, 11, "vmdospass1" },
+	{ "vmdos-sim", { 0x02, 0, 0, 0, 0, 0x01 }, 6, NULL, 0 },
+	{ "vmdos-wpa", { 0x02, 0, 0, 0, 0, 0x02 }, 11, "vmdospass1", 1 },
 };
 #define NBSS ( sizeof ( bsses ) / sizeof ( bsses[0] ) )
 
@@ -103,6 +108,23 @@ static struct io_buffer * frame ( u16 fc, const u8 *a1, const u8 *a2, const u8 *
 	return iob;
 }
 
+/* a data frame from the access point: a QoS one (this TID) if the station
+   does QoS */
+static struct io_buffer * dframe ( struct bss *b, u16 flags, const u8 *a1, const u8 *a3, size_t body, int tid ) {
+	struct io_buffer *iob = frame ( IEEE80211_TYPE_DATA | IEEE80211_STYPE_DATA | flags |
+					( b->sta_qos ? IEEE80211_STYPE_QOS_DATA : 0 ), a1, b->bssid, a3, body + 2 );
+	u8 *qc;
+	if ( iob && b->sta_qos ) {
+		qc = iob_put ( iob, 2 );
+		qc[0] = tid; qc[1] = 0;
+	}
+	return iob;
+}
+
+static size_t data_hdrlen ( const struct ieee80211_frame *hdr ) {
+	return IEEE80211_TYP_FRAME_HEADER_LEN + ( ( hdr->fc & IEEE80211_STYPE_QOS ) ? 2 : 0 );
+}
+
 static void put_ies ( struct bss *b, struct io_buffer *iob ) {
 	u8 *p;
 	unsigned i;
@@ -117,6 +139,41 @@ static void put_ies ( struct bss *b, struct io_buffer *iob ) {
 	p[0] = IEEE80211_IE_DS_PARAM; p[1] = 1; p[2] = b->channel;
 	if ( b->passphrase )
 		memcpy ( iob_put ( iob, sizeof ( rsn_ie ) ), rsn_ie, sizeof ( rsn_ie ) );
+	if ( b->ht ) {
+		p = iob_put ( iob, 2 + 26 );			/* HT capabilities: SGI 20, MCS 0-7 */
+		memset ( p, 0, 2 + 26 );
+		p[0] = IEEE80211_IE_HT_CAPAB; p[1] = 26;
+		p[2] = 0x0c | IEEE80211_HT_CAP_SGI20;
+		p[4] = 0x1b;
+		p[5] = 0xff;
+		p = iob_put ( iob, 2 + 22 );			/* HT operation: no protection */
+		memset ( p, 0, 2 + 22 );
+		p[0] = IEEE80211_IE_HT_OPER; p[1] = 22;
+		p[2] = b->channel;
+		p[5] = 0xff;
+		p = iob_put ( iob, 2 + 24 );			/* WMM parameters (four ACs) */
+		memset ( p, 0, 2 + 24 );
+		p[0] = IEEE80211_IE_VENDOR; p[1] = 24;
+		p[2] = 0x00; p[3] = 0x50; p[4] = 0xf2; p[5] = 2; p[6] = 1; p[7] = 1;
+		for ( i = 0; i < 4; i++ ) {
+			p[10 + 4 * i] = ( i << 5 ) | 3;		/* ACI, AIFSN 3 */
+			p[11 + 4 * i] = 0xa4;			/* ECWmin 4, ECWmax 10 */
+		}
+	}
+}
+
+/* the station's association request: did it ask for HT and WMM? */
+static int asks_qos ( const u8 *ie, const u8 *end ) {
+	int ht = 0, wmm = 0;
+	while ( ie + 2 <= end && ie + 2 + ie[1] <= end ) {
+		if ( ie[0] == IEEE80211_IE_HT_CAPAB && ie[1] >= 26 && ( ie[2 + 3] & 0xff ) )
+			ht = 1;
+		if ( ie[0] == IEEE80211_IE_VENDOR && ie[1] >= 7 && ie[2] == 0x00 && ie[3] == 0x50 &&
+		     ie[4] == 0xf2 && ie[5] == 2 && ie[6] == 0 )
+			wmm = 1;
+		ie += 2 + ie[1];
+	}
+	return ht && wmm;
 }
 
 static void air ( struct sim *s, struct io_buffer *iob ) {
@@ -158,8 +215,7 @@ static void send_key ( struct sim *s, struct bss *b, const u8 *sta, u16 info, co
 	size_t elen = 4 + sizeof ( *k ) + klen;
 	u8 mic[20];
 
-	r = frame ( IEEE80211_TYPE_DATA | IEEE80211_STYPE_DATA | IEEE80211_FC_FROMDS,
-		    sta, b->bssid, b->bssid, 8 + elen );
+	r = dframe ( b, IEEE80211_FC_FROMDS, sta, b->bssid, 8 + elen, 7 );
 	if ( ! r )
 		return;
 	memcpy ( iob_put ( r, 8 ), snap_eapol, 8 );
@@ -275,6 +331,19 @@ static void wpa_rx ( struct sim *s, struct bss *b, const u8 *sta, u8 *e, size_t 
 			b->group->init ( b->group, b->gtk, 16, rsc );
 		}
 		b->state = 4;
+		if ( b->sta_qos ) {
+			/* as 802.11n access points do: offer aggregation on TID 0 */
+			struct io_buffer *r = frame ( IEEE80211_TYPE_MGMT | IEEE80211_STYPE_ACTION, sta, b->bssid, b->bssid, 16 );
+			if ( r ) {
+				u8 *a = iob_put ( r, 9 );
+				a[0] = IEEE80211_ACTION_CAT_BA; a[1] = IEEE80211_ACTION_ADDBA_REQ; a[2] = 0x2a;
+				a[3] = 0x02; a[4] = 0x10;	/* immediate, TID 0, 64 frames */
+				a[5] = a[6] = 0;		/* no timeout */
+				a[7] = 0x10; a[8] = 0;		/* starting sequence number */
+				LOG ( "\"%s\": block ack request out (TID 0, 64 frames)\n", b->ssid );
+				air ( s, r );
+			}
+		}
 	}
 }
 
@@ -315,6 +384,13 @@ static int sim_transmit ( struct net80211_device *dev, struct io_buffer *iob ) {
 			if ( bsses[i].channel == s->channel )
 				beacon_or_probe ( s, &bsses[i], IEEE80211_STYPE_PROBE_RESP, hdr->addr2 );
 		break;
+	case IEEE80211_TYPE_MGMT | IEEE80211_STYPE_ACTION: {
+		const u8 *a = hdr->data;
+		if ( iob_len ( iob ) >= IEEE80211_TYP_FRAME_HEADER_LEN + 9 && a[0] == IEEE80211_ACTION_CAT_BA &&
+		     a[1] == IEEE80211_ACTION_ADDBA_RESP )
+			LOG ( "block ack answer: token %02x, status %d, TID %d, %d frames%s\n", a[2], a[3] | ( a[4] << 8 ),
+			      ( a[5] >> 2 ) & 15, ( a[5] | ( a[6] << 8 ) ) >> 6, ( a[5] & 1 ) ? ", A-MSDU (unasked)" : "" );
+		break; }
 	case IEEE80211_TYPE_MGMT | IEEE80211_STYPE_AUTH: {
 		struct ieee80211_auth *a;
 		if ( ! ( b = bss_of ( hdr->addr1 ) ) || b->channel != s->channel )
@@ -330,7 +406,13 @@ static int sim_transmit ( struct net80211_device *dev, struct io_buffer *iob ) {
 		u16 *f;
 		if ( ! ( b = bss_of ( hdr->addr1 ) ) || b->channel != s->channel )
 			break;
-		LOG ( "\"%s\": association request\n", b->ssid );
+		{
+			const u8 *ies = ( const u8 * ) hdr->data + 4;	/* (capability, listen interval) */
+			b->sta_qos = b->ht && asks_qos ( ies, iob->tail );
+		}
+		LOG ( "\"%s\": association request%s\n", b->ssid,
+		      b->sta_qos ? " (802.11n and WMM: QoS data frames from now on)" :
+		      b->ht ? " (no 802.11n: plain data frames)" : "" );
 		if ( ( r = frame ( IEEE80211_TYPE_MGMT | IEEE80211_STYPE_ASSOC_RESP, hdr->addr2, b->bssid, b->bssid, 64 ) ) ) {
 			f = iob_put ( r, 6 );
 			f[0] = cpu_to_le16 ( capab ( b ) );
@@ -342,6 +424,7 @@ static int sim_transmit ( struct net80211_device *dev, struct io_buffer *iob ) {
 		if ( b->passphrase )
 			wpa_msg1 ( s, b, hdr->addr2 );
 		break; }
+	case IEEE80211_TYPE_DATA | IEEE80211_STYPE_QOS_DATA:
 	case IEEE80211_TYPE_DATA | IEEE80211_STYPE_DATA: {
 		/* ToDS: addr1 the access point, addr3 where it's going; the
 		   body is LLC/SNAP then the payload */
@@ -350,6 +433,15 @@ static int sim_transmit ( struct net80211_device *dev, struct io_buffer *iob ) {
 		u16 proto;
 		if ( ! ( b = bss_of ( hdr->addr1 ) ) || b->channel != s->channel )
 			break;
+		if ( fc & IEEE80211_STYPE_QOS ) {
+			b->qos_in++;
+			if ( ! b->sta_qos )
+				LOG ( "\"%s\": a QoS data frame, never agreed to\n", b->ssid );
+		} else {
+			b->plain_in++;
+			if ( b->sta_qos && b->plain_in == 1 )
+				LOG ( "\"%s\": a plain data frame from a QoS station\n", b->ssid );
+		}
 		if ( fc & IEEE80211_FC_PROTECTED ) {
 			if ( ! b->pairwise ) {
 				LOG ( "\"%s\": encrypted frame before the keys\n", b->ssid );
@@ -363,8 +455,8 @@ static int sim_transmit ( struct net80211_device *dev, struct io_buffer *iob ) {
 			b->decrypted++;
 			hdr = plain->data;
 		}
-		body = hdr->data;
-		len = ( plain ? iob_len ( plain ) : iob_len ( iob ) ) - IEEE80211_TYP_FRAME_HEADER_LEN;
+		body = ( u8 * ) hdr + data_hdrlen ( hdr );
+		len = ( plain ? iob_len ( plain ) : iob_len ( iob ) ) - data_hdrlen ( hdr );
 		if ( len < 8 )
 			break;
 		memcpy ( &proto, body + 6, 2 );
@@ -373,29 +465,58 @@ static int sim_transmit ( struct net80211_device *dev, struct io_buffer *iob ) {
 				wpa_rx ( s, b, hdr->addr2, body + 8, len - 8 );
 			break;
 		}
-		LOG ( "\"%s\": data to %02x:..:%02x, type %04x, %u bytes%s\n", b->ssid, hdr->addr3[0], hdr->addr3[5],
-		      ntohs ( proto ), ( unsigned ) len - 8, plain ? " (was encrypted)" : "" );
+		LOG ( "\"%s\": data to %02x:..:%02x, type %04x, %u bytes%s%s\n", b->ssid, hdr->addr3[0], hdr->addr3[5],
+		      ntohs ( proto ), ( unsigned ) len - 8, plain ? " (was encrypted)" : "",
+		      ( fc & IEEE80211_STYPE_QOS ) ? " (QoS)" : "" );
 		if ( proto != htons ( 0x88B5 ) || memcmp ( hdr->addr3, bcast, ETH_ALEN ) != 0 )
 			break;
 		/* echo it back from the peer, as unicast (FromDS), encrypted if we're secure */
-		if ( ( r = frame ( IEEE80211_TYPE_DATA | IEEE80211_STYPE_DATA | IEEE80211_FC_FROMDS,
-				   hdr->addr2, b->bssid, sim_peer, len + 16 ) ) ) {
+		if ( ( r = dframe ( b, IEEE80211_FC_FROMDS, hdr->addr2, sim_peer, len + 16, 0 ) ) ) {
 			u8 *p = iob_put ( r, len );
 			memcpy ( p, body, len );
 			if ( len >= 12 )
 				memcpy ( p + 8, "pong", 4 );
-			if ( b->pairwise ) {
+			if ( b->pairwise && b->sta_qos ) {
+				/* two copies, the second (higher packet number, on
+				   TID 5) on the air first, as aggregation and
+				   priorities reorder them: both must arrive. Then the
+				   first again under a new sequence number (its MIC
+				   still good): a replay, which must not. */
+				struct io_buffer *r2 = dframe ( b, IEEE80211_FC_FROMDS, hdr->addr2, sim_peer, len + 16, 5 );
+				struct io_buffer *e1 = b->pairwise->encrypt ( b->pairwise, r ), *e2 = NULL, *e3;
+				if ( r2 ) {
+					memcpy ( iob_put ( r2, len ), p, len );
+					e2 = b->pairwise->encrypt ( b->pairwise, r2 );
+					free_iob ( r2 );
+				}
+				free_iob ( r );
+				r = NULL;
+				if ( e2 )
+					air ( s, e2 );
+				if ( e1 && ( e3 = alloc_iob ( iob_len ( e1 ) + 32 ) ) ) {
+					struct ieee80211_frame *h3;
+					iob_reserve ( e3, 16 );
+					memcpy ( iob_put ( e3, iob_len ( e1 ) ), e1->data, iob_len ( e1 ) );
+					h3 = e3->data;
+					h3->seq = cpu_to_le16 ( IEEE80211_MAKESEQ ( ++sim_seq, 0 ) );
+					air ( s, e1 );
+					air ( s, e3 );
+				} else if ( e1 ) {
+					air ( s, e1 );
+				}
+				b->reordered++;
+			} else if ( b->pairwise ) {
 				struct io_buffer *e = b->pairwise->encrypt ( b->pairwise, r );
 				free_iob ( r );
 				r = e;
 			}
-			air ( s, r );
+			if ( r )
+				air ( s, r );
 			b->echoed++;
 		}
 		/* and as a broadcast from the peer too (group key, as IPv6
 		   router advertisements, ARP requests and the like come) */
-		if ( ( r = frame ( IEEE80211_TYPE_DATA | IEEE80211_STYPE_DATA | IEEE80211_FC_FROMDS,
-				   bcast, b->bssid, sim_peer, len + 16 ) ) ) {
+		if ( ( r = dframe ( b, IEEE80211_FC_FROMDS, bcast, sim_peer, len + 16, 0 ) ) ) {
 			u8 *p = iob_put ( r, len );
 			memcpy ( p, body, len );
 			if ( len >= 12 )
@@ -437,6 +558,45 @@ static struct net80211_device_operations sim_ops = {
 	.poll = sim_poll, .irq = sim_irq, .config = sim_config,
 };
 
+/* CCMP vectors made by Python's cryptography (AES-CCM) with the AAD and
+   nonce built from IEEE 802.11-2016 12.5.3, apart from iPXE: a plain data
+   frame (PN 1) and a QoS one on TID 5 (PN 2), both with Retry set and the
+   QoS one with EOSP set, which the AAD masks */
+static const u8 ccmpv_key[16] = {0x40,0x41,0x42,0x43,0x44,0x45,0x46,0x47,0x48,0x49,0x4a,0x4b,0x4c,0x4d,0x4e,0x4f};
+static const u8 ccmpv_plain[25] = {0xaa,0xaa,0x03,0x00,0x00,0x00,0x88,0xb5,0x76,0x6d,0x64,0x6f,0x73,0x20,0x43,0x43,0x4d,0x50,0x20,0x76,0x65,0x63,0x74,0x6f,0x72};
+static const u8 ccmpv_hdr1[24] = {0x08,0x49,0x00,0x00,0x02,0x00,0x00,0x00,0x00,0x02,0x02,0x56,0x4d,0x57,0x49,0x46,0xff,0xff,0xff,0xff,0xff,0xff,0x30,0x12};
+static const u8 ccmpv_enc1[65] = {0x08,0x49,0x00,0x00,0x02,0x00,0x00,0x00,0x00,0x02,0x02,0x56,0x4d,0x57,0x49,0x46,0xff,0xff,0xff,0xff,0xff,0xff,0x30,0x12,0x01,0x00,0x00,0x20,0x00,0x00,0x00,0x00,0x37,0x35,0x0c,0xec,0x25,0xdc,0xa7,0xbe,0x81,0x08,0x0f,0xc3,0xb8,0xb1,0x63,0x1f,0xae,0x8f,0x16,0x77,0x62,0x9e,0x2f,0xd4,0x97,0x02,0xfc,0x77,0x36,0x2c,0x8a,0x57,0x9a};
+static const u8 ccmpv_hdr2[26] = {0x88,0x49,0x00,0x00,0x02,0x00,0x00,0x00,0x00,0x02,0x02,0x56,0x4d,0x57,0x49,0x46,0xff,0xff,0xff,0xff,0xff,0xff,0x40,0x12,0x15,0x00};
+static const u8 ccmpv_enc2[67] = {0x88,0x49,0x00,0x00,0x02,0x00,0x00,0x00,0x00,0x02,0x02,0x56,0x4d,0x57,0x49,0x46,0xff,0xff,0xff,0xff,0xff,0xff,0x40,0x12,0x15,0x00,0x02,0x00,0x00,0x20,0x00,0x00,0x00,0x00,0x54,0xc5,0xe3,0x53,0x16,0xdf,0x79,0x16,0xb4,0x83,0x67,0x39,0x45,0xda,0xea,0x9e,0x43,0xeb,0x63,0xb8,0xc1,0xd0,0xcb,0xbf,0xe8,0x47,0xa7,0xad,0x11,0x9b,0x90,0x5d,0xa1};
+
+static int ccmp_check ( struct net80211_crypto *c, const u8 *hdr, size_t hl, const u8 *want, size_t wl ) {
+	struct io_buffer *iob = alloc_iob ( 128 ), *e;
+	int ok;
+	if ( ! iob )
+		return 0;
+	memcpy ( iob_put ( iob, hl ), hdr, hl );
+	memcpy ( iob_put ( iob, sizeof ( ccmpv_plain ) ), ccmpv_plain, sizeof ( ccmpv_plain ) );
+	e = c->encrypt ( c, iob );
+	ok = e && iob_len ( e ) == wl && memcmp ( e->data, want, wl ) == 0;
+	free_iob ( iob );
+	free_iob ( e );
+	return ok;
+}
+
+static int ccmp_open ( struct net80211_crypto *c, const u8 *enc, size_t el, size_t hl ) {
+	struct io_buffer *iob = alloc_iob ( 128 ), *d;
+	int ok;
+	if ( ! iob )
+		return 0;
+	memcpy ( iob_put ( iob, el ), enc, el );
+	d = c->decrypt ( c, iob );
+	ok = d && iob_len ( d ) == hl + sizeof ( ccmpv_plain ) &&
+	     memcmp ( ( u8 * ) d->data + hl, ccmpv_plain, sizeof ( ccmpv_plain ) ) == 0;
+	free_iob ( iob );
+	free_iob ( d );
+	return ok;
+}
+
 /* the 802.11i test vectors (IEEE 802.11-2016 J.3, J.4) for iPXE's PRF and PBKDF2 */
 static void self_test ( void ) {
 	static const u8 psk_want[32] = {
@@ -453,6 +613,31 @@ static void self_test ( void ) {
 	memset ( key, 0x0b, 20 );
 	prf_sha1 ( key, 20, "prefix", "Hi There", 8, out, 64 );
 	LOG ( "PRF-512 (802.11i vector): %s\n", memcmp ( out, prf_want, 16 ) ? "WRONG" : "ok" );
+	{
+		struct net80211_crypto *tx = zalloc ( 2 * ( sizeof ( *tx ) + ccmp_crypto.priv_len ) ), *rx;
+		if ( tx ) {
+			rx = ( void * ) ( ( u8 * ) ( tx + 1 ) + ccmp_crypto.priv_len );
+			memcpy ( tx, &ccmp_crypto, sizeof ( *tx ) );
+			memcpy ( rx, &ccmp_crypto, sizeof ( *rx ) );
+			tx->priv = tx + 1;
+			rx->priv = rx + 1;
+			tx->init ( tx, ccmpv_key, 16, NULL );
+			rx->init ( rx, ccmpv_key, 16, NULL );
+			LOG ( "CCMP plain frame (vector): %s\n",
+			      ccmp_check ( tx, ccmpv_hdr1, sizeof ( ccmpv_hdr1 ), ccmpv_enc1, sizeof ( ccmpv_enc1 ) ) ? "ok" : "WRONG" );
+			LOG ( "CCMP QoS frame, TID 5 (vector): %s\n",
+			      ccmp_check ( tx, ccmpv_hdr2, sizeof ( ccmpv_hdr2 ), ccmpv_enc2, sizeof ( ccmpv_enc2 ) ) ? "ok" : "WRONG" );
+			/* PN 2 then 1 (reordered: both), then 1 again (a replay: refused) */
+			{
+				int d2 = ccmp_open ( rx, ccmpv_enc2, sizeof ( ccmpv_enc2 ), 26 );
+				int d1 = ccmp_open ( rx, ccmpv_enc1, sizeof ( ccmpv_enc1 ), 24 );
+				int d1again = ccmp_open ( rx, ccmpv_enc1, sizeof ( ccmpv_enc1 ), 24 );
+				LOG ( "CCMP decrypt PN 2, PN 1, PN 1 again: %s, %s, %s\n", d2 ? "ok" : "WRONG",
+				      d1 ? "ok" : "WRONG", d1again ? "WRONG (taken)" : "refused, ok" );
+			}
+			free ( tx );
+		}
+	}
 }
 
 static int sim_probe ( struct pci_device *pci ) {
@@ -474,6 +659,7 @@ static int sim_probe ( struct pci_device *pci ) {
 	pci->priv = dev;
 	memcpy ( s->hw.hwaddr, sim_sta, ETH_ALEN );
 	s->hw.modes = NET80211_MODE_B | NET80211_MODE_G;
+	s->hw.flags = NET80211_HW_HT;
 	s->hw.bands = NET80211_BAND_BIT_2GHZ;
 	s->hw.signal_type = NET80211_SIGNAL_DBM;
 	s->hw.signal_max = 0;

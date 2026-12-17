@@ -120,8 +120,12 @@ void ath_descdma_cleanup(struct ath_softc *sc, struct ath_descdma *dd,
 /* RX / TX */
 /***********/
 
-#define ATH_RXBUF               64	/* vmdos: 16 (iPXE); EDMA needs them in both queues */
-#define ATH_TXBUF               16
+#define ATH_RXBUF               160	/* vmdos: 16 (iPXE); EDMA needs them in both queues, and an
+					   A-MPDU (up to 64 frames) must fit in the low-priority one */
+#define ATH_TXBUF               128	/* vmdos: 16 (iPXE): a burst of TCP ACKs (one per frame of an
+					   aggregate) ran out of them, and the last, lost, stalled TCP */
+/* vmdos: why the chip was reset (VMMOD ath9k) */
+extern unsigned long vmd_reset_bbhang, vmd_reset_fatal, vmd_reset_txhang;
 #define ATH_TXBUF_RESERVE       5
 #define ATH_MAX_QDEPTH          (ATH_TXBUF / 4 - ATH_TXBUF_RESERVE)
 #define ATH_TXMAXTRY            13
@@ -214,6 +218,7 @@ struct ath_frame_info {
 struct ath_buf_state {
 	u8 bf_type;
 	u8 bfs_paprd;
+	u8 vmd_ht;		/* vmdos: sent at HT rates (rate control counts it) */
 	unsigned long bfs_paprd_timestamp;
 };
 
@@ -480,6 +485,7 @@ struct ath_softc {
 	struct net80211_hw_info *hwinfo;
 	struct ath9k_legacy_rate rates[NET80211_MAX_RATES];
 	int hw_rix;
+	int vmd_rx_cont;	/* vmdos: the next RX buffer continues a dropped frame */
 
 	struct ath9k_hw_cal_data caldata;
 	int last_rssi;

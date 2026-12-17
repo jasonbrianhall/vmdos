@@ -299,8 +299,10 @@ void ath_hw_check(struct ath_softc *sc)
 	DBG("ath9k: Possible baseband hang, "
 		"busy=%d (try %d)\n", busy, sc->hw_busy_count + 1);
 	if (busy >= 99) {
-		if (++sc->hw_busy_count >= 3)
+		if (++sc->hw_busy_count >= 3) {
+			vmd_reset_bbhang++;	/* vmdos */
 			ath_reset(sc, 1);
+		}
 	} else if (busy >= 0)
 		sc->hw_busy_count = 0;
 
@@ -339,6 +341,8 @@ void ath_hw_pll_work(struct ath_softc *sc)
 }
 
 
+static u32 vmd_reset_status;		/* vmdos: the causes behind the last fatal reset */
+
 void ath9k_tasklet(struct ath_softc *sc)
 {
 	struct ath_hw *ah = sc->sc_ah;
@@ -348,6 +352,8 @@ void ath9k_tasklet(struct ath_softc *sc)
 
 	if ((status & ATH9K_INT_FATAL) ||
 	    (status & ATH9K_INT_BB_WATCHDOG)) {
+		vmd_reset_fatal++;		/* vmdos */
+		vmd_reset_status = status;
 		ath_reset(sc, 1);
 		return;
 	}
@@ -377,10 +383,12 @@ void ath9k_tasklet(struct ath_softc *sc)
 
 /* vmdos: counters and state for VMMOD ath9k */
 static unsigned long vmd_isr, vmd_tx, vmd_isr_none, vmd_resets, vmd_tx_full;
+unsigned long vmd_reset_bbhang, vmd_reset_fatal, vmd_reset_txhang;
 static u32 vmd_raw_bits, vmd_bits;
 extern unsigned long vmd_rx_frames, vmd_rx_ok, vmd_rx_crc, vmd_rx_phy, vmd_rx_other;
 extern unsigned long vmd_tx_ok, vmd_tx_err;
-
+extern unsigned vmd_mcs_top, vmd_rx_mcs;
+extern unsigned long vmd_ht_tx, vmd_ht_series[4], vmd_ht_failed, vmd_rx_ht, vmd_rx_big;
 int vmd_ath9k_status(struct net80211_device *dev, char *buf, unsigned len)
 {
 	struct ath_softc *sc = dev->priv;
@@ -414,12 +422,21 @@ int vmd_ath9k_status(struct net80211_device *dev, char *buf, unsigned len)
 			      " frames refused for want of one %lu",
 			      nfree, ATH_TXBUF, txq ? txq->axq_depth : -1, nwait, vmd_tx_full);
 	}
+	n += snprintf(buf + n, len - n, "\r\n  chip 802.11n: %s (EEPROM op flags %02x); HT sent %lu, MCS now %u,"
+		      " done at series 0/1/2/legacy %lu/%lu/%lu/%lu, failed %lu; HT received %lu (last MCS %u);"
+		      " oversize dropped %lu",
+		      (ah->caps.hw_caps & ATH9K_HW_CAP_HT) ? "yes" : "no",
+		      ah->eep_ops->get_eeprom(ah, EEP_OP_MODE) & 0xff,
+		      vmd_ht_tx, vmd_mcs_top, vmd_ht_series[0], vmd_ht_series[1], vmd_ht_series[2],
+		      vmd_ht_series[3], vmd_ht_failed, vmd_rx_ht, vmd_rx_mcs, vmd_rx_big);
 	n += snprintf(buf + n, len - n, "\r\n  interrupts %lu, sent %lu; received %lu: %lu good,"
 		      " %lu bad CRC, %lu PHY errors, %lu other",
 		      vmd_isr, vmd_tx, vmd_rx_frames, vmd_rx_ok, vmd_rx_crc,
 		      vmd_rx_phy, vmd_rx_other);
-	n += snprintf(buf + n, len - n, "\r\n  causes seen %08x (asked for %08x: %08x), none %lu, resets %lu",
-		      vmd_raw_bits, ah->imask, vmd_bits, vmd_isr_none, vmd_resets);
+	n += snprintf(buf + n, len - n, "\r\n  causes seen %08x (asked for %08x: %08x), none %lu, resets %lu"
+		      " (baseband hang %lu, fatal/watchdog %lu [%08x], tx hang %lu)",
+		      vmd_raw_bits, ah->imask, vmd_bits, vmd_isr_none, vmd_resets,
+		      vmd_reset_bbhang, vmd_reset_fatal, vmd_reset_status, vmd_reset_txhang);
 	n += snprintf(buf + n, len - n, "\r\n  regs: CR %08x ISR %08x IMR %08x sync %08x async %08x",
 		      REG_READ(ah, AR_CR), REG_READ(ah, AR_ISR), REG_READ(ah, AR_IMR),
 		      REG_READ(ah, AR_INTR_SYNC_CAUSE), REG_READ(ah, AR_INTR_ASYNC_CAUSE));
@@ -838,7 +855,10 @@ static int ath9k_config(struct net80211_device *dev, int changed)
 
 		ath9k_cmn_update_ichannel(&sc->sc_ah->channels[pos],
 					  curchan);
-
+		if ((sc->sc_ah->caps.hw_caps & ATH9K_HW_CAP_HT) && dev->ht_allow)	/* vmdos */
+			sc->sc_ah->channels[pos].chanmode =
+				(curchan->band == NET80211_BAND_2GHZ) ?
+				CHANNEL_G_HT20 : CHANNEL_A_HT20;
 		/* update survey stats for the old channel before switching */
 		ath_update_survey_stats(sc);
 
