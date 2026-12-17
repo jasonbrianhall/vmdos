@@ -171,8 +171,10 @@ static int net80211_send_disassoc ( struct net80211_device *dev, int reason,
 				    int deauth );
 static void net80211_handle_mgmt ( struct net80211_device *dev,
 				   struct io_buffer *iob, int signal );
+static union ieee80211_ie * net80211_marshal_ht ( union ieee80211_ie *ie );
+static int net80211_handle_ba ( struct net80211_device *dev,
+				struct io_buffer *iob );
 /** @} */
-
 /**
  * @defgroup net80211_frag 802.11 fragment handling functions
  * @{
@@ -486,12 +488,13 @@ static int net80211_ll_push ( struct net_device *netdev,
 			      const void *ll_source, uint16_t net_proto )
 {
 	struct net80211_device *dev = netdev->priv;
+	/* vmdos: a QoS data frame (TID 0) when the access point does QoS */
+	int qos = dev->qos;
+	int hlen = IEEE80211_TYP_FRAME_HEADER_LEN +
+		   ( qos ? IEEE80211_QOS_CTL_LEN : 0 );
 	struct ieee80211_frame *hdr = iob_push ( iobuf,
-						 IEEE80211_LLC_HEADER_LEN +
-						 IEEE80211_TYP_FRAME_HEADER_LEN );
-	struct ieee80211_llc_snap_header *lhdr =
-		( void * ) hdr + IEEE80211_TYP_FRAME_HEADER_LEN;
-
+						 IEEE80211_LLC_HEADER_LEN + hlen );
+	struct ieee80211_llc_snap_header *lhdr = ( void * ) hdr + hlen;
 	/* We can't send data packets if we're not associated. */
 	if ( ! ( dev->state & NET80211_ASSOCIATED ) ) {
 		if ( dev->assoc_rc )
@@ -500,8 +503,10 @@ static int net80211_ll_push ( struct net_device *netdev,
 	}
 
 	hdr->fc = IEEE80211_THIS_VERSION | IEEE80211_TYPE_DATA |
-	    IEEE80211_STYPE_DATA | IEEE80211_FC_TODS;
-
+	    IEEE80211_STYPE_DATA | IEEE80211_FC_TODS |
+	    ( qos ? IEEE80211_STYPE_QOS_DATA : 0 );
+	if ( qos )
+		memset ( hdr->data, 0, IEEE80211_QOS_CTL_LEN );	/* TID 0, normal ack */
 	/* We don't send fragmented frames, so duration is the time
 	   for an SIFS + 10-byte ACK. */
 	hdr->duration = net80211_duration ( dev, 10, dev->rates[dev->rate] );
@@ -1115,6 +1120,28 @@ static int net80211_process_ie ( struct net80211_device *dev,
 			net80211_filter_hw_channels ( dev );
 			break;
 
+		case IEEE80211_IE_HT_CAPAB:		/* vmdos: 802.11n */
+			if ( ie->len >= 26 ) {
+				const u8 *d = ( const u8 * ) ie + 2;
+				dev->ap_ht = 1;
+				dev->ap_ht_info = d[0] | ( d[1] << 8 );
+				dev->ap_mcs = d[3];
+			}
+			break;
+
+		case IEEE80211_IE_HT_OPER:		/* vmdos */
+			if ( ie->len >= 22 )
+				dev->ap_ht_protect = ( ( const u8 * ) ie )[2 + 2] & 3;
+			break;
+
+		case IEEE80211_IE_VENDOR: {		/* vmdos: WMM parameters */
+			const u8 *d = ( const u8 * ) ie + 2;
+			if ( ie->len >= 7 && d[0] == 0x00 && d[1] == 0x50 &&
+			     d[2] == 0xf2 && d[3] == 2 && d[4] == 1 )
+				dev->ap_qos = 1;
+			break;
+		}
+
 		case IEEE80211_IE_ERP_INFO:
 			dev->phy_flags &= ~( NET80211_PHY_USE_PROTECTION |
 					     NET80211_PHY_USE_SHORT_PREAMBLE );
@@ -1204,7 +1231,6 @@ net80211_marshal_request_info ( struct net80211_device *dev,
 				union ieee80211_ie *ie )
 {
 	int i;
-
 	ie->id = IEEE80211_IE_SSID;
 	ie->len = strlen ( dev->essid );
 	memcpy ( ie->ssid, dev->essid, ie->len );
@@ -2121,6 +2147,10 @@ int net80211_prepare_assoc ( struct net80211_device *dev,
 	free ( dev->rsn_ie );
 	dev->rsn_ie = NULL;
 
+	dev->qos = dev->ht = 0;			/* vmdos: until the reply says */
+	dev->ap_qos = dev->ap_ht = dev->ap_mcs = dev->ap_ht_protect = 0;
+	dev->ap_ht_info = 0;
+
 	dev->last_beacon_timestamp = beacon->timestamp;
 	dev->tx_beacon_interval = 1024 * beacon->beacon_interval;
 
@@ -2288,12 +2318,11 @@ static void net80211_handle_auth ( struct net80211_device *dev,
 int net80211_send_assoc ( struct net80211_device *dev,
 			  struct net80211_wlan *wlan )
 {
-	struct io_buffer *iob = alloc_iob ( 128 );
+	struct io_buffer *iob = alloc_iob ( 256 );	/* vmdos: was 128 (HT and WMM) */
 	struct ieee80211_assoc_req *assoc;
 	union ieee80211_ie *ie;
 
 	net80211_set_state ( dev, 0, NET80211_WAITING, 0 );
-
 	iob_reserve ( iob, IEEE80211_TYP_FRAME_HEADER_LEN );
 	assoc = iob->data;
 
@@ -2308,6 +2337,10 @@ int net80211_send_assoc ( struct net80211_device *dev,
 	assoc->listen_interval = 1;
 
 	ie = net80211_marshal_request_info ( dev, assoc->info_element );
+	/* vmdos: 802.11n needs CCMP (or nothing): never with TKIP or WEP */
+	if ( dev->ht_allow && ( wlan->crypto == NET80211_CRYPT_NONE ||
+				wlan->crypto == NET80211_CRYPT_CCMP ) )
+		ie = net80211_marshal_ht ( ie );
 
 	DBGP ( "802.11 %p about to send association request:\n", dev );
 	DBGP_HD ( iob->data, ( void * ) ie - iob->data );
@@ -2332,8 +2365,8 @@ static void net80211_handle_assoc_reply ( struct net80211_device *dev,
 		( struct ieee80211_assoc_resp * ) hdr->data;
 
 	net80211_process_capab ( dev, assoc->capability );
+	dev->ap_qos = dev->ap_ht = 0;		/* vmdos: the reply's say */
 	net80211_process_ie ( dev, assoc->info_element, iob->tail );
-
 	if ( assoc->status != IEEE80211_STATUS_SUCCESS ) {
 		DBGC ( dev, "802.11 %p association failed: status %d\n",
 		       dev, assoc->status );
@@ -2346,6 +2379,11 @@ static void net80211_handle_assoc_reply ( struct net80211_device *dev,
 	memcpy ( dev->bssid, hdr->addr3, ETH_ALEN );
 	dev->aid = assoc->aid;
 
+	/* vmdos: QoS and HT if we asked (see net80211_send_assoc) and it said yes */
+	dev->qos = dev->ht_allow && dev->ap_qos && dev->associating &&
+		   ( dev->associating->crypto == NET80211_CRYPT_NONE ||
+		     dev->associating->crypto == NET80211_CRYPT_CCMP );
+	dev->ht = dev->qos && dev->ap_ht && dev->ap_mcs;
 	net80211_set_state ( dev, NET80211_WAITING, NET80211_ASSOCIATED,
 			     IEEE80211_STATUS_SUCCESS );
 }
@@ -2436,6 +2474,96 @@ static void net80211_update_link_quality ( struct net80211_device *dev,
  * @v iob	I/O buffer
  * @v signal	Signal strength of received frame
  */
+/**
+ * vmdos: add our 802.11n and WMM elements to an association request
+ *
+ * HT Capabilities: 20 MHz only, SM power save off, short guard interval
+ * at 20 MHz, A-MPDU up to 64 KB with 8 us spacing, MCS 0-7 (one stream);
+ * then a WMM information element (QoS info 0: no U-APSD).
+ */
+static union ieee80211_ie * net80211_marshal_ht ( union ieee80211_ie *ie )
+{
+	u8 *p = ( u8 * ) ie;
+
+	p[0] = IEEE80211_IE_HT_CAPAB;
+	p[1] = 26;
+	memset ( p + 2, 0, 26 );
+	p[2] = 0x0c | IEEE80211_HT_CAP_SGI20;	/* info: SM PS disabled, SGI 20 */
+	p[4] = 0x03 | ( 6 << 2 );		/* A-MPDU: 64 KB, 8 us */
+	p[5] = 0xff;				/* MCS 0-7 */
+	p[5 + 12] = 0x01;			/* TX MCS set defined (= RX) */
+	p += 2 + 26;
+
+	p[0] = IEEE80211_IE_VENDOR;
+	p[1] = 7;
+	p[2] = 0x00; p[3] = 0x50; p[4] = 0xf2;	/* Microsoft OUI */
+	p[5] = 2; p[6] = 0; p[7] = 1;		/* WMM, information, version 1 */
+	p[8] = 0;				/* QoS info */
+	p += 2 + 7;
+
+	return ( union ieee80211_ie * ) p;
+}
+
+/**
+ * vmdos: answer the access point's block ack (A-MPDU) requests
+ *
+ * @ret handled	The frame was a block ack action (the caller frees it)
+ *
+ * Accepted, the access point sends aggregates: the hardware answers them
+ * with block acks itself and hands us each frame. Frames retried within
+ * an aggregate can come out of order; nothing here reorders them (CCMP's
+ * replay check allows it, TCP copes). DELBA and the rest: nothing to do.
+ */
+static int net80211_handle_ba ( struct net80211_device *dev,
+				struct io_buffer *iob )
+{
+	struct ieee80211_frame *hdr = iob->data;
+	const u8 *a = hdr->data;
+	size_t len = iob_len ( iob ) - IEEE80211_TYP_FRAME_HEADER_LEN;
+	struct io_buffer *r;
+	u16 param, bufsz;
+	u8 *p;
+	int ok;
+
+	if ( iob_len ( iob ) < IEEE80211_TYP_FRAME_HEADER_LEN + 2 ||
+	     a[0] != IEEE80211_ACTION_CAT_BA )
+		return 0;
+	if ( a[1] != IEEE80211_ACTION_ADDBA_REQ || len < 9 ||
+	     ! ( dev->state & NET80211_ASSOCIATED ) ||
+	     memcmp ( hdr->addr2, dev->bssid, ETH_ALEN ) != 0 )
+		return 1;
+
+	ok = dev->qos && dev->ba_allow;
+	param = a[3] | ( a[4] << 8 );		/* A-MSDU, policy, TID, buffer size */
+	bufsz = param >> 6;
+	if ( bufsz == 0 || bufsz > 64 )
+		bufsz = 64;
+	param = ( param & 0x003c ) | 0x0002 | ( bufsz << 6 );	/* immediate, no A-MSDU */
+
+	r = alloc_iob ( 64 );
+	if ( ! r )
+		return 1;
+	iob_reserve ( r, IEEE80211_TYP_FRAME_HEADER_LEN );
+	p = iob_put ( r, 9 );
+	p[0] = IEEE80211_ACTION_CAT_BA;
+	p[1] = IEEE80211_ACTION_ADDBA_RESP;
+	p[2] = a[2];				/* dialog token */
+	p[3] = ok ? IEEE80211_STATUS_SUCCESS : IEEE80211_STATUS_REQUEST_DECLINED;
+	p[4] = 0;
+	p[5] = param & 0xff;
+	p[6] = param >> 8;
+	p[7] = a[5];				/* timeout, as asked */
+	p[8] = a[6];
+	if ( ok )
+		dev->ba_accepted++;
+	else
+		dev->ba_refused++;
+	DBGC ( dev, "802.11 %p block ack for TID %d %s\n", dev,
+	       ( param >> 2 ) & 15, ok ? "accepted" : "refused" );
+	net80211_tx_mgmt ( dev, IEEE80211_STYPE_ACTION, dev->bssid, r );
+	return 1;
+}
+
 static void net80211_handle_mgmt ( struct net80211_device *dev,
 				   struct io_buffer *iob, int signal )
 {
@@ -2445,6 +2573,11 @@ static void net80211_handle_mgmt ( struct net80211_device *dev,
 	int keep = 0;
 	int is_deauth = ( stype == IEEE80211_STYPE_DEAUTH );
 
+	/* vmdos: block ack requests get an answer here */
+	if ( stype == IEEE80211_STYPE_ACTION && net80211_handle_ba ( dev, iob ) ) {
+		free_iob ( iob );
+		return;
+	}
 	if ( ( hdr->fc & IEEE80211_FC_TYPE ) != IEEE80211_TYPE_MGMT ) {
 		free_iob ( iob );
 		return;		/* only handle management frames */
@@ -2744,6 +2877,30 @@ void net80211_rx ( struct net80211_device *dev, struct io_buffer *iob,
 	}
 
 	dev->last_signal = signal;
+
+	/* vmdos: a QoS data frame becomes a plain one (its QoS Control, and
+	   HT Control with the Order bit, dropped), for the code below */
+	if ( type == IEEE80211_TYPE_DATA && ( hdr->fc & IEEE80211_STYPE_QOS ) ) {
+		size_t extra = IEEE80211_QOS_CTL_LEN +
+			( ( hdr->fc & IEEE80211_FC_ORDER ) ? 4 : 0 );
+		u16 qc;
+
+		if ( ( hdr->fc & ( IEEE80211_FC_TODS | IEEE80211_FC_FROMDS ) ) ==
+		     ( IEEE80211_FC_TODS | IEEE80211_FC_FROMDS ) ||
+		     iob_len ( iob ) < IEEE80211_TYP_FRAME_HEADER_LEN + extra )
+			goto drop;		/* (4-address frames: not for us) */
+		qc = hdr->data[0] | ( hdr->data[1] << 8 );
+		if ( qc & IEEE80211_QOS_AMSDU ) {
+			dev->rx_amsdu++;	/* (never agreed to) */
+			goto drop;
+		}
+		dev->rx_qos++;
+		memmove ( iob->data + extra, iob->data,
+			  IEEE80211_TYP_FRAME_HEADER_LEN );
+		iob_pull ( iob, extra );
+		hdr = iob->data;
+		hdr->fc &= ~( IEEE80211_STYPE_QOS | IEEE80211_FC_ORDER );
+	}
 
 	/* Fragments go into the frag cache or get dropped. */
 	if ( IEEE80211_FRAG ( hdr->seq ) != 0

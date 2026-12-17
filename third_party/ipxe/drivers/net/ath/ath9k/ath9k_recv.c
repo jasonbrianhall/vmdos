@@ -491,6 +491,10 @@ static int ath9k_rx_accept(struct ath_common *common,
 	return 1;
 }
 
+/* vmdos: HT receive counters for VMMOD ath9k */
+unsigned long vmd_rx_ht, vmd_rx_big;
+unsigned vmd_rx_mcs;
+
 static int ath9k_process_rate(struct ath_common *common __unused,
 			      struct net80211_device *dev,
 			      struct ath_rx_status *rx_stats,
@@ -501,6 +505,13 @@ static int ath9k_process_rate(struct ath_common *common __unused,
 	int i = 0;
 
 	band = (dev->channels + sc->dev->channel)->band;
+
+	if (rx_stats->rs_rate & 0x80) {		/* vmdos: an HT (MCS) rate */
+		vmd_rx_ht++;
+		vmd_rx_mcs = rx_stats->rs_rate & 0x7f;
+		*rix = -1;
+		return 0;
+	}
 
 	for (i = 0; i < sc->hwinfo->nr_rates[band]; i++) {
 		if (sc->rates[i].hw_value == rx_stats->rs_rate) {
@@ -624,10 +635,42 @@ int ath_rx_tasklet(struct ath_softc *sc, int flush, int hp)
 		if (!requeue_iob)
 			goto requeue_drop_frag;
 
+		/* vmdos: a frame longer than the buffer (spread over several:
+		   rs_more) we don't put together: dropped, as is its rest */
+		if (rs.rs_more || sc->vmd_rx_cont ||
+		    rs.rs_datalen > common->rx_bufsize - ah->caps.rx_status_len) {
+			sc->vmd_rx_cont = rs.rs_more;
+			vmd_rx_big++;
+			free_iob(requeue_iob);
+			goto requeue_drop_frag;
+		}
+
 		iob_put(iob, rs.rs_datalen + ah->caps.rx_status_len);
 		if (ah->caps.rx_status_len)
 			iob_pull(iob, ah->caps.rx_status_len);
 
+		/* vmdos: the hardware pads a header whose length isn't a
+		   multiple of 4 (QoS data: 26) to one; take the padding out */
+		if (iob_len(iob) >= IEEE80211_TYP_FRAME_HEADER_LEN) {
+			struct ieee80211_frame *h = iob->data;
+			unsigned hl = 0, pad;
+			if ((h->fc & IEEE80211_FC_TYPE) == IEEE80211_TYPE_DATA) {
+				hl = IEEE80211_TYP_FRAME_HEADER_LEN;
+				if ((h->fc & (IEEE80211_FC_TODS | IEEE80211_FC_FROMDS)) ==
+				    (IEEE80211_FC_TODS | IEEE80211_FC_FROMDS))
+					hl += ETH_ALEN;
+				if (h->fc & IEEE80211_STYPE_QOS) {
+					hl += IEEE80211_QOS_CTL_LEN;
+					if (h->fc & IEEE80211_FC_ORDER)
+						hl += 4;
+				}
+			}
+			pad = hl & 3;
+			if (pad && iob_len(iob) >= hl + pad + FCS_LEN) {
+				memmove(iob->data + pad, iob->data, hl);
+				iob_pull(iob, pad);
+			}
+		}
 		/* We will now give hardware our shiny new allocated iob */
 		bf->bf_mpdu = requeue_iob;
 		bf->bf_buf_addr = virt_to_bus ( requeue_iob->data );
@@ -643,11 +686,12 @@ int ath_rx_tasklet(struct ath_softc *sc, int flush, int hp)
 			sc->rx.rxotherant = 0;
 		}
 
-		DBGIO("ath9k: rx %d bytes, signal %d, bitrate %d, hw_value %d\n", rs.rs_datalen,
-		                                rs.rs_rssi, sc->rates[rix].bitrate, rs.rs_rate);
+		DBGIO("ath9k: rx %d bytes, signal %d, hw_value %d\n", rs.rs_datalen,
+		                                rs.rs_rssi, rs.rs_rate);
 
+		/* (an HT rate isn't one of net80211's: 0, its rate control skips it) */
 		net80211_rx(dev, iob, rs.rs_rssi,
-				sc->rates[rix].bitrate);
+				rix >= 0 ? sc->rates[rix].bitrate : 0);
 
 requeue_drop_frag:
 		if (edma) {				/* vmdos: back into the FIFO */

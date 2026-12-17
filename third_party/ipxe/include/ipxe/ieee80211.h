@@ -221,7 +221,15 @@ FILE_LICENCE(GPL2_OR_LATER);
 /** Subtype value for data frames containing no data */
 #define  IEEE80211_STYPE_NODATA       0x0040
 
+/** vmdos: QoS data frame subtype bit: a 2-byte QoS Control field follows
+    the header (and with it set, the subtypes above are QoS ones) */
+#define  IEEE80211_STYPE_QOS          0x0080
+#define  IEEE80211_STYPE_QOS_DATA     0x0080
 
+/** vmdos: QoS Control: the TID, and "the body is an A-MSDU" */
+#define IEEE80211_QOS_TID	0x000F
+#define IEEE80211_QOS_AMSDU	0x0080
+#define IEEE80211_QOS_CTL_LEN	2
 /** 802.11 Frame Control field: To Data System flag
  *
  * This is set on data frames sent to an Access Point.
@@ -959,9 +967,14 @@ struct ieee80211_ie_vendor {
 /** Information element ID for Vendor Specific information element */
 #define IEEE80211_IE_VENDOR	221
 
-
-
-
+/** vmdos: 802.11n elements and the block ack action frames */
+#define IEEE80211_IE_HT_CAPAB	45
+#define IEEE80211_IE_HT_OPER	61
+#define IEEE80211_HT_CAP_SGI20	0x0020
+#define IEEE80211_ACTION_CAT_BA	3
+#define IEEE80211_ACTION_ADDBA_REQ	0
+#define IEEE80211_ACTION_ADDBA_RESP	1
+#define IEEE80211_ACTION_DELBA	2
 /** Any 802.11 information element
  *
  * This is formatted for ease of use, so IEs with complex structures
