@@ -1,0 +1,40 @@
+Info-ZIP UnZip 6.0 built with DJGPP (32-bit, needs DPMI: vmdos's own) for
+bash, on C: only as C:\BIN\UNZIP.EXE.
+
+C:\VMDOS\UNZIP.EXE (third_party/dosutils) is the 16-bit Open Watcom build:
+8.3 names only, so it can't open /tmp/tmp.Ab12Cd34Ef/vmdos-update.zip or
+write resize2fs.exe or VIM74's long names, and scripts like vmdos-upgrade.sh
+fail with it. This one is the same UnZip with DJGPP's C library: long file
+names (DOSLFN, loaded by AUTOEXEC.BAT; 8.3 names without it), Unix paths
+(/tmp/x, C:/VMDOS, ../dir) and no 126-character command line limit.
+
+PATH: bash puts C:/BIN first, so in bash `unzip' is this one; DOS's PATH has
+C:\VMDOS before C:\BIN, so at the DOS prompt UNZIP is still the 16-bit one
+(it runs without DPMI). Either can be named outright: C:\BIN\UNZIP.
+
+  bash-5.3$ unzip -o -q /tmp/vmdos-update.zip -d /
+  bash-5.3$ unzip -l game.zip
+
+  unzip-djgpp.patch  the changes:
+                     no "TZ environment variable not found" warning: without
+                     TZ unzip uses the zip's DOS times (the local time it was
+                     made in), as it did after the warning, but the warning
+                     was exit status 1, which stopped set -e scripts
+                     msdos/msdos.c defined _is_executable, which DJGPP 2.05's
+                     C library has too (they no longer link together); the
+                     library's is used
+  LICENSE            the Info-ZIP license
+
+Built as msdos/makefile.dj2 builds unzip.exe (USE_VFAT: long names), with
+C's CRC routine instead of crc_gcc.S. No bzip2 method (zips made by Zip 3.0
+use deflate). It is UnZip 6.0 as released (2009), like the 16-bit one: the
+fixes distributions have added since for damaged or hostile archives are not
+in it, so unzip what you trust (vmdos-upgrade.sh checks the release's
+SHA256SUMS before it unzips).
+
+Nothing prebuilt is kept: make builds deps/unzip/UNZIP.EXE with
+tools/build-unzip.sh (DJGPP gcc 12, -O2 -march=i486, UPX --best) from the
+pristine UnZip 6.0 source in github.com/kevin1024/infozip-dos16-builds
+(src/unzip60, pinned by commit and tree; Info-ZIP's own site is gone), with
+the DJGPP cross compiler from tools/get-djgpp.sh (deps/djgpp) unless one is
+on PATH. CI keeps deps/ in its cache.

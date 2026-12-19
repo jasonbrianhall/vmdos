@@ -138,7 +138,7 @@ names (quoted, spaces and all, where DOSLFN is loaded; 8.3 names otherwise),
 a progress bar for the whole copy (current file, total, speed, time left;
 `/NP` turns it off), `/EXCLUDE:list.txt` and Ctrl-C that removes the half-written
 file: `ZCOPY "C:\My Games" D:\BACKUP /S /E /I`.
-`third_party/dosutils/README.vmdos`, `third_party/vim/README.vmdos`, `third_party/bash/README.vmdos`, `third_party/sbase/README.vmdos`, `third_party/gawk/README.vmdos`, `third_party/gzip/README.vmdos`, `third_party/bzip2/README.vmdos`, `third_party/xz/README.vmdos` `third_party/felixbasic/README.vmdos` and `third_party/dosbox/README.vmdos` say where each comes from.
+`third_party/dosutils/README.vmdos`, `third_party/vim/README.vmdos`, `third_party/bash/README.vmdos`, `third_party/sbase/README.vmdos`, `third_party/gawk/README.vmdos`, `third_party/gzip/README.vmdos`, `third_party/bzip2/README.vmdos`, `third_party/xz/README.vmdos`, `third_party/unzip/README.vmdos`, `third_party/felixbasic/README.vmdos` and `third_party/dosbox/README.vmdos` say where each comes from.
 
 AUTOEXEC.BAT loads DOSLFN, which gives DOS long file names (the INT 21h 71xxh API that FreeCOM's
 `DIR /LFN`, DJGPP programs and file managers use) on FAT drives and CDs; an
@@ -1432,6 +1432,7 @@ with Linux's own structures; not yet on a real Hyper-V host.
 | `third_party/gzip/` | GNU gzip 1.15 (DJGPP, GPL-3.0-or-later) for C:\BIN as GZIP, GUNZIP and ZCAT: gzip's own sources with a hand-made `config.h` and the few gnulib calls it needs in `dos/` (no configure, no gnulib; built from GNU's source by make, into `deps/`: `tools/build-gzip.sh`; notes in its README.vmdos) |
 | `third_party/bzip2/` | bzip2 1.0.8 (DJGPP, bzip2's BSD-style license) for C:\BIN as BZIP2, BUNZIP2 and BZCAT, unmodified, with binary stdin and stdout and the fchmod and utime that fail on DOS in `dos/` (built from sourceware's source by make, into `deps/`: `tools/build-bzip2.sh`; notes in its README.vmdos) |
 | `third_party/xz/` | XZ Utils 5.8.4 (DJGPP, 0BSD) for C:\BIN as XZ, UNXZ and XZCAT, unmodified, with xz's own DJGPP build and a futimes in `dos/` for file times (built from Tukaani's source by make, into `deps/`: `tools/build-xz.sh`; notes in its README.vmdos) |
+| `third_party/unzip/` | Info-ZIP UnZip 6.0 (DJGPP, Info-ZIP license) for C:\BIN as UNZIP: long file names and Unix paths for bash (C:\VMDOS's 16-bit UNZIP has neither), no TZ warning (exit status 1) and one link fix in `unzip-djgpp.patch` (built from the pristine source by make, into `deps/`: `tools/build-unzip.sh`; notes in its README.vmdos) |
 | `third_party/felixbasic/` | Felix BASIC (DJGPP build of felixterminal's wopr/wopr_basic, MIT; CWSDPMI built in for VMHV) and BASIC.BAT (prebuilt, unmodified; notes in its README.vmdos; `tools/build-felixbasic.sh`) |
 | `third_party/dosbox/` | DOSBox r4194 for DOS (github.com/jasonbrianhall/dosbox4vmdos release v20261207a, GPL v2; CWSDPMI stub) and DOSBOX.BAT (prebuilt, unmodified; in C:\VMDOS\DOSBOX, C: only; notes in its README.vmdos) |
 | `third_party/doslfn/` | DOSLFN by Henrik Haftmann and Jason Hood (prebuilt, unmodified, freeware with source): long file names on FAT drives and CDs |

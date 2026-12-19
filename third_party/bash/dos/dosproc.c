@@ -1069,6 +1069,23 @@ env_get (char *const envp[], const char *name)
   return 0;
 }
 
+/* A Unix program directory with no drive letter: /bin/X, /usr/bin/X,
+   /usr/local/bin/X, /sbin/X, /usr/sbin/X. */
+static int
+unix_bin_path (const char *path)
+{
+  static const char *const dirs[] = { "/bin/", "/usr/bin/", "/usr/local/bin/",
+				      "/sbin/", "/usr/sbin/", 0 };
+  int i;
+  for (i = 0; dirs[i]; i++)
+    {
+      size_t n = strlen (dirs[i]);
+      if (strncmp (path, dirs[i], n) == 0 && path[n] && !strchr (path + n, '/'))
+	return 1;
+    }
+  return 0;
+}
+
 int
 __wrap_execve (const char *path, char *const argv[], char *const envp[])
 {
@@ -1078,6 +1095,14 @@ __wrap_execve (const char *path, char *const argv[], char *const envp[])
 
   if ((ext = dos_exec_ext (path)))
     prog = ext;
+  else if (access (path, F_OK) != 0 && unix_bin_path (path))
+    {
+      /* /bin/sh, /usr/bin/env: C:\BIN on the C: drive; from any other
+	 drive (where \BIN isn't there), the name looked for in PATH */
+      const char *b = strrchr (path, '/') + 1;
+      if ((ext = search_path (b, env_get (envp, "PATH"))))
+	prog = ext;
+    }
   fd = open (prog, O_RDONLY | O_BINARY);
   if (fd < 0)
     return -1;
