@@ -4250,8 +4250,10 @@ void DOS_Shell::CMD_ASSOC(char* args) {
 #if !defined(OSFREE)
 void DOS_Shell::CMD_HISTORY(char* args) {
     HELP("HISTORY");
-    if (ScanCMDBool(args,"C"))
+    if (ScanCMDBool(args,"C")) {
         l_history.clear();
+        ClearHistoryFile();	/* kdos: the file on disk too */
+    }
     for (auto it = l_history.rbegin(); it != l_history.rend(); ++it) {
         WriteOut_NoParsing(it->c_str(), true);
         WriteOut("\n");

@@ -352,6 +352,15 @@ COMPRESS_BIN := $(if $(UNIX),$(addprefix deps/gzip/,GZIP.EXE GUNZIP.EXE ZCAT.EXE
                   $(addprefix deps/xz/,XZ.EXE UNXZ.EXE XZCAT.EXE))
 C_ONLY_DEPS  += $(COMPRESS_BIN)
 C_ONLY_MAP   += $(foreach f,$(COMPRESS_BIN),$(f)=BIN/$(notdir $(f)))
+# Info-ZIP UnZip 6.0 built with DJGPP (long file names, Unix paths: unzip -d
+# /tmp/x) as UNZIP in C:\BIN, so bash finds it before C:\VMDOS's 16-bit one
+# (8.3 names only), which DOS's PATH still finds first: third_party/unzip/README.vmdos
+UNZIP_BIN    := $(if $(UNIX),deps/unzip/UNZIP.EXE)
+C_ONLY_DEPS  += $(UNZIP_BIN)
+C_ONLY_MAP   += $(foreach f,$(UNZIP_BIN),$(f)=BIN/$(notdir $(f)))
+# /bin/sh: bash again as C:\BIN\SH.EXE (DOS has no links); run as sh it is
+# bash's POSIX mode, as on systems where /bin/sh is bash
+C_ONLY_MAP   += $(if $(UNIX),deps/bash/BASH.EXE=BIN/SH.EXE)
 # e2fsprogs (DJGPP): E2FSCK, MKE2FS and RESIZE2F (resize2fs) for the Linux file
 # systems on vmdos's disks (LX1, LX2 ... as EXT4 lists them), in C:\VMDOS\EXT4
 # (on the PATH): third_party/e2fsprogs/README.vmdos. EXT4TOOLS= leaves them out.
@@ -779,7 +788,8 @@ run-usb: esp.img
 	    -drive if=none,id=stick,format=raw,file=esp.img -device usb-storage,bus=xhci.0,drive=stick,bootindex=0 $(QEMU_ARGS)
 
 # bash and the Unix tools are built from pinned sources (GNU's and suckless's
-# git; gawk and gzip from GNU's; bzip2 from sourceware's, xz from Tukaani's;
+# git; gawk and gzip from GNU's; bzip2 from sourceware's, xz from Tukaani's,
+# UnZip from Info-ZIP's release (a GitHub copy);
 # e2fsprogs from kernel.org's), with the DJGPP cross compiler: one on PATH or in $(DJGPP), else
 # tools/get-djgpp.sh fetches one into deps/djgpp. deps/ is kept by make clean
 # (rm -rf deps rebuilds it all).
@@ -800,6 +810,8 @@ deps/bzip2/.built: tools/build-bzip2.sh third_party/bzip2/dos/bzip2-dos.c | $(DJ
 	sh tools/build-bzip2.sh && touch $@
 deps/xz/.built: tools/build-xz.sh $(wildcard third_party/xz/dos/*) | $(DJGPP_GCC)
 	sh tools/build-xz.sh && touch $@
+deps/unzip/UNZIP.EXE: tools/build-unzip.sh third_party/unzip/unzip-djgpp.patch | $(DJGPP_GCC)
+	sh tools/build-unzip.sh
 deps/e2fsprogs/.built: tools/build-e2fsprogs.sh third_party/e2fsprogs/e2fsprogs-dos.patch \
 		$(wildcard third_party/e2fsprogs/dos/* third_party/e2fsprogs/dos/include/* third_party/e2fsprogs/dos/include/arpa/*) | $(DJGPP_GCC)
 	sh tools/build-e2fsprogs.sh && touch $@

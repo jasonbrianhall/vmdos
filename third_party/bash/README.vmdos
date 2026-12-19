@@ -1,5 +1,7 @@
 GNU bash 5.3.20 for DOS (DJGPP, 32-bit, needs DPMI: vmdos's own), on C: only
-(the boot floppy has no room) as C:\VMDOS\BASH.EXE.
+(the boot floppy has no room) as C:\VMDOS\BASH.EXE, and as C:\BIN\SH.EXE for
+/bin/sh (a copy: DOS has no links). Run as sh, bash starts in its POSIX mode
+and reads no ~/.bashrc, as where /bin/sh is bash on Linux.
 
   C:\>bash
   bash-5.3$ for f in /vmdos/vm*.com; do echo "${f##*/}"; done
@@ -38,7 +40,10 @@ subshell, pipeline, $(...) and external command. dos/dosproc.c gives it one:
   execve   spawns the program and ends the child with its exit status.
            #!/bin/sh and #!/bin/bash scripts are run by the shell itself;
            other interpreters (#!/usr/bin/perl, #!/usr/bin/env python) are
-           looked for in PATH.
+           looked for in PATH. /bin/sh, /usr/bin/env and the like typed as
+           commands are C:\BIN's on C:, and from another drive (no \BIN
+           there) are looked for in PATH by name: /bin/sh -c 'echo hi'
+           works from D: too.
 
 What that means in use:
 

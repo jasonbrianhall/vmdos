@@ -1,0 +1,31 @@
+--- a/msdos/msdos.c
++++ b/msdos/msdos.c
+@@ -2250,11 +2250,9 @@
+ }
+ 
+ 
+-/* Disable determination of "x" bit in st_mode field for [f]stat() calls. */
+-int _is_executable (const char *path, int fhandle, const char *ext)
+-{
+-    return 0;
+-}
++/* vmdos: DJGPP 2.05's libc defines _is_executable itself (is_exec.o), so a
++ * second one here no longer links; libc's is used ("x" bits are left out of
++ * what unzip restores on DOS anyway). */
+ 
+ #ifndef USE_DJGPP_GLOB
+ /* Prevent globbing of filenames.  This gives the same functionality as
+--- a/process.c
++++ b/process.c
+@@ -299,7 +299,10 @@
+     {
+         char *p;
+         G.tz_is_valid = VALID_TIMEZONE(p);
+-#  ifndef SFX
++#  if !defined(SFX) && !defined(__DJGPP__)
++        /* vmdos: without TZ, the zip's DOS times (the local time it was
++         * made in) are used, as they are with this warning; but a warning
++         * is exit status 1, which ends scripts (set -e) for nothing */
+         if (!G.tz_is_valid) {
+             Info(slide, 0x401, ((char *)slide, LoadFarString(WarnInvalidTZ)));
+             error_in_archive = error = PK_WARN;

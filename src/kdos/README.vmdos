@@ -23,3 +23,12 @@ lists, type_info and dynamic_cast), from GCC 13.2.0's libstdc++-v3
 (GPLv3+ with the GCC Runtime Library Exception). They're built here with
 the rest of the shell's flags, so the 486 build gets no P6 instructions
 (GCC's prebuilt 32-bit libstdc++.a is for the i686).
+
+Command history (shell_misc.cpp, "kdos:"): Up and Down recall the lines
+typed at the prompt, and they are kept on disk across reboots, as bash's
+~/.bash_history: C:\VMDOS\HISTORY.TXT, oldest first, one line each, read
+the first time the shell asks for a line and added to after each one.
+SET HISTFILE=D:\MY.HIS names another file; SET HISTSIZE=100 keeps fewer
+lines (default 500; HISTSIZE=0 none, and nothing is written). A line the
+same as the one before it is kept once. HISTORY lists it, HISTORY /C
+clears it (the file too). Batch files and redirected input don't add to it.
