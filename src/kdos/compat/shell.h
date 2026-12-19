@@ -114,6 +114,15 @@ private:
 	
 private:
 	void ProcessCmdLineEnvVarStitution(char * line);
+	/* kdos: history kept on disk across reboots (shell_misc.cpp) */
+	bool history_loaded = false;
+	bool HistoryFile(std::string &path);
+	unsigned HistorySize(void);
+	void LoadHistory(void);
+	void SaveHistoryLine(const char *line);
+public:
+	void ClearHistoryFile(void);
+private:
 	std::string hasAssociation(const char* name);
 	static bool hasExecutableExtension(const char* name);
 

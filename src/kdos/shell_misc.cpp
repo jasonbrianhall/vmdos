@@ -456,6 +456,110 @@ extern bool isDBCSCP();
 void ReadCharAttr(uint16_t col, uint16_t row, uint8_t page, uint16_t* result);
 bool read_lead_byte = false;
 uint8_t temp_lead_byte;
+/* kdos: the command history on disk, as bash's ~/.bash_history: the lines
+ * typed at the prompt, oldest first, one per line, read when the shell
+ * first asks for a line and added to after each one, so Up finds them
+ * again after a reboot. HISTFILE= names the file (default
+ * C:\VMDOS\HISTORY.TXT), HISTSIZE= how many lines are kept (default 500;
+ * 0: none, and nothing is written). A line the same as the one before it
+ * is kept once. Anything that fails (no such folder, a read-only disk) just
+ * leaves the history in memory. */
+#define HISTORY_DEFAULT_FILE "C:\\VMDOS\\HISTORY.TXT"
+#define HISTORY_DEFAULT_SIZE 500u
+
+static std::string env_value(const std::string &entry) {
+	std::string::size_type eq = entry.find('=');
+	return eq == std::string::npos ? std::string() : entry.substr(eq + 1);
+}
+
+bool DOS_Shell::HistoryFile(std::string &path) {
+	std::string e;
+	path = GetEnvStr("HISTFILE", e) ? env_value(e) : std::string(HISTORY_DEFAULT_FILE);
+	return !path.empty() && HistorySize() > 0;
+}
+
+unsigned DOS_Shell::HistorySize(void) {
+	std::string e;
+	if (!GetEnvStr("HISTSIZE", e)) return HISTORY_DEFAULT_SIZE;
+	std::string v = env_value(e);
+	if (v.empty() || v.find_first_not_of("0123456789") != std::string::npos) return HISTORY_DEFAULT_SIZE;
+	unsigned long n = strtoul(v.c_str(), NULL, 10);
+	return n > 10000 ? 10000u : (unsigned)n;
+}
+
+void DOS_Shell::LoadHistory(void) {
+	std::string path;
+	history_loaded = true;
+	if (!HistoryFile(path)) return;
+	uint16_t h, n;
+	uint16_t err = dos.errorcode;
+	if (!DOS_OpenFile(path.c_str(), OPEN_READ, &h)) { dos.errorcode = err; return; }
+	std::list<std::string> lines;	/* oldest first */
+	std::string cur;
+	uint8_t buf[512];
+	unsigned max = HistorySize(), total = 0;
+	for (;;) {
+		n = sizeof buf;
+		if (!DOS_ReadFile(h, buf, &n) || n == 0) break;
+		for (uint16_t i = 0; i < n; i++) {
+			char ch = (char)buf[i];
+			if (ch == '\n' || ch == 0x1a) {
+				if (!cur.empty() && cur.size() < CMD_MAXLINE - 2) {
+					lines.push_back(cur);
+					total++;
+					if (lines.size() > max) lines.pop_front();
+				}
+				cur.clear();
+			} else if (ch != '\r') cur += ch;
+		}
+	}
+	if (!cur.empty() && cur.size() < CMD_MAXLINE - 2) {
+		lines.push_back(cur);
+		total++;
+		if (lines.size() > max) lines.pop_front();
+	}
+	DOS_CloseFile(h);
+	/* what's typed this session stays newest */
+	for (auto it = lines.rbegin(); it != lines.rend(); ++it) l_history.push_back(*it);
+	/* the file grew past HISTSIZE: write back only the last HISTSIZE lines */
+	if (total > max && DOS_CreateFile(path.c_str(), 0, &h)) {
+		for (auto &l : lines) {
+			std::string out = l + "\r\n";
+			n = (uint16_t)out.size();
+			DOS_WriteFile(h, (const uint8_t *)out.data(), &n);
+		}
+		DOS_CloseFile(h);
+	}
+	dos.errorcode = err;
+}
+
+void DOS_Shell::SaveHistoryLine(const char *line) {
+	std::string path;
+	if (!HistoryFile(path)) return;
+	uint16_t h, n;
+	uint16_t err = dos.errorcode;
+	if (!DOS_OpenFile(path.c_str(), OPEN_READWRITE, &h) && !DOS_CreateFile(path.c_str(), 0, &h)) {
+		dos.errorcode = err;
+		return;
+	}
+	uint32_t pos = 0;
+	DOS_SeekFile(h, &pos, DOS_SEEK_END);
+	std::string out = std::string(line) + "\r\n";
+	n = (uint16_t)out.size();
+	DOS_WriteFile(h, (const uint8_t *)out.data(), &n);
+	DOS_CloseFile(h);
+	dos.errorcode = err;
+}
+
+/* HISTORY /C: the file too */
+void DOS_Shell::ClearHistoryFile(void) {
+	std::string path;
+	uint16_t h;
+	uint16_t err = dos.errorcode;
+	if (HistoryFile(path) && DOS_CreateFile(path.c_str(), 0, &h)) DOS_CloseFile(h);
+	dos.errorcode = err;
+}
+
 /* NTS: buffer pointed to by "line" must be at least CMD_MAXLINE+1 large */
 void DOS_Shell::InputCommand(char * line) {
 	Bitu size=CMD_MAXLINE-2; //lastcharacter+0
@@ -492,6 +596,9 @@ void DOS_Shell::InputCommand(char * line) {
     inshell = true;
     input_eof = false;
 	line[0] = '\0';
+
+	/* kdos: the history from before the reboot, the first time we're typed at */
+	if (!history_loaded && input_handle == STDIN) LoadHistory();
 
 	std::list<std::string>::iterator it_history = l_history.begin(), it_completion = l_completion.begin();
 
@@ -1351,7 +1458,12 @@ void DOS_Shell::InputCommand(char * line) {
 
 	// add command line to history. Win95 behavior with DOSKey suggests
 	// that the original string is preserved, not the expanded string.
-	l_history.emplace_front(line); it_history = l_history.begin();
+	// kdos: once if it's the same as the line before it, and on disk too
+	if (l_history.empty() || l_history.front() != line) {
+		l_history.emplace_front(line);
+		if (input_handle == STDIN) SaveHistoryLine(line);
+	}
+	it_history = l_history.begin();
 	if (l_completion.size()) l_completion.clear();
 
 	/* DOS %variable% substitution */
