@@ -2141,7 +2141,7 @@ void SHELL_MessagesInit() {
 			"   label   Specifies a text string used in the batch program as a label.\n\n"
 			"You type a label on a line by itself, beginning with a colon.\n");
 	MSG_Add("SHELL_CMD_HISTORY_HELP","Displays or clears the command history list.\n");
-	MSG_Add("SHELL_CMD_HISTORY_HELP_LONG","HISTORY [/C]\n\n  /C  Clears the command history list.\n");
+	MSG_Add("SHELL_CMD_HISTORY_HELP_LONG","HISTORY [/C]\n\n  /C  Clears the command history list.\n\nThe history is kept across reboots in the file HISTFILE names (default C:\\VMDOS\\HISTORY.TXT),\nits last HISTSIZE lines (SET HISTSIZE=, default 500; 0 keeps none).\n");
 	MSG_Add("SHELL_CMD_SHIFT_HELP","Changes the position of replaceable parameters in a batch file.\n");
 	MSG_Add("SHELL_CMD_SHIFT_HELP_LONG","SHIFT\n");
 	MSG_Add("SHELL_CMD_FOR_HELP","Runs a specified command for each file in a set of files.\n");
