@@ -149,6 +149,25 @@ struct vmd_kapi {
     /* firmware VMMOD put in the kernel (from C:\LIB\FIRMWARE, the Linux
        /lib/firmware paths): 0 when there's none by that name */
     const void *(*firmware)(const char *name, uint32_t *len);
+
+    /* ---- added later: check size > offsetof(field) before using these ---- */
+
+    /* any physical address (ACPI tables, firmware-reserved memory), mapped
+       uncached; 0 if it can't be */
+    volatile void *(*map_phys)(uint64_t phys, uint32_t len);
+
+    /* a module that drives no network card: its VMMOD commands (VMMOD name
+       [args]), as vmd_netdev_ops.control without the card. Call from init. */
+    int (*set_control)(int (*fn)(int op, void *buf, unsigned len));
+
+    /* graphics drivers: the display core clock (kHz) of a Haswell/Broadwell
+       GPU, whose HD Audio controller (in the GPU) derives its link clock
+       from it; 0: unknown (the controller is left as it is) */
+    void (*hda_display_clock)(uint32_t khz);
+
+    /* graphics drivers: look again for HDMI/DisplayPort audio outputs (a
+       port just lit, its audio enabled); how many outputs there are now */
+    int (*audio_rescan)(void);
 };
 
 /* init's return values the kernel and VMMOD know (others: "failed") */

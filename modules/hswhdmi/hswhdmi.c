@@ -1,0 +1,1175 @@
+/* HSWHDMI.VMD: the HDMI port of Intel Haswell graphics (HD Graphics
+   4200/4400/4600/5000, Iris 5100/Pro 5200: 8086:04xx, 0Axx, 0Cxx, 0Dxx),
+   lit after boot, with its sound.
+
+   A laptop's firmware (GOP) lights only the built-in panel. This module
+   turns the HDMI port on as Linux's i915 would (v4.19: haswell_crtc_enable,
+   intel_ddi.c, intel_dpll_mgr.c, intel_audio.c, intel_hdmi.c, intel_pm.c),
+   for one port and one mode, and shows the panel's picture on it: a second
+   pipe (B, or C) scans out the very surface the panel's plane does (the
+   framebuffer vmdos draws in), its panel fitter scaling it to the HDMI
+   mode with the picture's shape kept. Nothing in vmdos's video changes.
+
+     VBT        which DDI port is HDMI (B/C/D), its DDC pin, its signal
+                level (the VBT in the ACPI OpRegion: PCI config FCh)
+     EDID       over GMBUS: the monitor's modes, whether it's HDMI (not
+                DVI), its audio (the ELD the HD Audio codec will report)
+     mode       mode=WxH[@Hz] if given, else the monitor's preferred mode,
+                else 1080p60 / 720p60 / 1024x768 / 640x480 as it allows
+                (at most the display clock and HDMI 1.4's 300 MHz)
+     power      the display power well (pipes B/C, DDI B-D, audio)
+     clocks     a free WRPLL for the pixel clock (LCPLL 2700 MHz reference)
+     port       the HDMI signal level, the pipe's clock, the AVI InfoFrame,
+                the transcoder in HDMI mode, the panel fitter, watermarks
+                (the low-power ones off: they were set for one pipe)
+     audio      the ELD written, "ELD valid" and the audio output on for
+                the pipe; then vmdos's HD Audio code (the controller in the
+                GPU, 8086:0A0C ...) is told the display clock and looks
+                again (vmd_kapi.audio_rescan): the HDMI output shows up as
+                one more sound output (Ctrl+Shift+F2, or audio=hdmi to go
+                straight to it)
+
+   VMMOD LOAD hswhdmi       load it: it lights the first HDMI port with a
+                            monitor, in the monitor's preferred mode
+   VMMOD hswhdmi            what it found, did and the steps' log
+   VMMOD hswhdmi on [port=b|c|d] [mode=1280x720[@60]] [dvi] [noaudio] [auto]
+                            (again) with these: another port or mode, DVI
+                            mode (no InfoFrames, no sound), no sound; auto
+                            forgets the earlier ones
+   VMMOD hswhdmi off        HDMI off (the low-power watermarks back)
+   VMMOD hswhdmi regs       the registers it set, as they read now
+
+   The registers are Linux's (i915_reg.h); nothing here was tested on
+   every Haswell. Every step goes to the kernel log (DMESG). */
+#include "../vmdlib.h"
+
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+
+/* ------------------------------------------------------------ registers */
+#define LCPLL_CTL               0x130040
+#define  LCPLL_CLK_FREQ_MASK    (3u << 26)
+#define  LCPLL_CLK_FREQ_450     (0u << 26)
+#define  LCPLL_CD_SOURCE_FCLK   (1u << 21)
+#define FUSE_STRAP              0x42014
+#define  HSW_CDCLK_LIMIT        (1u << 24)
+#define MCH_SSKPD               0x145D10            /* MCHBAR mirror + 5D10h (64 bits) */
+#define SFUSE_STRAP             0xC2014
+#define  SFUSE_DDIB             (1u << 2)
+#define  SFUSE_DDIC             (1u << 1)
+#define  SFUSE_DDID             (1u << 0)
+
+#define PWR_WELL_CTL2           0x45404             /* the driver's request */
+#define  PWR_WELL_REQ           (1u << 31)
+#define  PWR_WELL_STATE         (1u << 30)
+
+#define WM0_PIPE(p)             ((p) == 2 ? 0x45200u : 0x45100u + 4u * (p))
+#define WM_LP(n)                (0x45108u + 4u * ((n) - 1))   /* n = 1..3 */
+#define  WM_LP_EN               (1u << 31)
+#define PIPE_WM_LINETIME(p)     (0x45270u + 4u * (p))
+
+#define WRPLL_CTL(i)            (0x46040u + 0x20u * (i))
+#define  WRPLL_ENABLE           (1u << 31)
+#define  WRPLL_REF_LCPLL        (3u << 28)
+#define PORT_CLK_SEL(port)      (0x46100u + 4u * (port))
+#define  PORT_CLK_SEL_WRPLL(i)  (((i) + 4u) << 29)
+#define  PORT_CLK_SEL_NONE      (7u << 29)
+#define TRANS_CLK_SEL(t)        (0x46140u + 4u * (t))
+#define  TRANS_CLK_SEL_PORT(x)  (((x) + 1u) << 29)
+
+#define DDI_BUF_CTL(port)       (0x64000u + 0x100u * (port))
+#define  DDI_BUF_ENABLE         (1u << 31)
+#define  DDI_BUF_PORT_REVERSAL  (1u << 16)
+#define  DDI_BUF_IS_IDLE        (1u << 7)
+#define DDI_BUF_TRANS_LO(port, i) (0x64E00u + 0x60u * (port) + 8u * (i))
+#define DDI_BUF_TRANS_HI(port, i) (DDI_BUF_TRANS_LO(port, i) + 4)
+
+/* transcoder (A/B/C = 0/1/2) and pipe registers */
+#define TR(t, a)                ((a) + 0x1000u * (t))
+#define HTOTAL                  0x60000
+#define HBLANK                  0x60004
+#define HSYNC                   0x60008
+#define VTOTAL                  0x6000C
+#define VBLANK                  0x60010
+#define VSYNC                   0x60014
+#define PIPESRC                 0x6001C
+#define VSYNCSHIFT              0x60028
+#define PIPE_MULT               0x6002C
+#define DIP_CTL                 0x60200
+#define  DIP_EN_VSC             (1u << 20)
+#define  DIP_EN_GCP             (1u << 16)
+#define  DIP_EN_AVI             (1u << 12)
+#define  DIP_EN_VS              (1u << 8)
+#define  DIP_EN_GMP             (1u << 4)
+#define  DIP_EN_SPD             (1u << 0)
+#define  DIP_EN_ALL             (DIP_EN_VSC | DIP_EN_GCP | DIP_EN_AVI | DIP_EN_VS | DIP_EN_GMP | DIP_EN_SPD)
+#define DIP_AVI_DATA            0x60220
+#define DDI_FUNC_CTL            0x60400
+#define DDI_FUNC_CTL_EDP        0x6F400
+#define  DDI_FUNC_ENABLE        (1u << 31)
+#define  DDI_FUNC_PORT(x)       ((u32)(x) << 28)
+#define  DDI_FUNC_PORT_MASK     (7u << 28)
+#define  DDI_FUNC_MODE_HDMI     (0u << 24)
+#define  DDI_FUNC_MODE_DVI      (1u << 24)
+#define  DDI_FUNC_BPC_8         (0u << 20)
+#define  DDI_FUNC_PVSYNC        (1u << 17)
+#define  DDI_FUNC_PHSYNC        (1u << 16)
+#define  DDI_FUNC_EDP_INPUT(v)  (((v) >> 12) & 7)
+#define PIPEDSL(p)              (0x70000u + 0x1000u * (p))
+#define PIPECONF(t)             (0x70008u + 0x1000u * (t))
+#define PIPECONF_EDP            0x7F008
+#define  PIPECONF_ENABLE        (1u << 31)
+#define  PIPECONF_ACTIVE        (1u << 30)
+#define CURCNTR(p)              (0x70080u + 0x1000u * (p))
+#define DSPCNTR(p)              (0x70180u + 0x1000u * (p))
+#define  DSP_ENABLE             (1u << 31)
+#define  DSP_GAMMA_ENABLE       (1u << 30)
+#define  DSP_FORMAT(v)          (((v) >> 26) & 0xF)
+#define  DSP_PIPE_CSC_ENABLE    (1u << 24)
+#define DSPSTRIDE(p)            (0x70188u + 0x1000u * (p))
+#define DSPSURF(p)              (0x7019Cu + 0x1000u * (p))
+#define DSPOFFSET(p)            (0x701A4u + 0x1000u * (p))
+#define PF_CTL(p)               (0x68080u + 0x800u * (p))
+#define  PF_ENABLE              (1u << 31)
+#define  PF_PIPE_SEL(p)         ((u32)(p) << 29)
+#define  PF_FILTER_MED_3x3      (1u << 23)
+#define PF_WIN_POS(p)           (0x68070u + 0x800u * (p))
+#define PF_WIN_SZ(p)            (0x68074u + 0x800u * (p))
+
+/* audio, per pipe */
+#define AUD_CFG(p)              (0x65000u + 0x100u * (p))
+#define  AUD_N_VALUE_INDEX      (1u << 29)
+#define  AUD_N_PROG_ENABLE      (1u << 28)
+#define  AUD_PIXCLK_MASK        (0xFu << 16)
+#define AUD_M_CTS(p)            (0x65028u + 0x100u * (p))
+#define  AUD_M_CTS_M_VALUE_INDEX (1u << 21)
+#define  AUD_M_CTS_M_PROG_ENABLE (1u << 20)
+#define AUD_EDID_DATA(p)        (0x65050u + 0x100u * (p))
+#define AUD_DIP_ELD_CTRL(p)     (0x650B4u + 0x100u * (p))
+#define  ELD_ADDRESS_MASK       (0x1Fu << 5)
+#define AUD_PIN_ELD_CP_VLD      0x650C0
+#define  AUDIO_OUTPUT_ENABLE(p) ((1u << 2) << ((p) * 4))
+#define  AUDIO_ELD_VALID(p)     ((1u << 0) << ((p) * 4))
+
+/* GMBUS (DDC), PCH */
+#define GMBUS0                  0xC5100
+#define  GMBUS_RATE_100KHZ      (0u << 8)
+#define GMBUS1                  0xC5104
+#define  GMBUS_SW_CLR_INT       (1u << 31)
+#define  GMBUS_SW_RDY           (1u << 30)
+#define  GMBUS_CYCLE_WAIT       (1u << 25)
+#define  GMBUS_CYCLE_INDEX      (2u << 25)
+#define  GMBUS_CYCLE_STOP       (4u << 25)
+#define GMBUS2                  0xC5108
+#define  GMBUS_HW_WAIT_PHASE    (1u << 14)
+#define  GMBUS_HW_RDY           (1u << 11)
+#define  GMBUS_SATOER           (1u << 10)
+#define  GMBUS_ACTIVE           (1u << 9)
+#define GMBUS3                  0xC510C
+#define GMBUS4                  0xC5110
+#define GMBUS5                  0xC5120
+
+static const char *const port_name = "ABCDE";
+
+/* --------------------------------------------------------------- state */
+static volatile u8 *mmio;
+static const struct vmd_pci gpu = { 0, 2, 0 };
+static u16 gpu_dev;
+static u32 cdclk;                                   /* kHz */
+
+struct vbt_port { int present, hdmi, dvi, dp, ddc_pin, level, max_tmds; };
+static struct vbt_port vports[5];                   /* by DDI port, A..E */
+static int vbt_ok, vbt_version;
+
+struct mode {
+    u32 clock;                                      /* kHz */
+    u16 hdisp, hss, hse, htot, vdisp, vss, vse, vtot;
+    u8 phsync, pvsync, interlace, vic;
+};
+struct sink {
+    int edid_ok, hdmi, audio, qs;
+    char name[14];
+    u8 edid[256];
+    int blocks;
+    u8 eld[84];
+    int eld_len;
+    struct mode pref;                               /* the first detailed timing */
+    int have_pref;
+    u8 vics[32];
+    int nvics;
+};
+static struct sink sink;
+
+/* what was asked (load line, "on") */
+static int want_port = -1, want_dvi, want_noaudio;
+static u16 want_w, want_h, want_hz;
+
+/* what is lit */
+static int lit, lport = -1, lpipe = -1, lpll = -1, src_pipe = -1;
+static int adopted;                     /* lit by the firmware: only its audio is ours */
+static u32 src_w, src_h;
+static struct mode cur;
+static u32 saved_lp[3];
+static int lp_saved;
+
+/* the log, for VMMOD hswhdmi (and the kernel log) */
+static char logbuf[1600];
+static unsigned loglen;
+
+static void say(const char *fmt, ...)
+{
+    char line[200];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof line, fmt, ap);
+    va_end(ap);
+    printf("hswhdmi: %s\n", line);
+    unsigned l = strlen(line);
+    if (l + 2 > sizeof logbuf) return;
+    while (loglen + l + 2 > sizeof logbuf) {        /* drop the oldest lines */
+        char *nl = strchr(logbuf, '\n');
+        if (!nl) { loglen = 0; break; }
+        unsigned cut = (unsigned)(nl + 1 - logbuf);
+        memmove(logbuf, logbuf + cut, loglen - cut);
+        loglen -= cut;
+    }
+    memcpy(logbuf + loglen, line, l);
+    loglen += l;
+    logbuf[loglen++] = '\n';
+    logbuf[loglen] = 0;
+}
+
+#ifdef HSWHDMI_TEST                    /* tests/hswhdmi: a fake register file */
+u32 test_rd(u32 r);
+void test_wr(u32 r, u32 v);
+static inline u32 rd(u32 r) { return test_rd(r); }
+static inline void wr(u32 r, u32 v) { test_wr(r, v); }
+#else
+static inline u32 rd(u32 r) { return *(volatile u32 *)(mmio + r); }
+static inline void wr(u32 r, u32 v) { *(volatile u32 *)(mmio + r) = v; }
+#endif
+static inline void wrp(u32 r, u32 v) { wr(r, v); (void)rd(r); }
+static inline u64 rd64(u32 r) { return rd(r) | (u64)rd(r + 4) << 32; }
+#ifdef HSWHDMI_TEST
+static inline u8 inb(u16 port) { (void)port; return 0x67; }
+static inline void outb(u16 port, u8 v) { (void)port; (void)v; }
+#else
+static inline u8 inb(u16 port) { u8 v; __asm__ volatile("inb %1, %0" : "=a"(v) : "Nd"(port)); return v; }
+static inline void outb(u16 port, u8 v) { __asm__ volatile("outb %0, %1" : : "a"(v), "Nd"(port)); }
+#endif
+
+/* Time doesn't pass for the tick counter inside a module call: wait by
+   counting busy-waits. */
+static int wait_bits(u32 reg, u32 mask, u32 val, u32 us)
+{
+    for (u32 t = 0; t < us; t += 10) {
+        if ((rd(reg) & mask) == val) return 0;
+        udelay(10);
+    }
+    return (rd(reg) & mask) == val ? 0 : -1;
+}
+
+static int kapi_has(size_t end) { return K->size >= end; }
+#define KAPI_HAS(field) kapi_has(offsetof(struct vmd_kapi, field) + sizeof(void *))
+
+/* ------------------------------------------------------------ the chip */
+static int is_haswell(u16 dev)
+{
+    u16 hi = dev & 0xFF00;
+    return hi == 0x0400 || hi == 0x0A00 || hi == 0x0C00 || hi == 0x0D00;
+}
+static int is_ult(u16 dev) { return (dev & 0xFF00) == 0x0A00; }
+
+/* Linux: hsw_get_cdclk */
+static u32 read_cdclk(void)
+{
+    u32 lcpll = rd(LCPLL_CTL);
+    if (lcpll & LCPLL_CD_SOURCE_FCLK) return 800000;
+    if (rd(FUSE_STRAP) & HSW_CDCLK_LIMIT) return 450000;
+    if ((lcpll & LCPLL_CLK_FREQ_MASK) == LCPLL_CLK_FREQ_450) return 450000;
+    if (is_ult(gpu_dev)) return 337500;
+    return 540000;
+}
+
+/* ---------------------------------------------------------------- VBT */
+static void vbt_defaults(void)
+{
+    static const int pins[5] = { 0, 5, 4, 6, 0 };   /* GMBUS_PIN_DPB, DPC, DPD */
+    for (int p = 0; p < 5; p++) {
+        vports[p].ddc_pin = pins[p];
+        vports[p].level = -1;
+        vports[p].max_tmds = 0;
+    }
+}
+
+static const u8 *vbt_section(const u8 *bdb, int id, u32 *size)
+{
+    u16 hdr = (u16)(bdb[18] | bdb[19] << 8), total = (u16)(bdb[20] | bdb[21] << 8);
+    u32 i = hdr;
+    while (i + 3 < total) {
+        u8 cur_id = bdb[i];
+        u32 sz = (u32)(bdb[i + 1] | bdb[i + 2] << 8);
+        i += 3;
+        if (i + sz > total) return 0;
+        if (cur_id == id) { *size = sz; return bdb + i; }
+        i += sz;
+    }
+    return 0;
+}
+
+/* Linux: intel_opregion_setup (mailbox 4), intel_bios_is_valid_vbt,
+   parse_general_definitions, parse_ddi_port */
+static void read_vbt(void)
+{
+    vbt_defaults();
+    u32 asls = K->pci_read(&gpu, 0xFC);
+    if (!asls || asls == 0xFFFFFFFF) { say("VBT: no ACPI OpRegion (ASLS 0): default DDC pins"); return; }
+    if (!KAPI_HAS(map_phys)) { say("VBT: this vmdos can't map the OpRegion: default DDC pins"); return; }
+    const u8 *op = (const u8 *)K->map_phys(asls, 8192);
+    if (!op) { say("VBT: can't map the OpRegion at %08x", asls); return; }
+    if (memcmp(op, "IntelGraphicsMem", 16)) { say("VBT: OpRegion at %08x has no signature", asls); return; }
+    const u8 *vbt = op + 0x400;
+    u32 vmax = 0x1800;
+    if (memcmp(vbt, "$VBT", 4)) { say("VBT: none in the OpRegion's mailbox 4"); return; }
+    u32 bdb_off = (u32)(vbt[28] | vbt[29] << 8 | vbt[30] << 16 | (u32)vbt[31] << 24);
+    if (bdb_off + 22 > vmax) { say("VBT: BDB header out of range"); return; }
+    const u8 *bdb = vbt + bdb_off;
+    u16 bdb_size = (u16)(bdb[20] | bdb[21] << 8);
+    if (bdb_off + bdb_size > vmax || memcmp(bdb, "BIOS_DATA_BLOCK", 15)) { say("VBT: bad BDB"); return; }
+    vbt_version = bdb[16] | bdb[17] << 8;
+    u32 dsize;
+    const u8 *defs = vbt_section(bdb, 2, &dsize);              /* BDB_GENERAL_DEFINITIONS */
+    if (!defs || dsize < 5) { say("VBT %d: no general definitions", vbt_version); return; }
+    u8 csize = defs[4];
+    if (csize < 33) { say("VBT %d: child device size %u too small", vbt_version, csize); return; }
+    int n = (int)((dsize - 5) / csize);
+    for (int i = 0; i < n; i++) {
+        const u8 *c = defs + 5 + i * csize;
+        u16 type = (u16)(c[2] | c[3] << 8);
+        if (!type) continue;
+        int dvo = c[16], port = -1;
+        switch (dvo) {
+        case 0: case 10: port = 0; break;                       /* HDMIA, DPA */
+        case 1: case 7:  port = 1; break;                       /* HDMIB, DPB */
+        case 2: case 8:  port = 2; break;                       /* HDMIC, DPC */
+        case 3: case 9:  port = 3; break;                       /* HDMID, DPD */
+        case 6: case 11: case 12: port = 4; break;              /* CRT, DPE, HDMIE */
+        }
+        if (port < 0 || vports[port].present) continue;          /* the first child for a port */
+        struct vbt_port *vp = &vports[port];
+        vp->present = 1;
+        vp->dvi = !!(type & (1 << 4));                           /* TMDS/DVI signaling */
+        vp->dp = !!(type & (1 << 2));
+        vp->hdmi = vp->dvi && !(type & (1 << 11));               /* not NOT_HDMI */
+        if (port == 0) vp->dvi = vp->hdmi = 0;                   /* port A is eDP */
+        if (vp->dvi && c[19]) vp->ddc_pin = c[19];               /* GMBUS pin, as is on Haswell */
+        if (vbt_version >= 158) vp->level = c[7] & 0x1F;
+        if (vbt_version >= 204) vp->max_tmds = (c[7] >> 5) == 1 ? 297000 : (c[7] >> 5) == 2 ? 165000 : 0;
+        say("VBT %d: port %c: %s%s%s ddc pin %d level %d%s", vbt_version, port_name[port],
+            vp->hdmi ? "HDMI " : vp->dvi ? "DVI " : "", vp->dp ? "DP " : "", (type & (1 << 12)) ? "internal " : "",
+            vp->ddc_pin, vp->level, vp->max_tmds ? (vp->max_tmds == 165000 ? " max 165 MHz" : " max 297 MHz") : "");
+    }
+    vbt_ok = 1;
+}
+
+/* --------------------------------------------------------- GMBUS / DDC */
+static int gmbus_wait(u32 bit)
+{
+    for (int i = 0; i < 5000; i++) {                            /* 50 ms */
+        u32 s = rd(GMBUS2);
+        if (s & GMBUS_SATOER) return -2;                         /* NAK */
+        if (s & bit) return 0;
+        udelay(10);
+    }
+    return -1;
+}
+static void gmbus_idle(void) { wait_bits(GMBUS2, GMBUS_ACTIVE, 0, 10000); }
+
+/* Linux: do_gmbus_xfer with an index transfer (one offset byte, then a read) */
+static int ddc_read(int pin, u8 addr, u8 off, u8 *buf, int len)
+{
+    for (int attempt = 0; attempt < 2; attempt++) {
+        wr(GMBUS4, 0);
+        wr(GMBUS5, 0);
+        wr(GMBUS0, GMBUS_RATE_100KHZ | (u32)pin);
+        wr(GMBUS1, GMBUS_CYCLE_INDEX | GMBUS_CYCLE_WAIT | ((u32)len << 16) | ((u32)off << 8) |
+                   ((u32)addr << 1) | 1 | GMBUS_SW_RDY);
+        int n = 0, err = 0;
+        while (n < len) {
+            if ((err = gmbus_wait(GMBUS_HW_RDY))) break;
+            u32 v = rd(GMBUS3);
+            for (int k = 0; k < 4 && n < len; k++, v >>= 8) buf[n++] = (u8)v;
+        }
+        if (!err) err = gmbus_wait(GMBUS_HW_WAIT_PHASE);
+        if (!err) {
+            wr(GMBUS1, GMBUS_CYCLE_STOP | GMBUS_SW_RDY);
+            gmbus_idle();
+            wr(GMBUS0, 0);
+            return 0;
+        }
+        gmbus_idle();                                            /* then clear the NAK */
+        wr(GMBUS1, GMBUS_SW_CLR_INT);
+        wr(GMBUS1, 0);
+        wr(GMBUS0, 0);
+        if (err == -1) break;                                    /* a timeout won't get better */
+    }
+    return -1;
+}
+
+static int sum_ok(const u8 *b) { u8 s = 0; for (int i = 0; i < 128; i++) s += b[i]; return s == 0; }
+
+/* ---------------------------------------------------------------- EDID */
+static void dtd_to_mode(const u8 *d, struct mode *m)
+{
+    memset(m, 0, sizeof *m);
+    m->clock = (u32)(d[0] | d[1] << 8) * 10;
+    u16 ha = (u16)(d[2] | (d[4] & 0xF0) << 4), hb = (u16)(d[3] | (d[4] & 0x0F) << 8);
+    u16 va = (u16)(d[5] | (d[7] & 0xF0) << 4), vb = (u16)(d[6] | (d[7] & 0x0F) << 8);
+    u16 hso = (u16)(d[8] | (d[11] & 0xC0) << 2), hsw = (u16)(d[9] | (d[11] & 0x30) << 4);
+    u16 vso = (u16)((d[10] >> 4) | (d[11] & 0x0C) << 2), vsw = (u16)((d[10] & 0x0F) | (d[11] & 0x03) << 4);
+    m->hdisp = ha; m->hss = (u16)(ha + hso); m->hse = (u16)(m->hss + hsw); m->htot = (u16)(ha + hb);
+    m->vdisp = va; m->vss = (u16)(va + vso); m->vse = (u16)(m->vss + vsw); m->vtot = (u16)(va + vb);
+    m->interlace = !!(d[17] & 0x80);
+    if ((d[17] & 0x18) == 0x18) { m->pvsync = !!(d[17] & 0x04); m->phsync = !!(d[17] & 0x02); }
+}
+
+static u32 refresh(const struct mode *m) { return m->htot && m->vtot ? (m->clock * 1000 + m->htot * m->vtot / 2) / ((u32)m->htot * m->vtot) : 0; }
+
+/* CEA-861 modes it knows by number, and the PC fallback */
+static const struct mode known[] = {
+    { 148500, 1920, 2008, 2052, 2200, 1080, 1084, 1089, 1125, 1, 1, 0, 16 },   /* 1080p60 */
+    { 148500, 1920, 2448, 2492, 2640, 1080, 1084, 1089, 1125, 1, 1, 0, 31 },   /* 1080p50 */
+    {  74250, 1280, 1390, 1430, 1650,  720,  725,  730,  750, 1, 1, 0,  4 },   /* 720p60 */
+    {  74250, 1280, 1720, 1760, 1980,  720,  725,  730,  750, 1, 1, 0, 19 },   /* 720p50 */
+    {  27000,  720,  736,  798,  858,  480,  489,  495,  525, 0, 0, 0,  2 },   /* 480p */
+    {  65000, 1024, 1048, 1184, 1344,  768,  771,  777,  806, 0, 0, 0,  0 },   /* XGA (DMT) */
+    {  25175,  640,  656,  752,  800,  480,  490,  492,  525, 0, 0, 0,  1 },   /* VGA */
+};
+#define NKNOWN (int)(sizeof known / sizeof known[0])
+
+static int same_timing(const struct mode *a, const struct mode *b)
+{
+    u32 d = a->clock > b->clock ? a->clock - b->clock : b->clock - a->clock;
+    return a->hdisp == b->hdisp && a->vdisp == b->vdisp && a->htot == b->htot && a->vtot == b->vtot && d * 1000 <= b->clock;
+}
+static int vic_of(const struct mode *m)
+{
+    for (int i = 0; i < NKNOWN; i++) if (known[i].vic && same_timing(m, &known[i])) return known[i].vic;
+    return 0;
+}
+
+/* Linux: drm_detect_hdmi_monitor, drm_detect_monitor_audio, drm_edid_to_eld */
+static void parse_edid(void)
+{
+    const u8 *e = sink.edid;
+    sink.hdmi = sink.audio = sink.qs = 0;
+    sink.name[0] = 0;
+    sink.nvics = 0;
+    sink.have_pref = 0;
+    memset(sink.eld, 0, sizeof sink.eld);
+    sink.eld_len = 0;
+
+    for (int d = 54; d <= 108; d += 18) {                           /* descriptors */
+        if (e[d] | e[d + 1]) {
+            if (!sink.have_pref) { dtd_to_mode(e + d, &sink.pref); sink.have_pref = 1; }
+        } else if (e[d + 3] == 0xFC) {                              /* monitor name */
+            int n = 0;
+            for (int i = 0; i < 13 && e[d + 5 + i] != 0x0A; i++) sink.name[n++] = (char)e[d + 5 + i];
+            while (n && sink.name[n - 1] == ' ') n--;
+            sink.name[n] = 0;
+        }
+    }
+    int mnl = (int)strlen(sink.name);
+
+    const u8 *cea = sink.blocks > 1 && e[128] == 0x02 ? e + 128 : 0;
+    int sads = 0;
+    u8 *eld = sink.eld;
+    memcpy(eld + 20, sink.name, (size_t)mnl);
+    if (cea) {
+        if (cea[3] & 0x40) sink.audio = 1;                          /* basic audio */
+        int dtd = cea[2];
+        if (cea[1] >= 3 && dtd >= 4 && dtd <= 127)
+            for (int i = 4; i < dtd; i += (cea[i] & 0x1F) + 1) {
+                int tag = cea[i] >> 5, len = cea[i] & 0x1F;
+                const u8 *db = cea + i;
+                if (i + len >= 128) break;
+                switch (tag) {
+                case 1: {                                           /* audio: SADs */
+                    int n = len / 3;
+                    if (n > 15 - sads) n = 15 - sads;
+                    if (n > 0) { memcpy(eld + 20 + mnl + sads * 3, db + 1, (size_t)n * 3); sads += n; sink.audio = 1; }
+                    break; }
+                case 2:                                             /* video: VICs */
+                    for (int k = 1; k <= len && sink.nvics < 32; k++) sink.vics[sink.nvics++] = db[k] & 0x7F;
+                    break;
+                case 3:                                             /* vendor: HDMI's OUI 00-0C-03 */
+                    if (len >= 5 && db[1] == 0x03 && db[2] == 0x0C && db[3] == 0x00) sink.hdmi = 1;
+                    break;
+                case 4:                                             /* speaker allocation */
+                    if (len >= 1) eld[7] = db[1];
+                    break;
+                case 7:                                             /* extended: video capability */
+                    if (len >= 2 && db[1] == 0x00 && (db[2] & 0x40)) sink.qs = 1;
+                    break;
+                }
+            }
+        eld[4] = (u8)(cea[1] << 5 | mnl);
+    } else {
+        eld[4] = (u8)mnl;
+    }
+    eld[0] = 2 << 3;                                                /* ELD version: CEA-861-D */
+    eld[5] = (u8)(sads << 4);                                       /* conn type 0: HDMI */
+    eld[16] = e[8]; eld[17] = e[9];                                 /* manufacturer */
+    eld[18] = e[10]; eld[19] = e[11];                               /* product code */
+    int baseline = 20 - 4 + mnl + sads * 3;
+    eld[2] = (u8)((baseline + 3) / 4);
+    sink.eld_len = 4 + eld[2] * 4;
+    if (sink.eld_len > 84) sink.eld_len = 84;
+    if (!cea) sink.eld_len = 0;                                     /* no CEA block: no audio (Linux: no ELD) */
+}
+
+static int read_edid(int pin)
+{
+    memset(sink.edid, 0, sizeof sink.edid);
+    sink.edid_ok = 0;
+    sink.blocks = 0;
+    if (ddc_read(pin, 0x50, 0, sink.edid, 128) || !sum_ok(sink.edid) ||
+        memcmp(sink.edid, "\x00\xFF\xFF\xFF\xFF\xFF\xFF\x00", 8))
+        return -1;
+    sink.blocks = 1;
+    if (sink.edid[126] >= 1 && !ddc_read(pin, 0x50, 128, sink.edid + 128, 128) && sum_ok(sink.edid + 128))
+        sink.blocks = 2;
+    sink.edid_ok = 1;
+    parse_edid();
+    return 0;
+}
+
+/* ---------------------------------------------------------------- mode */
+static int sink_has_vic(int vic) { for (int i = 0; i < sink.nvics; i++) if (sink.vics[i] == vic) return 1; return 0; }
+
+static int pick_mode(u32 limit, struct mode *out)
+{
+    /* what was asked: the preferred timing if it matches, else one it knows */
+    if (want_w) {
+        if (sink.have_pref && sink.pref.hdisp == want_w && sink.pref.vdisp == want_h && !sink.pref.interlace &&
+            (!want_hz || refresh(&sink.pref) == want_hz) && sink.pref.clock <= limit) {
+            *out = sink.pref; out->vic = (u8)vic_of(out); return 0;
+        }
+        for (int i = 0; i < NKNOWN; i++)
+            if (known[i].hdisp == want_w && known[i].vdisp == want_h && (!want_hz || refresh(&known[i]) == want_hz) &&
+                known[i].clock <= limit) { *out = known[i]; return 0; }
+        say("mode %ux%u%s%u: not one it knows within %u kHz; picking another", want_w, want_h, want_hz ? "@" : "",
+            want_hz, limit);
+    }
+    if (sink.have_pref && !sink.pref.interlace && sink.pref.clock <= limit && sink.pref.htot && sink.pref.vtot) {
+        *out = sink.pref; out->vic = (u8)vic_of(out); return 0;
+    }
+    static const int order[] = { 16, 4, 31, 19 };
+    for (unsigned k = 0; k < sizeof order / sizeof order[0]; k++)
+        for (int i = 0; i < NKNOWN; i++)
+            if (known[i].vic == order[k] && (sink_has_vic(order[k]) || !sink.edid_ok) && known[i].clock <= limit) {
+                *out = known[i]; return 0;
+            }
+    for (int i = 0; i < NKNOWN; i++)
+        if ((known[i].vic == 0 || known[i].vic == 1) && known[i].clock <= limit) { *out = known[i]; return 0; }
+    return -1;
+}
+
+/* ---------------------------------------------------------------- WRPLL */
+/* Linux: hsw_ddi_calculate_wrpll and its helpers, as they are */
+#define LC_FREQ 2700
+#define LC_FREQ_2K ((u64)LC_FREQ * 2000)
+#define P_MIN 2
+#define P_MAX 64
+#define P_INC 2
+#define REF_MIN 48
+#define REF_MAX 400
+#define VCO_MIN 2400
+#define VCO_MAX 4800
+struct rnp { unsigned p, n2, r2; };
+
+static unsigned wrpll_budget(u32 clock_hz)
+{
+    switch (clock_hz) {
+    case 25175000: case 25200000: case 27000000: case 27027000: case 37762500: case 37800000:
+    case 40500000: case 40541000: case 54000000: case 54054000: case 59341000: case 59400000:
+    case 72000000: case 74176000: case 74250000: case 81000000: case 81081000: case 89012000:
+    case 89100000: case 108000000: case 108108000: case 111264000: case 111375000: case 148352000:
+    case 148500000: case 162000000: case 162162000: case 222525000: case 222750000: case 296703000:
+    case 297000000:
+        return 0;
+    case 233500000: case 245250000: case 247750000: case 253250000: case 298000000:
+        return 1500;
+    case 169128000: case 169500000: case 179500000: case 202000000:
+        return 2000;
+    case 256250000: case 262500000: case 270000000: case 272500000: case 273750000: case 280750000:
+    case 281250000: case 286000000: case 291750000:
+        return 4000;
+    case 267250000: case 268500000:
+        return 5000;
+    default:
+        return 1000;
+    }
+}
+static u64 absdiff(u64 a, u64 b) { return a > b ? a - b : b - a; }
+static void wrpll_update(u64 freq2k, unsigned budget, unsigned r2, unsigned n2, unsigned p, struct rnp *best)
+{
+    if (best->p == 0) { best->p = p; best->n2 = n2; best->r2 = r2; return; }
+    u64 a = freq2k * budget * p * r2;
+    u64 b = freq2k * budget * best->p * best->r2;
+    u64 diff = absdiff(freq2k * p * r2, LC_FREQ_2K * n2);
+    u64 diff_best = absdiff(freq2k * best->p * best->r2, LC_FREQ_2K * best->n2);
+    u64 c = 1000000 * diff, d = 1000000 * diff_best;
+    if (a < c && b < d) {
+        if (best->p * best->r2 * diff < p * r2 * diff_best) { best->p = p; best->n2 = n2; best->r2 = r2; }
+    } else if (a >= c && b < d) {
+        best->p = p; best->n2 = n2; best->r2 = r2;
+    } else if (a >= c && b >= d) {
+        if (n2 * best->r2 * best->r2 > best->n2 * r2 * r2) { best->p = p; best->n2 = n2; best->r2 = r2; }
+    }
+}
+static void wrpll_calc(u32 clock_hz, unsigned *r2_out, unsigned *n2_out, unsigned *p_out)
+{
+    u64 freq2k = clock_hz / 100;
+    struct rnp best = { 0, 0, 0 };
+    unsigned budget = wrpll_budget(clock_hz);
+    if (freq2k == 5400000) { *n2_out = 2; *p_out = 1; *r2_out = 2; return; }
+    for (unsigned r2 = LC_FREQ * 2 / REF_MAX + 1; r2 <= LC_FREQ * 2 / REF_MIN; r2++)
+        for (unsigned n2 = VCO_MIN * r2 / LC_FREQ + 1; n2 <= VCO_MAX * r2 / LC_FREQ; n2++)
+            for (unsigned p = P_MIN; p <= P_MAX; p += P_INC)
+                wrpll_update(freq2k, budget, r2, n2, p, &best);
+    *n2_out = best.n2; *p_out = best.p; *r2_out = best.r2;
+}
+
+/* ---------------------------------------------------- HDMI signal level */
+/* Linux: hsw_ddi_translations_hdmi; entry 9 of the port's table is HDMI's */
+static const u32 hsw_hdmi_trans[12][2] = {
+    { 0x00FFFFFF, 0x0006000E }, { 0x00E79FFF, 0x000E000C }, { 0x00D75FFF, 0x0005000A },
+    { 0x00FFFFFF, 0x0005000A }, { 0x00E79FFF, 0x001D0007 }, { 0x00D75FFF, 0x000C0004 },
+    { 0x00FFFFFF, 0x00040006 }, { 0x80E79FFF, 0x00030002 }, { 0x00FFFFFF, 0x00140005 },
+    { 0x00FFFFFF, 0x000C0004 }, { 0x00FFFFFF, 0x001C0003 }, { 0x80FFFFFF, 0x00030002 },
+};
+
+/* ------------------------------------------------------------- the AVI */
+static void write_avi(int t, const struct mode *m)
+{
+    u8 b[32];
+    memset(b, 0, sizeof b);
+    b[0] = 0x82; b[1] = 2; b[2] = 13;                               /* type, version, length; b[3]: the hole */
+    u8 *pb = b + 4;                                                 /* PB0 = checksum */
+    pb[1] = 0x10;                                                   /* RGB, active format present */
+    int aspect = m->hdisp * 9 == m->vdisp * 16 ? 2 : m->hdisp * 3 == m->vdisp * 4 ? 1 : 0;
+    if (m->vic == 2 || m->vic == 1) aspect = 1;
+    pb[2] = (u8)(aspect << 4 | 8);                                  /* picture aspect, active = same */
+    pb[3] = sink.qs ? 2 << 2 : 0;                                   /* full range, where the sink can be told */
+    pb[4] = m->vic;
+    u8 sum = (u8)(b[0] + b[1] + b[2]);
+    for (int i = 1; i <= 13; i++) sum += pb[i];
+    pb[0] = (u8)(0x100 - sum);
+    u32 ctl = rd(TR(t, DIP_CTL)) & ~DIP_EN_AVI;
+    wr(TR(t, DIP_CTL), ctl);
+    for (int i = 0; i < 32; i += 4)
+        wr(TR(t, DIP_AVI_DATA) + (u32)i, (u32)(b[i] | b[i + 1] << 8 | b[i + 2] << 16 | (u32)b[i + 3] << 24));
+    wrp(TR(t, DIP_CTL), ctl | DIP_EN_AVI);
+}
+
+/* ---------------------------------------------------------------- audio */
+static u32 aud_pixclk(u32 clock)
+{
+    static const u32 c[] = { 25175, 25200, 27000, 27027, 54000, 54054, 74176, 74250, 148352, 148500 };
+    for (u32 i = 0; i < sizeof c / sizeof c[0]; i++) if (c[i] == clock) return i << 16;
+    return 1u << 16;                                                /* 25.2 MHz: bspec's default */
+}
+
+/* Linux: hsw_audio_codec_enable, hsw_hdmi_audio_config_update (N automatic) */
+static void audio_on(int p, u32 clock)
+{
+    u32 t = rd(AUD_PIN_ELD_CP_VLD);
+    t |= AUDIO_OUTPUT_ENABLE(p);
+    t &= ~AUDIO_ELD_VALID(p);
+    wr(AUD_PIN_ELD_CP_VLD, t);
+    wr(AUD_DIP_ELD_CTRL(p), rd(AUD_DIP_ELD_CTRL(p)) & ~ELD_ADDRESS_MASK);
+    for (int i = 0; i < sink.eld_len / 4; i++)
+        wr(AUD_EDID_DATA(p), (u32)(sink.eld[i * 4] | sink.eld[i * 4 + 1] << 8 | sink.eld[i * 4 + 2] << 16 |
+                                   (u32)sink.eld[i * 4 + 3] << 24));
+    wr(AUD_PIN_ELD_CP_VLD, rd(AUD_PIN_ELD_CP_VLD) | AUDIO_ELD_VALID(p));
+    u32 cfg = rd(AUD_CFG(p));
+    cfg &= ~(AUD_N_VALUE_INDEX | AUD_PIXCLK_MASK | AUD_N_PROG_ENABLE);
+    cfg |= aud_pixclk(clock);
+    wr(AUD_CFG(p), cfg);
+    wr(AUD_M_CTS(p), rd(AUD_M_CTS(p)) & ~(AUD_M_CTS_M_PROG_ENABLE | AUD_M_CTS_M_VALUE_INDEX));
+    say("audio: ELD (%d bytes) to pipe %c, pixel clock code %u", sink.eld_len, 'A' + p, aud_pixclk(clock) >> 16);
+}
+static void audio_off(int p)
+{
+    u32 cfg = rd(AUD_CFG(p));
+    cfg &= ~(AUD_N_VALUE_INDEX | (0xFFu << 20) | (0xFFFu << 4));
+    cfg |= AUD_N_PROG_ENABLE;
+    wr(AUD_CFG(p), cfg);
+    wr(AUD_PIN_ELD_CP_VLD, rd(AUD_PIN_ELD_CP_VLD) & ~(AUDIO_ELD_VALID(p) | AUDIO_OUTPUT_ENABLE(p)));
+}
+
+/* ----------------------------------------------------------- the panel */
+/* The pipe whose plane is on (what the firmware lit; vmdos draws there) */
+static int find_source(void)
+{
+    for (int p = 0; p < 3; p++)
+        if (rd(DSPCNTR(p)) & DSP_ENABLE) {
+            u32 s = rd(TR(p, PIPESRC));
+            src_w = ((s >> 16) & 0x1FFF) + 1;
+            src_h = (s & 0x1FFF) + 1;
+            return p;
+        }
+    return -1;
+}
+static int pipe_busy(int p)
+{
+    if (rd(PIPECONF(p)) & PIPECONF_ENABLE) return 1;
+    u32 e = rd(DDI_FUNC_CTL_EDP);
+    if ((e & DDI_FUNC_ENABLE) && (rd(PIPECONF_EDP) & PIPECONF_ENABLE)) {
+        int in = DDI_FUNC_EDP_INPUT(e);
+        int ep = in == 5 ? 1 : in == 6 ? 2 : 0;
+        if (ep == p) return 1;
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------- the watermarks */
+/* Linux: ilk_compute_pri_wm (level 0, method 1), hsw_compute_linetime_wm */
+static void watermarks(int p, const struct mode *m, u32 pixel_rate, int cpp)
+{
+    u64 sskpd = rd64(MCH_SSKPD);
+    u32 lat = (u32)(sskpd >> 56) & 0xFF;                            /* 0.1 us */
+    if (!lat) lat = (u32)sskpd & 0xF;
+    if (!lat) lat = 20;
+    u64 bytes = ((u64)pixel_rate * (u32)cpp * lat + 9999) / 10000;
+    u32 pri = (u32)((bytes + 63) / 64) + 2;
+    if (pri > 127) pri = 127;                                       /* IVB/HSW level 0 maximum */
+    wr(WM0_PIPE(p), pri << 16);
+    u32 lt = ((u32)m->htot * 8000 + m->clock / 2) / m->clock;
+    u32 ips = ((u32)m->htot * 8000 + cdclk / 2) / cdclk;
+    wr(PIPE_WM_LINETIME(p), (ips & 0x1FF) << 16 | (lt & 0x1FF));
+    say("watermarks: pipe %c WM0 %u (latency %u.%u us), line time %u", 'A' + p, pri, lat / 10, lat % 10, lt);
+}
+static void lp_watermarks_off(void)
+{
+    if (!lp_saved) { for (int n = 1; n <= 3; n++) saved_lp[n - 1] = rd(WM_LP(n)); lp_saved = 1; }
+    for (int n = 3; n >= 1; n--) {                                  /* Linux: _ilk_disable_lp_wm, 3 first */
+        u32 v = rd(WM_LP(n));
+        if (v & WM_LP_EN) wr(WM_LP(n), v & ~WM_LP_EN);
+    }
+}
+static void lp_watermarks_back(void)
+{
+    if (!lp_saved) return;
+    for (int n = 1; n <= 3; n++) wr(WM_LP(n), saved_lp[n - 1]);
+    lp_saved = 0;
+}
+
+/* --------------------------------------------------------------- power */
+static int power_well_on(void)
+{
+    u32 v = rd(PWR_WELL_CTL2);
+    if (!(v & PWR_WELL_REQ)) wr(PWR_WELL_CTL2, v | PWR_WELL_REQ);
+    if (wait_bits(PWR_WELL_CTL2, PWR_WELL_STATE, PWR_WELL_STATE, 20000)) {
+        say("the display power well won't come on (%08x)", rd(PWR_WELL_CTL2));
+        return -1;
+    }
+    outb(0x3C2, inb(0x3CC));        /* Linux: hsw_power_well_post_enable (VGA MSR, else unclaimed-register errors) */
+    return 0;
+}
+
+/* ---------------------------------------------------------------- off */
+static void hdmi_off(void)
+{
+    if (!lit) return;
+    if (adopted) {                                                  /* the firmware's picture stays */
+        audio_off(lpipe);
+        say("audio off on pipe %c (the firmware's HDMI picture stays)", 'A' + lpipe);
+        lit = adopted = 0; lpipe = lport = -1;
+        if (KAPI_HAS(audio_rescan)) K->audio_rescan();
+        return;
+    }
+    int p = lpipe, t = lpipe, port = lport;
+    if (lpipe >= 0) {
+        audio_off(p);
+        wr(DSPCNTR(p), 0); wrp(DSPSURF(p), 0);                      /* the plane */
+        wrp(PIPECONF(t), rd(PIPECONF(t)) & ~PIPECONF_ENABLE);       /* the pipe */
+        if (wait_bits(PIPECONF(t), PIPECONF_ACTIVE, 0, 100000)) say("off: pipe %c won't stop", 'A' + p);
+        wr(TR(t, DDI_FUNC_CTL), rd(TR(t, DDI_FUNC_CTL)) & ~(DDI_FUNC_ENABLE | DDI_FUNC_PORT_MASK));
+        wr(PF_CTL(p), 0); wr(PF_WIN_POS(p), 0); wr(PF_WIN_SZ(p), 0);
+        wr(TR(t, DIP_CTL), rd(TR(t, DIP_CTL)) & ~DIP_EN_ALL);
+        wr(WM0_PIPE(p), 0);
+    }
+    if (port >= 0) {
+        u32 b = rd(DDI_BUF_CTL(port));
+        if (b & DDI_BUF_ENABLE) { wr(DDI_BUF_CTL(port), b & ~DDI_BUF_ENABLE); wait_bits(DDI_BUF_CTL(port), DDI_BUF_IS_IDLE, DDI_BUF_IS_IDLE, 1000); }
+        if (lpipe >= 0) wr(TRANS_CLK_SEL(t), 0);
+        wr(PORT_CLK_SEL(port), PORT_CLK_SEL_NONE);
+    }
+    if (lpll >= 0) wrp(WRPLL_CTL(lpll), rd(WRPLL_CTL(lpll)) & ~WRPLL_ENABLE);
+    lp_watermarks_back();
+    lit = 0; lpipe = lpll = -1;
+    say("HDMI off (port %c)", port >= 0 ? port_name[port] : '?');
+    lport = -1;
+    if (KAPI_HAS(audio_rescan)) K->audio_rescan();
+}
+
+/* ----------------------------------------------------------------- on */
+/* The firmware left the port on: say what feeds it, then shut that down
+   (as hdmi_off, for whatever transcoder, pipe and WRPLL it used), so it can
+   be lit as here. Not when it is fed from the panel's own pipe. */
+static int take_over(int port)
+{
+    u32 buf = rd(DDI_BUF_CTL(port)), clk = rd(PORT_CLK_SEL(port));
+    int t = -1;
+    for (int c = 0; c < 3 && t < 0; c++) {
+        u32 f = rd(TR(c, DDI_FUNC_CTL));
+        if ((f & DDI_FUNC_ENABLE) && (int)((f >> 28) & 7) == port) t = c;
+    }
+    if (t < 0) {
+        say("port %c is on (DDI_BUF_CTL %08x, clock %08x) with no transcoder feeding it: turning it off first",
+            port_name[port], buf, clk);
+    } else {
+        u32 f = rd(TR(t, DDI_FUNC_CTL));
+        say("port %c is on: transcoder %c feeds it, %s mode, %ux%u, PIPECONF %08x, plane %08x: taking it over",
+            port_name[port], 'A' + t, ((f >> 24) & 7) == 0 ? "HDMI" : ((f >> 24) & 7) == 1 ? "DVI" : "DP",
+            (rd(TR(t, HTOTAL)) & 0x1FFF) + 1, (rd(TR(t, VTOTAL)) & 0x1FFF) + 1, rd(PIPECONF(t)), rd(DSPCNTR(t)));
+        if (t == src_pipe) { say("that's the panel's pipe: left alone"); return -1; }
+        audio_off(t);
+        wr(DSPCNTR(t), 0); wrp(DSPSURF(t), 0);
+        wrp(PIPECONF(t), rd(PIPECONF(t)) & ~PIPECONF_ENABLE);
+        if (wait_bits(PIPECONF(t), PIPECONF_ACTIVE, 0, 100000)) say("pipe %c won't stop", 'A' + t);
+        wr(TR(t, DDI_FUNC_CTL), rd(TR(t, DDI_FUNC_CTL)) & ~(DDI_FUNC_ENABLE | DDI_FUNC_PORT_MASK));
+        wr(PF_CTL(t), 0); wr(PF_WIN_POS(t), 0); wr(PF_WIN_SZ(t), 0);
+        wr(TR(t, DIP_CTL), rd(TR(t, DIP_CTL)) & ~DIP_EN_ALL);
+        wr(TRANS_CLK_SEL(t), 0);
+    }
+    wr(DDI_BUF_CTL(port), buf & ~DDI_BUF_ENABLE);
+    if (wait_bits(DDI_BUF_CTL(port), DDI_BUF_IS_IDLE, DDI_BUF_IS_IDLE, 1000)) say("port %c: its buffer won't go idle", port_name[port]);
+    wr(PORT_CLK_SEL(port), PORT_CLK_SEL_NONE);
+    u32 sel = clk >> 29;
+    if (sel == 4 || sel == 5) {                                     /* a WRPLL: off unless another port uses it */
+        int other = 0;
+        for (int q = 0; q < 5; q++) if (q != port && rd(PORT_CLK_SEL(q)) == clk) other = 1;
+        if (!other) wrp(WRPLL_CTL(sel - 4), rd(WRPLL_CTL(sel - 4)) & ~WRPLL_ENABLE);
+    }
+    return 0;
+}
+
+/* The firmware lit the port itself, in HDMI mode (a laptop with its lid
+   closed at boot): its picture is right, only the audio is missing. Keep
+   all of it; give the pipe the monitor's ELD and turn its audio on. */
+static int adopt(int port, int t)
+{
+    u32 f = rd(TR(t, DDI_FUNC_CTL));
+    struct mode m;
+    memset(&m, 0, sizeof m);
+    m.hdisp = (u16)((rd(TR(t, HTOTAL)) & 0x1FFF) + 1); m.htot = (u16)(((rd(TR(t, HTOTAL)) >> 16) & 0x1FFF) + 1);
+    m.hss = (u16)((rd(TR(t, HSYNC)) & 0x1FFF) + 1);    m.hse = (u16)(((rd(TR(t, HSYNC)) >> 16) & 0x1FFF) + 1);
+    m.vdisp = (u16)((rd(TR(t, VTOTAL)) & 0x1FFF) + 1); m.vtot = (u16)(((rd(TR(t, VTOTAL)) >> 16) & 0x1FFF) + 1);
+    m.vss = (u16)((rd(TR(t, VSYNC)) & 0x1FFF) + 1);    m.vse = (u16)(((rd(TR(t, VSYNC)) >> 16) & 0x1FFF) + 1);
+    m.phsync = !!(f & DDI_FUNC_PHSYNC); m.pvsync = !!(f & DDI_FUNC_PVSYNC);
+    /* the pixel clock: from its WRPLL (Linux: hsw_ddi_calc_wrpll_link, x2),
+       else a mode with the same timings */
+    u32 sel = rd(PORT_CLK_SEL(port)) >> 29;
+    if (sel == 4 || sel == 5) {
+        u32 v = rd(WRPLL_CTL(sel - 4));
+        u32 r2 = v & 0xFF, pd = (v >> 8) & 0x3F, n2 = (v >> 16) & 0xFF;
+        if (r2 && pd) m.clock = (u32)((u64)LC_FREQ * 200 * n2 / ((u64)pd * r2));
+    }
+    if (!m.clock) {
+        for (int i = 0; i < NKNOWN && !m.clock; i++)
+            if (known[i].hdisp == m.hdisp && known[i].vdisp == m.vdisp && known[i].htot == m.htot && known[i].vtot == m.vtot)
+                m.clock = known[i].clock;
+        if (!m.clock && sink.have_pref && sink.pref.htot == m.htot && sink.pref.vtot == m.vtot) m.clock = sink.pref.clock;
+    }
+    /* the audio clock table wants Linux's exact values (148352 for 148.35 MHz, ...) */
+    static const u32 exact[] = { 25175, 25200, 27000, 27027, 54000, 54054, 74176, 74250, 148352, 148500 };
+    for (u32 i = 0; i < sizeof exact / sizeof exact[0]; i++)
+        if (m.clock + 2 >= exact[i] && m.clock <= exact[i] + 2) m.clock = exact[i];
+    m.vic = (u8)vic_of(&m);
+    say("port %c: the firmware lit it (transcoder %c, HDMI mode, %ux%u@%u, %u kHz, clock select %u): kept as it is",
+        port_name[port], 'A' + t, m.hdisp, m.vdisp, refresh(&m), m.clock, sel);
+    if (!(sink.hdmi && sink.audio && sink.eld_len)) { say("the monitor has no audio (or isn't HDMI): nothing to add"); return -1; }
+    if (want_noaudio) { say("noaudio: nothing to add"); return -1; }
+    if (power_well_on()) return -1;                                 /* the audio controller in the GPU needs it */
+    audio_on(t, m.clock);
+    cur = m;
+    lit = adopted = 1; lport = port; lpipe = t; lpll = -1;
+    say("HDMI sound on: port %c, pipe %c (the firmware's picture)", port_name[port], 'A' + t);
+    if (KAPI_HAS(audio_rescan)) {
+        K->hda_display_clock(cdclk);
+        K->audio_rescan();
+        say("sound: vmdos looks for the HDMI output now (Ctrl+Shift+F2 switches to it; audio=hdmi does at boot)");
+    }
+    return 0;
+}
+
+static int ports_to_try(int *list)
+{
+    int n = 0;
+    u32 straps = rd(SFUSE_STRAP);
+    for (int port = 1; port <= 3; port++) {
+        if (want_port >= 0 && port != want_port) continue;
+        int fused = port == 1 ? !!(straps & SFUSE_DDIB) : port == 2 ? !!(straps & SFUSE_DDIC) : !!(straps & SFUSE_DDID);
+        if (want_port < 0) {
+            if (vbt_ok && !(vports[port].present && vports[port].dvi)) continue;   /* the VBT says: not TMDS */
+            if (!vbt_ok && !fused) continue;
+        }
+        list[n++] = port;
+    }
+    return n;
+}
+
+static int hdmi_on(void)
+{
+    if (lit) hdmi_off();
+    if (power_well_on()) return -1;
+
+    src_pipe = find_source();
+    if (src_pipe < 0) { say("no plane is on: nothing to show (is this a UEFI boot with the panel lit?)"); return -1; }
+    u32 scntr = rd(DSPCNTR(src_pipe));
+    int fmt = (int)DSP_FORMAT(scntr);
+    int cpp = fmt == 2 ? 1 : (fmt == 5 || fmt == 3 || fmt == 4) ? 2 : fmt == 0xC ? 8 : 4;
+    say("the panel: pipe %c, %ux%u, plane format %x (%d bytes a pixel), surface %08x stride %u",
+        'A' + src_pipe, src_w, src_h, fmt, cpp, rd(DSPSURF(src_pipe)), rd(DSPSTRIDE(src_pipe)));
+
+    /* which port: one the VBT calls HDMI/DVI with a monitor answering on its
+       DDC. One the firmware left on is read too, then taken over. */
+    int list[3], n = ports_to_try(list), port = -1;
+    for (int i = 0; i < n && port < 0; i++) {
+        int pt = list[i];
+        if (read_edid(vports[pt].ddc_pin) == 0) port = pt;
+        else say("port %c: no monitor answers on DDC pin %d%s", port_name[pt], vports[pt].ddc_pin,
+                 rd(DDI_BUF_CTL(pt)) & DDI_BUF_ENABLE ? " (the port is on)" : "");
+    }
+    if (port >= 0 && (rd(DDI_BUF_CTL(port)) & DDI_BUF_ENABLE)) {
+        int ft = -1;
+        for (int c = 0; c < 3 && ft < 0; c++) {
+            u32 f = rd(TR(c, DDI_FUNC_CTL));
+            if ((f & DDI_FUNC_ENABLE) && (int)((f >> 28) & 7) == port) ft = c;
+        }
+        u32 f = ft >= 0 ? rd(TR(ft, DDI_FUNC_CTL)) : 0;
+        if (ft >= 0 && ((f >> 24) & 7) == 0 && (rd(PIPECONF(ft)) & PIPECONF_ENABLE) && !want_dvi && !want_w)
+            return adopt(port, ft);                                 /* HDMI already: add the sound */
+        if (take_over(port)) return -1;
+    }
+
+    int p = -1;
+    for (int c = 1; c <= 2 && p < 0; c++) if (c != src_pipe && !pipe_busy(c)) p = c;
+    if (p < 0) { say("pipes B and C are both in use"); return -1; }
+
+    if (port < 0) { say("no HDMI monitor found%s", n ? "" : " (no HDMI port in the VBT)"); return -1; }
+    say("port %c: \"%s\" %s, %s%s, EDID %d block%s", port_name[port], sink.name[0] ? sink.name : "?",
+        sink.hdmi ? "HDMI" : "DVI", sink.audio ? "audio" : "no audio", sink.qs ? ", range selectable" : "",
+        sink.blocks, sink.blocks == 1 ? "" : "s");
+    if (sink.have_pref)
+        say("its preferred mode: %ux%u@%u (%u kHz)%s", sink.pref.hdisp, sink.pref.vdisp, refresh(&sink.pref),
+            sink.pref.clock, sink.pref.interlace ? " interlaced" : "");
+
+    u32 limit = 300000;
+    if (cdclk < limit) limit = cdclk;
+    if (vports[port].max_tmds && (u32)vports[port].max_tmds < limit) limit = (u32)vports[port].max_tmds;
+    struct mode m;
+    if (pick_mode(limit, &m)) { say("no mode within %u kHz", limit); return -1; }
+    int hdmi = sink.hdmi && !want_dvi;
+    int audio = hdmi && sink.audio && sink.eld_len && !want_noaudio;
+    say("mode %ux%u@%u, %u kHz, %csync %cvsync, VIC %u, %s%s", m.hdisp, m.vdisp, refresh(&m), m.clock,
+        m.phsync ? '+' : '-', m.pvsync ? '+' : '-', m.vic, hdmi ? "HDMI" : "DVI", audio ? " with audio" : "");
+
+    /* the panel fitter: the panel's picture, its shape kept, centered */
+    u32 dw = m.hdisp, dh = m.vdisp, px = 0, py = 0;
+    int fit = src_w != m.hdisp || src_h != m.vdisp;
+    if (fit) {
+        if ((u64)m.hdisp * src_h > (u64)m.vdisp * src_w) dw = (src_w * m.vdisp + src_h / 2) / src_h;
+        else dh = (src_h * m.hdisp + src_w / 2) / src_w;
+        dw &= ~1u; dh &= ~1u;
+        px = (m.hdisp - dw) / 2; py = (m.vdisp - dh) / 2;
+    }
+    u32 pixel_rate = m.clock;
+    if (fit && (u64)src_w * src_h > (u64)dw * dh) pixel_rate = (u32)((u64)m.clock * src_w * src_h / ((u64)dw * dh));
+    if (pixel_rate > cdclk) { say("pixel rate %u kHz over the display clock %u", pixel_rate, cdclk); return -1; }
+
+    /* a free WRPLL */
+    int pll = -1;
+    for (int i = 0; i < 2 && pll < 0; i++) if (!(rd(WRPLL_CTL(i)) & WRPLL_ENABLE)) pll = i;
+    if (pll < 0) { say("both WRPLLs are in use"); return -1; }
+    unsigned r2, n2, pd;
+    wrpll_calc(m.clock * 1000, &r2, &n2, &pd);
+    u32 got = (u32)((u64)LC_FREQ * 200 * n2 / ((u64)pd * r2));     /* kHz (Linux: hsw_ddi_calc_wrpll_link, x2) */
+    say("WRPLL%d: r2 %u n2 %u p %u = %u kHz", pll + 1, r2, n2, pd, got);
+
+    int t = p;                                                      /* transcoder = pipe */
+    u32 saved_bits = rd(DDI_BUF_CTL(port)) & DDI_BUF_PORT_REVERSAL;
+    int level = vports[port].level;
+    if (level < 0 || level >= 12) level = 6;                        /* Linux's Haswell default */
+
+    lp_watermarks_off();
+    lport = port; lpipe = p; lpll = pll; lit = 1;                   /* (so off can undo a partial on) */
+
+    /* clock */
+    wrp(WRPLL_CTL(pll), WRPLL_ENABLE | WRPLL_REF_LCPLL | r2 | pd << 8 | n2 << 16);
+    udelay(20);
+    /* Linux: intel_ddi_pre_enable_hdmi */
+    wr(PORT_CLK_SEL(port), PORT_CLK_SEL_WRPLL((u32)pll));
+    wr(DDI_BUF_TRANS_LO(port, 9), hsw_hdmi_trans[level][0]);
+    wr(DDI_BUF_TRANS_HI(port, 9), hsw_hdmi_trans[level][1]);
+    wr(TRANS_CLK_SEL(t), TRANS_CLK_SEL_PORT((u32)port));
+    wr(TR(t, DIP_CTL), rd(TR(t, DIP_CTL)) & ~DIP_EN_ALL);
+    if (hdmi) write_avi(t, &m);
+    /* Linux: haswell_crtc_enable */
+    wr(TR(t, VSYNCSHIFT), 0);
+    wr(TR(t, HTOTAL), (u32)(m.hdisp - 1) | (u32)(m.htot - 1) << 16);
+    wr(TR(t, HBLANK), (u32)(m.hdisp - 1) | (u32)(m.htot - 1) << 16);
+    wr(TR(t, HSYNC),  (u32)(m.hss - 1) | (u32)(m.hse - 1) << 16);
+    wr(TR(t, VTOTAL), (u32)(m.vdisp - 1) | (u32)(m.vtot - 1) << 16);
+    wr(TR(t, VBLANK), (u32)(m.vdisp - 1) | (u32)(m.vtot - 1) << 16);
+    wr(TR(t, VSYNC),  (u32)(m.vss - 1) | (u32)(m.vse - 1) << 16);
+    wr(TR(p, PIPESRC), (src_w - 1) << 16 | (src_h - 1));
+    wr(TR(t, PIPE_MULT), 0);
+    wrp(PIPECONF(t), 0);                                            /* progressive, no dither (8 bpc) */
+    if (fit) {
+        wr(PF_CTL(p), PF_ENABLE | PF_FILTER_MED_3x3 | PF_PIPE_SEL(p));
+        wr(PF_WIN_POS(p), px << 16 | py);
+        wr(PF_WIN_SZ(p), dw << 16 | dh);
+        say("panel fitter: %ux%u -> %ux%u at %u,%u", src_w, src_h, dw, dh, px, py);
+    } else {
+        wr(PF_CTL(p), 0);
+    }
+    wr(TR(t, DDI_FUNC_CTL), DDI_FUNC_ENABLE | DDI_FUNC_PORT(port) | (hdmi ? DDI_FUNC_MODE_HDMI : DDI_FUNC_MODE_DVI) |
+                            DDI_FUNC_BPC_8 | (m.pvsync ? DDI_FUNC_PVSYNC : 0) | (m.phsync ? DDI_FUNC_PHSYNC : 0));
+    watermarks(p, &m, pixel_rate, cpp);
+    wrp(PIPECONF(t), PIPECONF_ENABLE);
+    u32 dsl = rd(PIPEDSL(p)) & 0x1FFF, moving = 0;                  /* the pipe running: its scanline moves */
+    for (int i = 0; i < 1000 && !moving; i++) { udelay(10); moving = (rd(PIPEDSL(p)) & 0x1FFF) != dsl; }
+    if (!moving) say("pipe %c: the scanline doesn't move (PIPECONF %08x)", 'A' + p, rd(PIPECONF(t)));
+    /* Linux: intel_enable_ddi_hdmi */
+    wrp(DDI_BUF_CTL(port), saved_bits | DDI_BUF_ENABLE);
+    if (audio) audio_on(p, m.clock);
+    /* Haswell: a second pipe on, two frames on the first before planes */
+    mdelay(50);
+    /* the plane: the panel's surface, no pipe gamma or CSC (pipe B's are unset) */
+    wr(CURCNTR(p), 0);
+    wr(DSPCNTR(p), scntr & ~(DSP_GAMMA_ENABLE | DSP_PIPE_CSC_ENABLE));
+    wr(DSPSTRIDE(p), rd(DSPSTRIDE(src_pipe)));
+    wr(DSPOFFSET(p), rd(DSPOFFSET(src_pipe)));
+    wrp(DSPSURF(p), rd(DSPSURF(src_pipe)));
+    cur = m;
+    say("HDMI on: port %c, pipe %c, %ux%u@%u%s", port_name[port], 'A' + p, m.hdisp, m.vdisp, refresh(&m),
+        audio ? ", audio on" : "");
+
+    if (audio && KAPI_HAS(audio_rescan)) {
+        K->hda_display_clock(cdclk);
+        K->audio_rescan();
+        say("sound: vmdos looks for the HDMI output now (Ctrl+Shift+F2 switches to it; audio=hdmi does at boot)");
+    } else if (audio) {
+        say("sound: this vmdos can't be told to look again for the HDMI output");
+    }
+    return 0;
+}
+
+/* ------------------------------------------------------- the commands */
+static int parse_args(const char *a)
+{
+    while (a && *a) {
+        while (*a == ' ') a++;
+        if (!strncmp(a, "port=", 5)) {
+            char c = (char)toupper(a[5]);
+            want_port = c == 'B' ? 1 : c == 'C' ? 2 : c == 'D' ? 3 : -1;
+        } else if (!strncmp(a, "mode=", 5)) {
+            char *e;
+            want_w = (u16)strtoul(a + 5, &e, 10);
+            want_h = (u16)(*e == 'x' || *e == 'X' ? strtoul(e + 1, &e, 10) : 0);
+            want_hz = (u16)(*e == '@' ? strtoul(e + 1, &e, 10) : 0);
+            if (!want_w || !want_h) want_w = want_h = want_hz = 0;
+        } else if (!strncmp(a, "dvi", 3)) {
+            want_dvi = 1;
+        } else if (!strncmp(a, "noaudio", 7)) {
+            want_noaudio = 1;
+        } else if (!strncmp(a, "auto", 4)) {
+            want_port = -1; want_w = want_h = want_hz = 0; want_dvi = want_noaudio = 0;
+        }
+        while (*a && *a != ' ') a++;
+    }
+    return 0;
+}
+
+static int control(int op, void *vbuf, unsigned len)
+{
+    char *buf = vbuf;
+    if (op == VMD_CTL_STATUS) {
+        int n = snprintf(buf, len, "hswhdmi: Intel %04x, display clock %u kHz, HDMI %s", gpu_dev, cdclk,
+                         lit ? (adopted ? "on (the firmware's picture, our sound)" : "on") : "off");
+        if (lit && n < (int)len)
+            n += snprintf(buf + n, len - n, ": port %c pipe %c %ux%u@%u \"%s\"", port_name[lport], 'A' + lpipe,
+                          cur.hdisp, cur.vdisp, refresh(&cur), sink.name);
+        if (n < (int)len) n += snprintf(buf + n, len - n, "\r\n");
+        for (const char *s = logbuf; *s && n + 3 < (int)len; s++) {
+            if (*s == '\n') buf[n++] = '\r';
+            buf[n++] = *s;
+        }
+        buf[n < (int)len ? n : (int)len - 1] = 0;
+        return 0;
+    }
+    if (op == VMD_CTL_SCAN) { snprintf(buf, len, "hswhdmi: nothing to scan (VMMOD hswhdmi on | off | regs)"); return 0; }
+    /* VMD_CTL_SET: "on [args]", "off", "regs", or just settings (then on) */
+    char cmd[128];
+    strncpy(cmd, buf, sizeof cmd - 1);
+    cmd[sizeof cmd - 1] = 0;
+    for (char *c = cmd; *c; c++) *c = (char)tolower(*c);           /* DOS users type in capitals */
+    if (!strncmp(cmd, "off", 3)) {
+        hdmi_off();
+        snprintf(buf, len, "hswhdmi: HDMI off");
+        return 0;
+    }
+    if (!strncmp(cmd, "regs", 4)) {
+        int p = lpipe < 0 ? 1 : lpipe, port = lport < 0 ? 1 : lport;
+        snprintf(buf, len,
+                 "PWR_WELL %08x LCPLL %08x WRPLL1 %08x WRPLL2 %08x\r\n"
+                 "PORT_CLK_SEL %08x DDI_BUF_CTL %08x TRANS_CLK_SEL %08x\r\n"
+                 "DDI_FUNC_CTL %08x PIPECONF %08x PIPESRC %08x PIPEDSL %04x\r\n"
+                 "HTOTAL %08x VTOTAL %08x PF_CTL %08x PF_SZ %08x\r\n"
+                 "DSPCNTR %08x DSPSURF %08x DIP_CTL %08x WM0 %08x WM_LP %08x %08x %08x\r\n"
+                 "AUD_PIN_ELD_CP_VLD %08x AUD_CFG %08x  eDP FUNC %08x",
+                 rd(PWR_WELL_CTL2), rd(LCPLL_CTL), rd(WRPLL_CTL(0)), rd(WRPLL_CTL(1)),
+                 rd(PORT_CLK_SEL(port)), rd(DDI_BUF_CTL(port)), rd(TRANS_CLK_SEL(p)),
+                 rd(TR(p, DDI_FUNC_CTL)), rd(PIPECONF(p)), rd(TR(p, PIPESRC)), rd(PIPEDSL(p)) & 0x1FFF,
+                 rd(TR(p, HTOTAL)), rd(TR(p, VTOTAL)), rd(PF_CTL(p)), rd(PF_WIN_SZ(p)),
+                 rd(DSPCNTR(p)), rd(DSPSURF(p)), rd(TR(p, DIP_CTL)), rd(WM0_PIPE(p)), rd(WM_LP(1)), rd(WM_LP(2)), rd(WM_LP(3)),
+                 rd(AUD_PIN_ELD_CP_VLD), rd(AUD_CFG(p)), rd(DDI_FUNC_CTL_EDP));
+        return 0;
+    }
+    parse_args(!strncmp(cmd, "on", 2) ? cmd + 2 : cmd);
+    int e = hdmi_on();
+    snprintf(buf, len, "hswhdmi: %s (VMMOD hswhdmi shows the steps)", e ? "couldn't light HDMI" : "HDMI on");
+    return e ? 1 : 0;
+}
+
+/* ---------------------------------------------------------------- init */
+static int hsw_init(const struct vmd_kapi *k)
+{
+    if (vmdlib_init(k, 64 << 10)) return 1;
+    u32 id = K->pci_read(&gpu, 0);
+    gpu_dev = (u16)(id >> 16);
+    if ((id & 0xFFFF) != 0x8086 || !is_haswell(gpu_dev)) {
+        printf("hswhdmi: 00:02.0 is %04x:%04x, not Haswell graphics\n", id & 0xFFFF, gpu_dev);
+        vmdlib_exit();
+        return VMD_ERR_NODEV;
+    }
+    mmio = (volatile u8 *)K->map_bar(&gpu, 0, 2 << 20);
+    if (!mmio) { printf("hswhdmi: can't map the GPU's registers\n"); vmdlib_exit(); return 2; }
+    K->pci_write(&gpu, 0x04, K->pci_read(&gpu, 0x04) | 0x06);      /* memory, bus master */
+    cdclk = read_cdclk();
+    say("Intel %04x (Haswell%s), display clock %u kHz", gpu_dev, is_ult(gpu_dev) ? " ULT" : "", cdclk);
+    read_vbt();
+    if (KAPI_HAS(set_control)) K->set_control(control);
+    /* the load line's settings come through VMMOD's own command afterwards
+       ("VMMOD hswhdmi on port=c"); at load, the defaults */
+    if (hdmi_on()) say("not lit now; VMMOD hswhdmi on [port=b|c|d] [mode=WxH[@Hz]] [dvi] [noaudio] tries again");
+    return 0;                                                       /* loaded either way: it can try again */
+}
+
+const struct vmd_module vmd_module = { VMD_MAGIC, VMD_ABI, "hswhdmi", "Intel Haswell HDMI port, picture and sound", 0, hsw_init };

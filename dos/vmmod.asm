@@ -265,11 +265,58 @@ load:   ; the file: as given if it has a '\', ':' or '.', else C:\LIB\MODULES\na
         call vmapi
         or ax, ax
         jnz err
-        mov si, msg_started
+        or cx, cx
+        jz .own
+.cards: mov si, msg_started
         call putz
         mov ax, cx
         call putdec
         mov si, msg_cards
+        call putz
+        jmp exit0
+        ; no network card: a module that drives something else (HSWHDMI:
+        ; a graphics port) says what it did through its own status
+.own:   mov si, path                    ; its name: the file's base name
+        mov bx, si
+.bn:    lodsb
+        or al, al
+        jz .bnd
+        cmp al, '\'
+        je .bs
+        cmp al, ':'
+        jne .bn
+.bs:    mov bx, si
+        jmp .bn
+.bnd:   mov si, bx
+        mov di, line
+.bc:    lodsb
+        cmp al, '.'
+        je .bz
+        stosb
+        or al, al
+        jnz .bc
+        dec di
+.bz:    mov byte [di], 0
+        mov ax, 564Fh
+        mov bl, 8
+        mov si, line
+        push cs
+        pop es
+        mov di, buf
+        mov cx, CHUNK
+        call vmapi
+        or ax, ax
+        jnz .none                       ; no status of its own
+        mov si, buf
+        call putz
+        mov si, crlf
+        call putz
+        jmp exit0
+.none:  mov si, msg_started
+        call putz
+        mov si, line
+        call putz
+        mov si, msg_nocard
         call putz
         jmp exit0
 
@@ -475,7 +522,8 @@ msg_fw      db "  firmware ", 0
 msg_started db "Started: ", 0
 msg_cards   db " card(s) found. VMNIC lists them.", 13, 10, 0
 msg_nofile  db "Can't open it.", 13, 10, 0
-msg_nomod   db "No such module (or it has no card). VMMOD alone lists them.", 13, 10, 0
+msg_nomod   db "No such module (or it has no card or commands). VMMOD alone lists them.", 13, 10, 0
+msg_nocard  db " (no network card).", 13, 10, 0
 msg_nodev   db "It found no card it drives (LSPCI lists them).", 13, 10, 0
 dot         db ".", 0
 msg_gaveup  db 13, 10, "No answer: it's still busy. Try again later.", 13, 10, 0

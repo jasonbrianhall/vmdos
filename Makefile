@@ -415,9 +415,9 @@ LYNX_EXE     := $(wildcard third_party/lynx/bin/LYNX.EXE)
 C_ONLY_DEPS  += $(LYNX_EXE) $(if $(LYNX_EXE),third_party/lynx/LYNX.CFG)
 C_ONLY_MAP   += $(if $(LYNX_EXE),$(LYNX_EXE)=VMDOS/NET/LYNX.EXE third_party/lynx/LYNX.CFG=VMDOS/NET/LYNX.CFG)
 # loadable modules (VMMOD LOAD name) in C:\LIB\MODULES, firmware for them in C:\LIB\FIRMWARE
-C_ONLY_DEPS  += $(BUILD)/modules/ATH9K.VMD $(BUILD)/modules/RTLWIFI.VMD dos/lib/FIRMWARE.TXT
+C_ONLY_DEPS  += $(BUILD)/modules/ATH9K.VMD $(BUILD)/modules/RTLWIFI.VMD $(BUILD)/modules/HSWHDMI.VMD dos/lib/FIRMWARE.TXT
 C_ONLY_MAP   += $(BUILD)/modules/ATH9K.VMD=LIB/MODULES/ATH9K.VMD dos/lib/FIRMWARE.TXT=LIB/FIRMWARE/README.TXT \
-                $(BUILD)/modules/RTLWIFI.VMD=LIB/MODULES/RTLWIFI.VMD
+                $(BUILD)/modules/RTLWIFI.VMD=LIB/MODULES/RTLWIFI.VMD $(BUILD)/modules/HSWHDMI.VMD=LIB/MODULES/HSWHDMI.VMD
 # Firmware put on C: as it is: dos/lib/firmware/<Linux path>, uncompressed
 # (e.g. dos/lib/firmware/rtlwifi/rtl8723befw_36.bin -> C:\LIB\FIRMWARE\rtlwifi\...)
 FIRMWARE_FILES := $(shell find dos/lib/firmware -type f 2>/dev/null)
@@ -925,6 +925,12 @@ $(BUILD)/modules/RTLWIFI.VMD: $(RTLWIFI_OBJS) $(filter-out $(BUILD)/ipxe/drivers
 	ld -m elf_i386 -r -T modules/vmd.ld -o $@ $(filter %.o,$^) $(LIBGCC)
 	@if nm $@ | grep -q ' U '; then echo "$@: undefined symbols:"; nm $@ | grep ' U '; rm -f $@; exit 1; fi
 modules: $(BUILD)/modules/RTLWIFI.VMD
+
+# HSWHDMI.VMD: Intel Haswell graphics' HDMI port lit after boot (the
+# panel's picture on it, and its sound): modules/hswhdmi, from Linux i915.
+$(BUILD)/modules/HSWHDMI.VMD: $(BUILD)/modules/hswhdmi/hswhdmi.o $(BUILD)/modules/vmdlib.o
+	ld -m elf_i386 -r -o $@ $^ $(LIBGCC)
+modules: $(BUILD)/modules/HSWHDMI.VMD
 
 # WIFISIM.VMD: ATH9K.VMD's 802.11 side tested on a pretend card and access
 # point (modules/wifisim), for QEMU with -device pcnet. Not put on C:.
