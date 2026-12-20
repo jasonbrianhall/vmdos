@@ -568,6 +568,11 @@ void DOS_Shell::InputCommand(char * line) {
 	uint16_t len=0;
 	bool current_hist=false; // current command stored in history?
     uint16_t cr;
+    /* Line-editor insert mode, owned by the shell rather than the BIOS
+     * Insert flag (0x417 bit 7), which starts off and would leave the
+     * prompt in overwrite mode. Each prompt starts in insert mode, like
+     * DOSKEY /INSERT; the Insert key toggles it for this line. */
+    bool insert_mode = true;
 
 #if defined(USE_TTF)
 	if(IS_DOSV || IS_PC98_ARCH || ttf_dosv) {
@@ -910,12 +915,7 @@ void DOS_Shell::InputCommand(char * line) {
                 break;
 
             case 0x5200:    /* INS */
-                if (IS_PC98_ARCH) { // INS state handled by IBM PC/AT BIOS, faked for PC-98 mode
-                    extern bool pc98_doskey_insertmode;
-
-                    // NTS: No visible change to the cursor, just like DOSKEY on PC-98 MS-DOS
-                    pc98_doskey_insertmode = !pc98_doskey_insertmode;
-                }
+                insert_mode = !insert_mode;
                 break;
 
             case 0x4F00:	/* END */
@@ -1358,7 +1358,7 @@ void DOS_Shell::InputCommand(char * line) {
                     if(str_index < str_len) {  // Insert Mode Handling
                         col = CURSOR_POS_COL(page);
                         bool delete_lead_byte = false;
-                        if(INT10_GetInsertState()) {
+                        if(insert_mode) {
                             for(uint16_t i = str_len; i > str_index; i--) {
                                 line[i] = line[i - 1];  // Shift buffer to the right
                             }
@@ -1430,7 +1430,7 @@ void DOS_Shell::InputCommand(char * line) {
                         str_len++;
                         size--;
                     }
-                    else if(!INT10_GetInsertState()) {
+                    else if(!insert_mode) {
                         // Overwrite mode: just move to the next position
                         if(str_index == str_len) {
                             line[str_index] = '\0';  // Ensure null-terminated
