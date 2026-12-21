@@ -647,7 +647,10 @@ static bool hdmi_config_pin(int cad, int n, uint8_t stream_tag, uint16_t fmt) {
     verb4(cad, cvt, 0x2, fmt);                            // converter format
     verb(cad, cvt, 0x72D, 1);                             // 2 channels
     verb(cad, cvt, 0x706, stream_tag << 4);               // stream tag, channel 0
-    verb(cad, cvt, 0x70D, 0x01);                          // digital converter on
+    // digital converter on, with Linux's default IEC958 channel status
+    // (convert_from_spdif_status): consumer, L, copy allowed, PCM coder
+    verb(cad, cvt, 0x70E, 0x02);                          // category code: PCM coder
+    verb(cad, cvt, 0x70D, 0x91);                          // DIGEN | COPY | L
     verb(cad, cvt, 0x705, 0);
     unmute_out(cad, cvt);
     verb(cad, n, 0x734, 0x00);                            // channel 0 -> slot 0
