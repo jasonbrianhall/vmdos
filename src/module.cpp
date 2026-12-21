@@ -150,7 +150,7 @@ int k_set_control(int (*fn)(int, void*, unsigned))
     return 0;
 }
 }   // namespace
-extern "C" void audio_hda_display_clock(uint32_t khz);    // audio.cpp
+extern "C" int audio_hda_quirk(const vmd_hda_quirk* q);  // audio.cpp
 extern "C" int audio_rescan(void);                         // sound.c
 namespace {
 
@@ -164,7 +164,7 @@ const vmd_kapi kapi = {
     k_firmware,
     k_map_phys,
     k_set_control,
-    audio_hda_display_clock,
+    audio_hda_quirk,
     audio_rescan,
 };
 

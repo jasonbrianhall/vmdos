@@ -118,6 +118,17 @@ enum {
    and asks again: time doesn't pass inside the call), else an error */
 #define VMD_CTL_PENDING 2
 
+/* HD Audio quirks a driver module supplies (vmd_kapi.hda_quirk): what a
+   chip needs beyond the HD Audio spec, kept out of the kernel. Either may be 0. */
+struct vmd_hda_quirk {
+    /* a controller, before its reset: its PCI ids and registers */
+    void (*controller)(uint16_t vendor, uint16_t device, volatile void *regs);
+    /* a codec (vendor << 16 | device): nid 0 when it is found, before its
+       widgets are read; else a digital (HDMI/DP) pin just powered on.
+       verb(nid, verb, payload): a 12-bit verb with an 8-bit payload */
+    void (*codec)(uint32_t id, int nid, uint32_t (*verb)(int nid, uint32_t verb, uint32_t payload));
+};
+
 struct vmd_kapi {
     uint32_t size;                  /* sizeof(struct vmd_kapi) of the kernel: newer fields past it are missing */
     uint32_t abi;                   /* VMD_ABI */
@@ -160,10 +171,9 @@ struct vmd_kapi {
        [args]), as vmd_netdev_ops.control without the card. Call from init. */
     int (*set_control)(int (*fn)(int op, void *buf, unsigned len));
 
-    /* graphics drivers: the display core clock (kHz) of a Haswell/Broadwell
-       GPU, whose HD Audio controller (in the GPU) derives its link clock
-       from it; 0: unknown (the controller is left as it is) */
-    void (*hda_display_clock)(uint32_t khz);
+    /* a module's HD Audio quirks (struct vmd_hda_quirk), called by the
+       kernel's HD Audio code from then on; one per module, 0 removes it */
+    int (*hda_quirk)(const struct vmd_hda_quirk *q);
 
     /* graphics drivers: look again for HDMI/DisplayPort audio outputs (a
        port just lit, its audio enabled); how many outputs there are now */

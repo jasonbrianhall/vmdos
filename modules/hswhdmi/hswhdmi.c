@@ -901,7 +901,6 @@ static int adopt(int port, int t)
     lit = adopted = 1; lport = port; lpipe = t; lpll = -1;
     say("HDMI sound on: port %c, pipe %c (the firmware's picture)", port_name[port], 'A' + t);
     if (KAPI_HAS(audio_rescan)) {
-        K->hda_display_clock(cdclk);
         K->audio_rescan();
         say("sound: vmdos looks for the HDMI output now (Ctrl+Shift+F2 switches to it; audio=hdmi does at boot)");
     }
@@ -1062,7 +1061,6 @@ static int hdmi_on(void)
         audio ? ", audio on" : "");
 
     if (audio && KAPI_HAS(audio_rescan)) {
-        K->hda_display_clock(cdclk);
         K->audio_rescan();
         say("sound: vmdos looks for the HDMI output now (Ctrl+Shift+F2 switches to it; audio=hdmi does at boot)");
     } else if (audio) {
@@ -1071,7 +1069,46 @@ static int hdmi_on(void)
     return 0;
 }
 
-/* ------------------------------------------------------- the commands */
+/* ------------------------------------------------- HD Audio quirks */
+/* Haswell's HDMI audio, on vmdos's HD Audio code (vmd_kapi.hda_quirk):
+   - the HD Audio controller in the GPU (8086:0A0C, 0C0C, 0D0C; Broadwell
+     160C) clocks its link from the display clock, through EM4/EM5 (Linux:
+     snd_hdac_i915_set_bclk), set before its reset;
+   - Intel's HDMI codec (8086:2807 on) hides its second and third pins and
+     converters, and its per-pipe device lists, until its vendor widget
+     (08h) is told (Linux: intel_haswell_enable_all_pins,
+     intel_haswell_fixup_enable_dp12); before its widgets are read;
+   - a pin just powered on wants 40 ms (Linux: haswell_verify_D0). */
+static void hda_controller(u16 vendor, u16 device, volatile void *regs)
+{
+    if (vendor != 0x8086 || (device != 0x0A0C && device != 0x0C0C && device != 0x0D0C && device != 0x160C)) return;
+    u16 m, n;
+    switch (cdclk) {
+    case 337500: m = 16; n = 225; break;
+    case 540000: m = 4;  n = 90;  break;
+    case 675000: m = 8;  n = 225; break;
+    default:     m = 4;  n = 75;  break;                            /* 450 MHz */
+    }
+    *(volatile u16 *)((volatile u8 *)regs + 0x100C) = m;            /* EM4 */
+    *(volatile u16 *)((volatile u8 *)regs + 0x1010) = n;            /* EM5 */
+    say("HD Audio %04x: link clock from the display clock (%u kHz): M %u N %u", device, cdclk, m, n);
+}
+static void hda_codec(u32 id, int nid, u32 (*verb)(int nid, u32 v, u32 payload))
+{
+    if ((id >> 16) != 0x8086 || (id & 0xFFFF) < 0x2807 || (id & 0xFFFF) > 0x280C) return;
+    if (nid) { mdelay(40); return; }
+    u32 v = verb(0x08, 0xF81, 0);
+    if (v == 0xFFFFFFFF) return;
+    u32 want = v | 0x01 | 0x02;                                     /* all pins/converters, DP 1.2 */
+    if (want != v) {
+        verb(0x08, 0x781, want & 0xFF);
+        say("HD Audio codec %04x: all pins on, device lists on (%02x -> %02x)", id & 0xFFFF, v & 0xFF,
+            verb(0x08, 0xF81, 0) & 0xFF);
+    }
+}
+static const struct vmd_hda_quirk hda_quirk = { hda_controller, hda_codec };
+
+/* ----------------------------------------------------- the commands */
 static int parse_args(const char *a)
 {
     while (a && *a) {
@@ -1166,6 +1203,7 @@ static int hsw_init(const struct vmd_kapi *k)
     say("Intel %04x (Haswell%s), display clock %u kHz", gpu_dev, is_ult(gpu_dev) ? " ULT" : "", cdclk);
     read_vbt();
     if (KAPI_HAS(set_control)) K->set_control(control);
+    if (KAPI_HAS(hda_quirk)) K->hda_quirk(&hda_quirk);             /* before any rescan */
     /* the load line's settings come through VMMOD's own command afterwards
        ("VMMOD hswhdmi on port=c"); at load, the defaults */
     if (hdmi_on()) say("not lit now; VMMOD hswhdmi on [port=b|c|d] [mode=WxH[@Hz]] [dvi] [noaudio] tries again");

@@ -25,12 +25,12 @@ static volatile void *k_map_bar(const struct vmd_pci *d, int bar, uint32_t len) 
 static volatile void *k_map_phys(uint64_t p, uint32_t len) { (void)p; (void)len; return opregion; }
 static int (*ctl_fn)(int, void *, unsigned);
 static int k_set_control(int (*fn)(int, void *, unsigned)) { ctl_fn = fn; return 0; }
-static uint32_t clk_told; static int rescans;
-static void k_clk(uint32_t k) { clk_told = k; }
+static const struct vmd_hda_quirk *quirk_got; static int rescans;
+static int k_quirk(const struct vmd_hda_quirk *q) { quirk_got = q; return 0; }
 static int k_rescan(void) { rescans++; return 3; }
 static volatile uint32_t tk;
 static struct vmd_kapi kapi = { sizeof(struct vmd_kapi), VMD_ABI, k_log, k_logv, 0, 0, k_udelay, &tk,
-    k_pci_read, k_pci_write, k_map_bar, 0, 0, 0, 0, 0, k_map_phys, k_set_control, k_clk, k_rescan };
+    k_pci_read, k_pci_write, k_map_bar, 0, 0, 0, 0, 0, k_map_phys, k_set_control, k_quirk, k_rescan };
 const struct vmd_kapi *K;
 int vmdlib_init(const struct vmd_kapi *k, uint32_t h) { (void)h; K = k; return 0; }
 void vmdlib_exit(void) {}
@@ -218,7 +218,11 @@ int main(void)
     int eldw = 0; uint32_t first = 0;
     for (int i = 0; i < nw; i++) if (wlog[i][0] == 0x65150) { if (!eldw) first = wlog[i][1]; eldw++; }
     CHECK(eldw == sink.eld_len / 4 && first == (uint32_t)(eld[0] | eld[1] << 8 | eld[2] << 16 | eld[3] << 24), "ELD dwords %d", eldw);
-    CHECK(clk_told == 337500 && rescans == 1, "audio told: clock %u rescans %d", clk_told, rescans);
+    CHECK(quirk_got && rescans == 1, "HDA quirk registered, rescans %d", rescans);
+    { static uint8_t hda[0x2000]; quirk_got->controller(0x8086, 0x0A0C, hda);
+      CHECK(*(uint16_t *)(hda + 0x100C) == 16 && *(uint16_t *)(hda + 0x1010) == 225, "EM4/EM5 for 337.5 MHz");
+      memset(hda, 0, sizeof hda); quirk_got->controller(0x8086, 0x9C20, hda);
+      CHECK(*(uint16_t *)(hda + 0x100C) == 0, "PCH controller left alone"); }
     /* AVI */
     uint32_t avi[8]; uint8_t ab[32];
     for (int i = 0; i < 8; i++) { avi[i] = R(0x61220 + 4 * i); memcpy(ab + 4 * i, &avi[i], 4); }
@@ -314,7 +318,7 @@ int main(void)
     }
     CHECK(vid_writes == 0, "the firmware's picture untouched (%d video writes)", vid_writes);
     CHECK(R(WRPLL_CTL(0)) == fw_pll && (R(0x70008) & PIPECONF_ENABLE) && (R(DDI_BUF_CTL(1)) & DDI_BUF_ENABLE), "still lit");
-    CHECK(clk_told == 337500, "HDA told the display clock");
+    CHECK(quirk_got != 0, "HDA quirk registered");
     ctl_fn(VMD_CTL_STATUS, buf, sizeof buf); printf("--- adopted status:\n%s\n", buf);
     strcpy(buf, "off"); ctl_fn(VMD_CTL_SET, buf, sizeof buf);
     CHECK(!lit && R(AUD_PIN_ELD_CP_VLD) == 0 && (R(0x70008) & PIPECONF_ENABLE) && (R(DDI_BUF_CTL(1)) & DDI_BUF_ENABLE) &&

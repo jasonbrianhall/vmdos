@@ -9,6 +9,7 @@
 #include "hw.hpp"
 #include "pci.hpp"
 #include "audio.hpp"
+#include "vmd.h"
 
 static const int kRate = 48000;
 
@@ -608,6 +609,7 @@ static bool is_analog_out(int cad, int n, uint32_t pcaps, int relax = 0) {
 // codecs the pins share one connection list, so after a reset every pin
 // selects the first converter; a muted pin on the converter we play through
 // silences it ("muting one pin may make other pins have no sound output").
+static void quirk_codec(int cad, int nid);
 static void hdmi_free_converter(int cad, int pin, int cvt) {
     for (int k = 1; k < 128; k++) {
         Widget& o = widgets[k];
@@ -640,7 +642,7 @@ static bool hdmi_config_pin(int cad, int n, uint8_t stream_tag, uint16_t fmt) {
     int type = hdmi_eld(cad, n, name, sizeof name);
     bool dp = type == 1 || (type < 0 && !(pcaps & (1 << 7)));
     verb(cad, n, 0x705, 0);                               // pin to D0
-    if ((param(cad, 0, 0x00) >> 16) == 0x8086) io_delay(40000);   // Intel: give it 40 ms (Linux: haswell_verify_D0)
+    quirk_codec(cad, n);                                  // a digital pin powered on
     route_digital = true;
     int cvt = route_to_dac(cad, n, 0);
     if (cvt < 0) { printf("HDA: codec %d pin %d: no converter reaches it\n", cad, n); return false; }
@@ -676,44 +678,19 @@ static bool hdmi_config_pin(int cad, int n, uint8_t stream_tag, uint16_t fmt) {
 
 static const char* boot_cmdline;                      // sb= when the Sound Blaster restarts, hda_gpio=
 
-// Intel's HDMI/DP codecs from Haswell (8086:2807) on keep their second and
-// third pins and converters hidden, and their per-pipe device lists off,
-// until told (Linux: intel_haswell_enable_all_pins,
-// intel_haswell_fixup_enable_dp12; vendor widget 08h). Before the widgets
-// are read. Gemini Lake (vendor widget 0Bh) is left alone.
-static void intel_hdmi_codec_fixup(int cad) {
+// Chip quirks beyond the HD Audio spec come from driver modules
+// (vmd_kapi.hda_quirk: HSWHDMI's for Haswell's HDMI audio), not from here.
+static const vmd_hda_quirk* quirks[8];
+static int quirk_cad;
+static uint32_t quirk_verb(int nid, uint32_t v, uint32_t payload) { return verb(quirk_cad, nid, v, payload & 0xFF); }
+extern "C" int audio_hda_quirk(const vmd_hda_quirk* q) {
+    for (auto& e : quirks) if (!e || e == q) { e = q; return 0; }
+    return 1;
+}
+static void quirk_codec(int cad, int nid) {
     uint32_t id = param(cad, 0, 0x00);
-    if ((id >> 16) != 0x8086 || (id & 0xFFFF) < 0x2807 || (id & 0xFFFF) > 0x280C) return;
-    const int vnid = 0x08;
-    uint32_t v = verb(cad, vnid, 0xF81, 0);
-    if (v == 0xFFFFFFFF) return;
-    uint32_t want = v | 0x01 | 0x02;                          // all pins/converters, DP 1.2
-    if (want != v) {
-        verb(cad, vnid, 0x781, want & 0xFF);
-        printf("HDA: codec %d: Intel HDMI %04x: all pins on, device lists on (%02x -> %02x)\n",
-               cad, id & 0xFFFF, v & 0xFF, verb(cad, vnid, 0xF81, 0) & 0xFF);
-    }
-}
-
-// Haswell / Broadwell: the HD Audio controller in the GPU clocks its link
-// from the display core clock, through EM4/EM5 (Linux: snd_hdac_i915_set_bclk);
-// a graphics driver module tells us that clock (vmd_kapi.hda_display_clock).
-static uint32_t gpu_cdclk_khz;
-extern "C" void audio_hda_display_clock(uint32_t khz) { gpu_cdclk_khz = khz; }
-static bool controller_in_gpu(uint16_t vendor, uint16_t device) {
-    return vendor == 0x8086 && (device == 0x0a0c || device == 0x0c0c || device == 0x0d0c || device == 0x160c);
-}
-static void hsw_set_bclk() {
-    uint16_t m, n;
-    switch (gpu_cdclk_khz) {
-    case 337500: m = 16; n = 225; break;
-    case 540000: m = 4;  n = 90;  break;
-    case 675000: m = 8;  n = 225; break;
-    default:     m = 4;  n = 75;  break;              // 450 MHz
-    }
-    w16(0x100C, m);                                   // EM4
-    w16(0x1010, n);                                   // EM5
-    printf("HDA: link clock from the display clock (%u kHz): M %u N %u\n", gpu_cdclk_khz, m, n);
+    quirk_cad = cad;
+    for (auto e : quirks) if (e && e->codec) e->codec(id, nid, quirk_verb);
 }
 
 // Laptop amplifiers on the codec's GPIO pins. IDT / SigmaTel codecs (Dell
@@ -788,7 +765,7 @@ static bool hda_setup_codec(int cad, uint8_t stream_tag, uint16_t fmt) {
     for (int fg = fg_start; fg < fg_start + fg_count && fg < 128; fg++) {
         if ((param(cad, fg, 0x05) & 0xFF) != 0x01) continue;  // audio function group only
         afg_of[cad & 15] = (uint8_t)fg;
-        intel_hdmi_codec_fixup(cad);
+        quirk_codec(cad, 0);
         power_d0(cad, fg);                                     // power up the group, and wait for it
         if (hda_mode == HDA_ANALOG) hda_gpio(cad, fg);
         uint32_t ws = param(cad, fg, 0x04);
@@ -1056,7 +1033,7 @@ static uint16_t hda_open(const PciDevice& d) {
     w8(0x4C, 0); w8(0x5C, 0);
     for (int i = 0; i < 1000 && ((r8(0x4C) & 2) || (r8(0x5C) & 2)); i++) io_delay(1);
 
-    if (gpu_cdclk_khz && controller_in_gpu(vendor, device)) hsw_set_bclk();
+    for (auto e : quirks) if (e && e->controller) e->controller(vendor, device, (volatile void*)hda);
 
     // Controller reset (Linux: snd_hdac_bus_reset_link), clock gating off
     // around it on Skylake+ (CGCTL.MISCBDCGE).
