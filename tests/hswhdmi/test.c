@@ -334,6 +334,7 @@ int main(void)
     W(DSPOFFSET(0), 0);
     strcpy(buf, "on auto"); r = ctl_fn(VMD_CTL_SET, buf, sizeof buf);
     CHECK(r == 0 && lit && lpipe == 1 && scaler_got, "lit for scaling: %d", r);
+    nw = 0;
     uint32_t edp0 = R(DDI_FUNC_CTL_EDP), pfb_sz = R(PF_WIN_SZ(1)), pfb_pos = R(PF_WIN_POS(1));
     r = scaler_got->show(0, 0, 640, 400, 171, 0, 1024, 768);         /* the 4:3 box on 1366x768 */
     CHECK(r == 0 && sc_on, "scaling on: %d", r);
@@ -342,6 +343,11 @@ int main(void)
     CHECK(R(PF_CTL(0)) == (PF_ENABLE | PF_FILTER_MED_3x3) && R(PF_WIN_POS(0)) == (171u << 16) && R(PF_WIN_SZ(0)) == (1024u << 16 | 768u),
           "pipe A fitter %08x %08x %08x", R(PF_CTL(0)), R(PF_WIN_POS(0)), R(PF_WIN_SZ(0)));
     CHECK(R(DSPOFFSET(0)) == 0, "corner");
+    for (int pp = 0; pp < 2; pp++) {                                 /* size written after control: it latches them */
+        int c = -1, z = -1;
+        for (int i = 0; i < nw; i++) { if (wlog[i][0] == PF_CTL(pp)) c = i; if (wlog[i][0] == PF_WIN_SZ(pp)) z = i; }
+        CHECK(c >= 0 && z > c, "pipe %c: fitter size (%d) after control (%d)", 'A' + pp, z, c);
+    }
     /* HDMI: its window 1920x1078 at 0,1 for the whole 1366x768; the 4:3 box in it */
     printf("HDMI scaled window: pos %08x size %08x\n", R(PF_WIN_POS(1)), R(PF_WIN_SZ(1)));
     CHECK(R(TR(1, PIPESRC)) == (639u << 16 | 399u) && (R(PF_WIN_SZ(1)) >> 16) == ((1024u * 1920 / 1366) & ~1u) &&

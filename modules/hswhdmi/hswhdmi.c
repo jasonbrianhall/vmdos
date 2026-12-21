@@ -1107,9 +1107,11 @@ static void pipe_window(int p, u32 x, u32 y, u32 w, u32 h)
 {
     wr(TR(p, PIPESRC), (sc_a[2] - 1) << 16 | (sc_a[3] - 1));
     wr(DSPOFFSET(p), sc_a[1] << 16 | sc_a[0]);
+    /* Linux's order (ironlake_pfit_enable): control, position, then size,
+       whose write makes the fitter take all three */
+    wr(PF_CTL(p), PF_ENABLE | PF_FILTER_MED_3x3 | PF_PIPE_SEL(p));
     wr(PF_WIN_POS(p), x << 16 | y);
-    wr(PF_WIN_SZ(p), w << 16 | h);
-    wrp(PF_CTL(p), PF_ENABLE | PF_FILTER_MED_3x3 | PF_PIPE_SEL(p));
+    wrp(PF_WIN_SZ(p), w << 16 | h);
     wrp(DSPSURF(p), rd(DSPSURF(p)));                                /* the plane's registers take effect */
 }
 static int scale_set(void)
@@ -1146,16 +1148,16 @@ static void scale_off(void)
     int p = src_pipe;
     wr(TR(p, PIPESRC), (full_w - 1) << 16 | (full_h - 1));
     wr(DSPOFFSET(p), o_off);
-    wr(PF_WIN_POS(p), o_pf_pos); wr(PF_WIN_SZ(p), o_pf_sz);
-    wrp(PF_CTL(p), o_pf_ctl);
+    wr(PF_CTL(p), o_pf_ctl);                                        /* size last: it takes them */
+    wr(PF_WIN_POS(p), o_pf_pos); wrp(PF_WIN_SZ(p), o_pf_sz);
     if (p == 0 && (o_edp & DDI_FUNC_ENABLE)) wrp(DDI_FUNC_CTL_EDP, o_edp);
     wrp(DSPSURF(p), rd(DSPSURF(p)));
     if (lit && !adopted && lpipe >= 0 && lpipe != p) {
         wr(TR(lpipe, PIPESRC), (full_w - 1) << 16 | (full_h - 1));
         wr(DSPOFFSET(lpipe), o_off);
-        if (hfit) { wr(PF_WIN_POS(lpipe), hw_x << 16 | hw_y); wr(PF_WIN_SZ(lpipe), hw_w << 16 | hw_h);
-                    wrp(PF_CTL(lpipe), PF_ENABLE | PF_FILTER_MED_3x3 | PF_PIPE_SEL(lpipe)); }
-        else wrp(PF_CTL(lpipe), 0);
+        if (hfit) { wr(PF_CTL(lpipe), PF_ENABLE | PF_FILTER_MED_3x3 | PF_PIPE_SEL(lpipe));
+                    wr(PF_WIN_POS(lpipe), hw_x << 16 | hw_y); wrp(PF_WIN_SZ(lpipe), hw_w << 16 | hw_h); }
+        else { wr(PF_CTL(lpipe), 0); wr(PF_WIN_POS(lpipe), 0); wrp(PF_WIN_SZ(lpipe), 0); }
         wrp(DSPSURF(lpipe), rd(DSPSURF(lpipe)));
     }
     if (sc_on) say("GPU scaling off");
