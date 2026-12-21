@@ -145,6 +145,12 @@ static volatile int switch_req;
 
 void sound_next_output(void) { switch_req = 1; }
 
+/* A graphics driver module lit an HDMI/DP port: look for its audio output
+   at the next sound tick (audio.cpp: audio_rescan_now). */
+int audio_rescan_now(void);
+static volatile int rescan_req;
+int audio_rescan(void) { rescan_req = 1; return sound_on ? audio_out_count() : 0; }
+
 /* Ctrl+Shift+F3 / F4: volume down / up 10 %, F5: mute on and off (the
    samples are scaled on their way to the card; see audio.cpp). */
 int audio_vol(void);
@@ -192,6 +198,14 @@ void sound_tick(void)
 {
     static u32 last;
     if (switch_req) { switch_req = 0; switch_output(); }
+    if (rescan_req) {
+        rescan_req = 0;
+        if (sb_ready && !strstr(cmdline, "audio=off")) {
+            int on = audio_rescan_now();
+            if (on && !sound_on) kprintf("sound: on (an output appeared)\n");
+            sound_on |= on;
+        }
+    }
     u32 el = ticks - last;
     if (el < TICKS_PER_RENDER) return;
     if (!rlock_try(&sound_lock)) return;

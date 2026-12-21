@@ -62,8 +62,13 @@ DOS COMMANDS (in C:\VMDOS, on the PATH)
   VMPKT                 Packet driver for the network card (INT 60h)
   VMIPX                 IPX for network games (load VMPKT first)
   VMNIC [n | AUTO]      List the network cards, or pick the one to use
-  VMMOD LOAD ATH9K      Load a driver from C:\LIB\MODULES (ATH9K: Atheros WiFi;
+  VMMOD LOAD ATH9K      Load a driver from C:\LIB\MODULES or a folder in it
+                          (NIC, WIFI, VIDEO, ...; ATH9K: Atheros WiFi;
                           VMMOD alone lists what's loaded)
+  VMMOD LOAD HSWHDMI    Intel Haswell graphics: light the HDMI port (the panel's
+                          picture, and its sound: Ctrl+Shift+F2 picks it);
+                          VMMOD HSWHDMI shows what it did, VMMOD HSWHDMI OFF,
+                          VMMOD HSWHDMI ON MODE=1280x720 PORT=C
   VMWIFI                Pick a wireless network and join it (any wireless driver):
                           VMWIFI "name" passphrase, /L lists, /S status, /D leaves
   VMSB 16 | PRO         Sound Blaster 16 or Pro (VMSB alone shows which)

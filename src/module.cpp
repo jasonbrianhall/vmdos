@@ -49,6 +49,7 @@ struct Module {
     uint8_t* mem; uint32_t mem_len;             // its sections
     bool started;
     int cards;
+    int (*ctl)(int op, void* buf, unsigned len);   // its own VMMOD commands (set_control), 0: none
 };
 Module mods[MAXMOD];
 int nmods;
@@ -141,6 +142,18 @@ const void* k_firmware(const char* name, uint32_t* len)
     return 0;
 }
 
+volatile void* k_map_phys(uint64_t phys, uint32_t len) { return (volatile void*)map_mmio64(phys, len); }
+int k_set_control(int (*fn)(int, void*, unsigned))
+{
+    if (!pending) return 1;
+    pending->ctl = fn;
+    return 0;
+}
+}   // namespace
+extern "C" void audio_hda_display_clock(uint32_t khz);    // audio.cpp
+extern "C" int audio_rescan(void);                         // sound.c
+namespace {
+
 const vmd_kapi kapi = {
     sizeof(vmd_kapi), VMD_ABI,
     k_log, k_logv,
@@ -149,6 +162,10 @@ const vmd_kapi kapi = {
     k_pci_read, k_pci_write, k_map_bar, k_pci_d0,
     k_register_netdev, k_rx, k_rx_room,
     k_firmware,
+    k_map_phys,
+    k_set_control,
+    audio_hda_display_clock,
+    audio_rescan,
 };
 
 // ---- linking ----
@@ -295,6 +312,21 @@ vmd_card* card_of(const char* name, const char** rest)
         int k = 0;
         while (k < l && m[k] && (m[k] | 0x20) == (name[k] | 0x20)) k++;
         if (k == l && !m[k]) return &mcards[i].vc;
+    }
+    return 0;
+}
+
+// "name rest": a started module by that name with its own commands
+Module* ctl_module_of(const char* name, const char** rest)
+{
+    int l = 0;
+    while (name[l] && name[l] != ' ') l++;
+    *rest = name + l + (name[l] == ' ');
+    for (int i = 0; i < nmods; i++) {
+        const char* m = mods[i].name;
+        int k = 0;
+        while (k < l && m[k] && (m[k] | 0x20) == (name[k] | 0x20)) k++;
+        if (k == l && !m[k] && mods[i].ctl) return &mods[i];
     }
     return 0;
 }
@@ -490,12 +522,14 @@ extern "C" void module_api(struct regs* r)
         unsigned room = CX(r);
         const char* rest;
         vmd_card* v = card_of(in, &rest);
-        if (!v || !v->ops->control) { AX(r) = 8; if (room) o[0] = 0; return; }
+        Module* cm = 0;
+        if (!v || !v->ops->control) { v = 0; cm = ctl_module_of(in, &rest); }
+        if (!v && !cm) { AX(r) = 8; if (room) o[0] = 0; return; }
         static char buf[2048];
         int op = fn == 8 ? VMD_CTL_STATUS : !strncmp(rest, "scan", 4) ? VMD_CTL_SCAN : VMD_CTL_SET;
         buf[0] = 0;
         if (op == VMD_CTL_SET) { unsigned l = strlen(rest); if (l >= sizeof buf) l = sizeof buf - 1; memcpy(buf, rest, l); buf[l] = 0; }
-        int e = v->ops->control(v, op, buf, sizeof buf);
+        int e = v ? v->ops->control(v, op, buf, sizeof buf) : cm->ctl(op, buf, sizeof buf);
         buf[sizeof buf - 1] = 0;
         unsigned l = strlen(buf);                       // (a setting says what it did)
         if (room) { if (l >= room) l = room - 1; memcpy(o, buf, l); o[l] = 0; }

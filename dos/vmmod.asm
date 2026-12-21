@@ -1,6 +1,7 @@
 ; VMMOD.COM: loadable kernel modules (.VMD) for vmdos (src/module.cpp).
 ;   VMMOD                      the modules loaded, and the firmware given them
-;   VMMOD LOAD name            load C:\LIB\MODULES\name.VMD (or the file
+;   VMMOD LOAD name            load C:\LIB\MODULES\name.VMD, or from a folder
+;                              under it (NIC, WIFI, VIDEO, ...: whatever is there) (or the file
 ;                              named, with a path or an extension), with the
 ;                              firmware it lists from C:\LIB\FIRMWARE\..., and
 ;                              start it: its cards join VMNIC's list
@@ -137,6 +138,7 @@ halfsec:
 
 ; ---------------------------------------------------------------- load
 load:   ; the file: as given if it has a '\', ':' or '.', else C:\LIB\MODULES\name.VMD
+        ; or C:\LIB\MODULES\<folder>\name.VMD
         mov di, path
         mov bx, si                      ; does the name have a path or an extension?
         xor dl, dl
@@ -176,21 +178,25 @@ load:   ; the file: as given if it has a '\', ':' or '.', else C:\LIB\MODULES\na
         call strcpy
         pop si
 .z:     mov byte [di], 0
+        mov [given], dl
 
+        cmp byte [given], 0
+        jne .open
+        call in_folders                 ; a bare name: the folders under C:\LIB\MODULES first
+        jnc .op                         ; (an older install's copy at the top won't shadow them)
+.open:  mov dx, path                    ; then the name as given / C:\LIB\MODULES\name.VMD
+        call fopen
+        jnc .op
+.nof:   mov si, msg_nofile
+        call putz
+        jmp exit1
+.op:    mov [fh], ax
         mov si, msg_loading
         call putz
         mov si, path
         call putz
         mov si, crlf
         call putz
-
-        mov dx, path
-        call fopen
-        jnc .op
-        mov si, msg_nofile
-        call putz
-        jmp exit1
-.op:    mov [fh], ax
         call fsize                      ; DX:AX
         mov cx, ax
         mov ax, 564Fh
@@ -265,11 +271,58 @@ load:   ; the file: as given if it has a '\', ':' or '.', else C:\LIB\MODULES\na
         call vmapi
         or ax, ax
         jnz err
-        mov si, msg_started
+        or cx, cx
+        jz .own
+.cards: mov si, msg_started
         call putz
         mov ax, cx
         call putdec
         mov si, msg_cards
+        call putz
+        jmp exit0
+        ; no network card: a module that drives something else (HSWHDMI:
+        ; a graphics port) says what it did through its own status
+.own:   mov si, path                    ; its name: the file's base name
+        mov bx, si
+.bn:    lodsb
+        or al, al
+        jz .bnd
+        cmp al, '\'
+        je .bs
+        cmp al, ':'
+        jne .bn
+.bs:    mov bx, si
+        jmp .bn
+.bnd:   mov si, bx
+        mov di, line
+.bc:    lodsb
+        cmp al, '.'
+        je .bz
+        stosb
+        or al, al
+        jnz .bc
+        dec di
+.bz:    mov byte [di], 0
+        mov ax, 564Fh
+        mov bl, 8
+        mov si, line
+        push cs
+        pop es
+        mov di, buf
+        mov cx, CHUNK
+        call vmapi
+        or ax, ax
+        jnz .none                       ; no status of its own
+        mov si, buf
+        call putz
+        mov si, crlf
+        call putz
+        jmp exit0
+.none:  mov si, msg_started
+        call putz
+        mov si, line
+        call putz
+        mov si, msg_nocard
         call putz
         jmp exit0
 
@@ -303,6 +356,53 @@ push_file:
         mov ah, 3Eh
         int 21h
         pop ax
+        stc
+        ret
+
+; Each folder under C:\LIB\MODULES (NIC, WIFI, VIDEO, ...):
+; C:\LIB\MODULES\<folder>\name.VMD. Opened: AX the handle, path the file.
+; CF if no folder has it, path back to C:\LIB\MODULES\name.VMD.
+in_folders:
+        mov si, path + moddir_len       ; name.VMD
+        mov di, fname
+        call strcpy
+        mov byte [di], 0
+        mov ah, 1Ah                     ; find's results go to dta
+        mov dx, dta
+        int 21h
+        mov ah, 4Eh
+        mov cx, 10h                     ; folders too
+        mov dx, dirpat
+        int 21h
+.next:  jc .none
+        test byte [dta + 15h], 10h      ; a folder
+        jz .skip
+        cmp byte [dta + 1Eh], '.'       ; not . or ..
+        je .skip
+        mov di, path
+        mov si, moddir
+        call strcpy
+        mov si, dta + 1Eh
+        call strcpy
+        mov al, '\'
+        stosb
+        mov si, fname
+        call strcpy
+        mov byte [di], 0
+        mov dx, path
+        call fopen
+        jnc .found
+.skip:  mov ah, 4Fh
+        int 21h
+        jmp .next
+.found: clc
+        ret
+.none:  mov di, path                    ; back to C:\LIB\MODULES\name.VMD
+        mov si, moddir
+        call strcpy
+        mov si, fname
+        call strcpy
+        mov byte [di], 0
         stc
         ret
 
@@ -466,6 +566,8 @@ exit0:  mov ax, 4C00h
 
 kw_load     db "LOAD", 0
 moddir      db "C:\LIB\MODULES\", 0
+moddir_len  equ $ - moddir - 1
+dirpat      db "C:\LIB\MODULES\*.*", 0
 modext      db ".VMD", 0
 fwdir       db "C:\LIB\FIRMWARE\", 0
 crlf        db 13, 10, 0
@@ -474,8 +576,9 @@ msg_loading db "Loading ", 0
 msg_fw      db "  firmware ", 0
 msg_started db "Started: ", 0
 msg_cards   db " card(s) found. VMNIC lists them.", 13, 10, 0
-msg_nofile  db "Can't open it.", 13, 10, 0
-msg_nomod   db "No such module (or it has no card). VMMOD alone lists them.", 13, 10, 0
+msg_nofile  db "Can't find it (C:\LIB\MODULES and the folders in it).", 13, 10, 0
+msg_nomod   db "No such module (or it has no card or commands). VMMOD alone lists them.", 13, 10, 0
+msg_nocard  db " (no network card).", 13, 10, 0
 msg_nodev   db "It found no card it drives (LSPCI lists them).", 13, 10, 0
 dot         db ".", 0
 msg_gaveup  db 13, 10, "No answer: it's still busy. Try again later.", 13, 10, 0
@@ -497,6 +600,9 @@ errs        dw e0, e1, e2, e3, e4, e5, e6, e7, e8, e9, e10
 
 section .bss
 tries   resb 1
+given   resb 1
+fname   resb 80
+dta     resb 128
 fh      resw 1
 pbl     resb 1
 fwname  resw 1
