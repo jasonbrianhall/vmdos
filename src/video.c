@@ -6,6 +6,7 @@
    state (mode sets, INT 10h, register writes, page mappings) apart. The
    palette and video memory are written without it, as on the real card. */
 #include "kernel.h"
+#include "vmd.h"
 #include "font437.h"
 
 const u8 *vga_font16 = font8x16, *vga_font8 = font8x8;
@@ -589,6 +590,23 @@ static void dest_span(u32 x0, u32 x1, u32 *X0, u32 *X1)
 }
 static int aspect_fill = -1, no_scale = -1;
 static int unscaled = -1;                       /* scale=none / Ctrl+Shift+F8: the VGA's own size, black around it */
+/* scale=gpu / Ctrl+Shift+F8 (with a video driver module's scaler): the
+   picture drawn at the VGA's own size in the framebuffer's corner, and
+   the card stretches it to the box the CPU would have drawn (s_*). */
+static const struct vmd_scaler *gpu_scaler;
+static int gpu_opt = -1, gpu_now;
+static volatile int logov_on;                   /* (the log overlay, below) */
+static u32 s_x, s_y, s_w, s_h;                  /* the picture's box on the screen (g_* unless the card scales) */
+int video_scaler(const struct vmd_scaler *sc)
+{
+    if (!sc && gpu_scaler && gpu_now) gpu_scaler->show(0, 0, fb_w, fb_h, 0, 0, fb_w, fb_h);
+    gpu_scaler = sc;
+    gpu_now = 0;
+    kprintf("video: %s scaler %s%s\n", sc ? sc->name : "the", sc ? "available" : "gone",
+            sc && gpu_opt > 0 ? ": GPU scaling on" : sc ? " (scale=gpu or Ctrl+Shift+F8 uses it)" : "");
+    last_layout_mode = -1;                       /* the next frame lays out again */
+    return 0;
+}
 /* aspect_fill: aspect=fill, or Ctrl+Shift+F8's widescreen step: the whole screen, no bars */
 static u16 console_cells[80 * 25];
 static int console_on;
@@ -893,6 +911,7 @@ static void layout(void)
     if (no_scale < 0) no_scale = strstr(cmdline, "scale=off") != 0;
     if (xbrz_opt < 0) xbrz_opt = strstr(cmdline, "scale=xbrz") != 0;
     if (unscaled < 0) unscaled = strstr(cmdline, "scale=none") != 0;
+    if (gpu_opt < 0) gpu_opt = strstr(cmdline, "scale=gpu") != 0;
     if (smooth_opt < 0) smooth_opt = (strstr(cmdline, "scale=smooth") || xbrz_opt) && !no_scale && !unscaled;
     int text = is_text(video_mode) && !vd_on;
     u32 w = vd_on ? vd_w : vbe_on ? vbe_w : text ? text_pixels_w() : (u32)gfx_w();
@@ -929,11 +948,27 @@ static void layout(void)
     else if (text && !unscaled && w <= fb_w && h <= fb_h && fb_w - w < 16 && fb_h - h < 16) { g_w = w; g_h = h; }   /* 1920x1072 text on 1080 lines: 1:1 */
     if (g_w > 4096) g_w = 4096;
     g_x = (fb_w - g_w) / 2; g_y = (fb_h - g_h) / 2;
+    s_x = g_x; s_y = g_y; s_w = g_w; s_h = g_h;
+    /* scale=gpu: drawn at what a VGA card puts out (320x200 doubled to
+       640x400), in the corner; the card stretches it to that box. Not
+       with the log overlay (it covers the whole screen). */
+    int was_gpu = gpu_now;
+    gpu_now = 0;
+    if (gpu_opt > 0 && gpu_scaler && !unscaled && !logov_on && !(w == fb_w && h == fb_h)) {
+        u32 ow = w < 400 ? w * 2 : w, oh = h < 300 ? h * 2 : h;
+        if (ow <= fb_w && oh <= fb_h && (ow != g_w || oh != g_h) && !gpu_scaler->show(0, 0, ow, oh, g_x, g_y, g_w, g_h)) {
+            g_x = g_y = 0; g_w = ow; g_h = oh; gpu_now = 1;
+        }
+    }
+    if (was_gpu && !gpu_now) gpu_scaler->show(0, 0, fb_w, fb_h, 0, 0, fb_w, fb_h);   /* back to the CPU's picture */
     u32 xw = vd_on ? vd_w : vbe_on ? vbe_w : text ? 320 : (u32)gfx_w();
     for (u32 x = 0; x < g_w; x++) xmap[x] = (u16)(x * xw / g_w);
     u32 tw = text_pixels_w();
     for (u32 x = 0; x < g_w; x++) txmap[x] = (u16)(x * tw / g_w);
+    int so = smooth_opt;
+    if (gpu_now) smooth_opt = 0;                 /* the card smooths it: whole pixels to it */
     smooth_setup(w, h);
+    smooth_opt = so;
 }
 
 static int sh_mouse = -1, sh_blink = -1;
@@ -1210,9 +1245,9 @@ static void mk_move(int dl, int dc)
 static int mm_cell(int *row, int *col)
 {
     if (mm_abs) {
-        if (!g_w || !g_h) return 0;
-        long px = (long)mm_x * fb_w / 32768 - g_x, py = (long)mm_y * fb_h / 32768 - g_y;
-        long c = px * text_cols / (long)g_w, r = py * text_rows / (long)g_h;
+        if (!s_w || !s_h) return 0;
+        long px = (long)mm_x * fb_w / 32768 - s_x, py = (long)mm_y * fb_h / 32768 - s_y;   /* the box on the screen */
+        long c = px * text_cols / (long)s_w, r = py * text_rows / (long)s_h;
         *col = c < 0 ? 0 : c >= text_cols ? text_cols - 1 : (int)c;
         *row = r < 0 ? 0 : r >= text_rows ? text_rows - 1 : (int)r;
         return 1;
@@ -2805,7 +2840,7 @@ static void video_osd_(const char *msg)
 #define LOGOV_W 76                              /* lib.c's LOG_W */
 static volatile int logov_on, logov_scroll;
 static int logov_rows;
-void video_log_toggle(void) { logov_on = !logov_on; logov_scroll = 0; }
+void video_log_toggle(void) { logov_on = !logov_on; logov_scroll = 0; last_layout_mode = -1; }
 int video_log_on(void) { return logov_on; }
 void video_log_scroll(int lines)
 {
@@ -2919,11 +2954,12 @@ static void draw_osd_text(void)
     static u32 line[(OSD_MAX + 2) * 8 * 2];
     int n = 0;
     while (osd_msg[n]) n++;
-    int s = fb_w >= 1280 ? 2 : 1;
-    while (n > 0 && (u32)((n + 2) * 8 * s) > fb_w) n--;            /* narrow screen: cut the note */
+    u32 vw = gpu_now ? g_x + g_w : fb_w;           /* the card scales it: inside the drawn picture */
+    int s = vw >= 1280 ? 2 : 1;
+    while (n > 0 && (u32)((n + 2) * 8 * s) > vw) n--;              /* narrow screen: cut the note */
     int w = (n + 2) * 8 * s;
     u32 fg = pack(63, 63, 63), bg = pack(0, 0, 42);
-    u32 x0 = fb_w > (u32)w + 8 ? fb_w - w - 8 : 0;
+    u32 x0 = vw > (u32)w + 8 ? vw - w - 8 : 0;
     for (int y = 0; y < 20 * s; y++) {
         int gy = y / s - 2;
         for (int x = 0; x < w; x++) {
@@ -3065,14 +3101,16 @@ static void video_refresh_(void)
         /* sharp -> smooth -> xBRZ -> widescreen -> none -> sharp. Widescreen:
            stretched to the whole screen (no black bars), smoothly, since
            whole pixels can't stretch evenly to another shape. */
-        if (unscaled) unscaled = 0, aspect_fill = 0, smooth_opt = 0, xbrz_opt = 0;
+        if (gpu_opt > 0) gpu_opt = 0, unscaled = 0, aspect_fill = 0, smooth_opt = 0, xbrz_opt = 0;
+        else if (unscaled) unscaled = 0, aspect_fill = 0, smooth_opt = 0, xbrz_opt = 0, gpu_opt = gpu_scaler != 0;
         else if (aspect_fill) aspect_fill = 0, smooth_opt = 0, xbrz_opt = 0, unscaled = 1;
         else if (!smooth_opt) smooth_opt = 1, xbrz_opt = 0;
         else if (!xbrz_opt) xbrz_opt = 1;
         else aspect_fill = 1, no_scale = 0, smooth_opt = 1, xbrz_opt = 0;
         last_layout_mode = -1;
         layout();
-        const char *m = unscaled ? "No scaling (VGA size, black border)" :
+        const char *m = gpu_opt > 0 ? (gpu_now ? "GPU scaling (the video card's own)" : "GPU scaling: not in this mode") :
+                        unscaled ? "No scaling (VGA size, black border)" :
                         aspect_fill ? (smooth ? "Widescreen (stretched to fill the screen)" : "Widescreen (stretched, whole pixels)") :
                         !smooth_opt ? "Sharp scaling (whole pixels)" :
                         !smooth ? (xbrz_opt ? "xBRZ scaling: not on this screen" : "Smooth scaling: not on this screen") :

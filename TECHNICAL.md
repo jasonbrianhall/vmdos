@@ -370,10 +370,16 @@ smoothly. It costs several ms a full frame: meant for a PC with a second
 core (see below), where it runs alongside DOS. `scale=none` doesn't
 enlarge at all: the picture at the size a VGA card puts out (320x200
 doubled to 640x400, 640x480 as is), centered with black all around; on a
-big screen it's by far the least to draw. `aspect=fill` stretches
+big screen it's by far the least to draw. `scale=gpu` has the video card
+scale: with a video driver module that offers its scaler (HSWHDMI, on
+Haswell: the panel fitter), the picture is drawn at the size a VGA card
+puts out in the framebuffer's corner and the card stretches it to the box
+the CPU would have drawn into (on the panel and a mirrored HDMI screen),
+smoothly and with no CPU spent scaling; without one, or in a mode the card
+can't, it scales as `scale=sharp`. `aspect=fill` stretches
 the picture to the whole screen. Ctrl+Shift+F8 steps through sharp,
 smooth, xBRZ, widescreen (as `aspect=fill`, smoothly: the whole screen,
-no black bars) and no scaling while a program runs, whatever the command line chose. Set them on the kernel command line
+no black bars), no scaling and, with a driver's scaler, GPU scaling while a program runs, whatever the command line chose. Set them on the kernel command line
 (`make esp KARGS="scale=smooth"`, or EFI/vmdos/vmdos.cfg on the stick).
 The framebuffer is mapped write-combining (`nowc` turns that off).
 

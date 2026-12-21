@@ -68,7 +68,8 @@ DOS COMMANDS (in C:\VMDOS, on the PATH)
   VMMOD LOAD HSWHDMI    Intel Haswell graphics: light the HDMI port (the panel's
                           picture, and its sound: Ctrl+Shift+F2 picks it);
                           VMMOD HSWHDMI shows what it did, VMMOD HSWHDMI OFF,
-                          VMMOD HSWHDMI ON MODE=1280x720 PORT=C
+                          VMMOD HSWHDMI ON MODE=1280x720 PORT=C; it also
+                          lets scale=gpu (Ctrl+Shift+F8) scale on the card
   VMWIFI                Pick a wireless network and join it (any wireless driver):
                           VMWIFI "name" passphrase, /L lists, /S status, /D leaves
   VMSB 16 | PRO         Sound Blaster 16 or Pro (VMSB alone shows which)

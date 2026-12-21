@@ -28,9 +28,11 @@ static int k_set_control(int (*fn)(int, void *, unsigned)) { ctl_fn = fn; return
 static const struct vmd_hda_quirk *quirk_got; static int rescans;
 static int k_quirk(const struct vmd_hda_quirk *q) { quirk_got = q; return 0; }
 static int k_rescan(void) { rescans++; return 3; }
+static const struct vmd_scaler *scaler_got;
+static int k_scaler(const struct vmd_scaler *sc) { scaler_got = sc; return 0; }
 static volatile uint32_t tk;
 static struct vmd_kapi kapi = { sizeof(struct vmd_kapi), VMD_ABI, k_log, k_logv, 0, 0, k_udelay, &tk,
-    k_pci_read, k_pci_write, k_map_bar, 0, 0, 0, 0, 0, k_map_phys, k_set_control, k_quirk, k_rescan };
+    k_pci_read, k_pci_write, k_map_bar, 0, 0, 0, 0, 0, k_map_phys, k_set_control, k_quirk, k_rescan, k_scaler };
 const struct vmd_kapi *K;
 int vmdlib_init(const struct vmd_kapi *k, uint32_t h) { (void)h; K = k; return 0; }
 void vmdlib_exit(void) {}
@@ -47,7 +49,7 @@ uint32_t test_rd(uint32_t r)
 {
     if (r == GMBUS2) return gm_pin == monitor_pin ? GMBUS_HW_RDY | GMBUS_HW_WAIT_PHASE : GMBUS_SATOER;
     if (r == GMBUS3) { uint32_t v = 0; for (int k = 0; k < 4; k++) v |= (uint32_t)fake_edid[(gm_pos + k) & 255] << (8 * k); gm_pos += 4; return v; }
-    if (r == PIPEDSL(1) || r == PIPEDSL(2)) { static uint32_t n; return n++ & 0x1FFF; }
+    if (r == PIPEDSL(0) || r == PIPEDSL(1) || r == PIPEDSL(2)) { static uint32_t n; return n++ & 0x1FFF; }
     if ((r == PIPECONF(1) || r == PIPECONF(2)) && (R(r) & PIPECONF_ENABLE)) return R(r) | PIPECONF_ACTIVE;
     if (r == DDI_BUF_CTL(1) && !(R(r) & DDI_BUF_ENABLE)) return R(r) | DDI_BUF_IS_IDLE;
     return R(r);
@@ -323,6 +325,58 @@ int main(void)
     strcpy(buf, "off"); ctl_fn(VMD_CTL_SET, buf, sizeof buf);
     CHECK(!lit && R(AUD_PIN_ELD_CP_VLD) == 0 && (R(0x70008) & PIPECONF_ENABLE) && (R(DDI_BUF_CTL(1)) & DDI_BUF_ENABLE) &&
           R(WRPLL_CTL(0)) == fw_pll, "off: sound off, the firmware's picture stays");
+
+    /* GPU scaling, lid open: the panel on eDP (pipe A, always-on path),
+       HDMI mirrored on pipe B; vmdos asks 640x400 into its 4:3 box */
+    lit = 0; adopted = 0; lport = lpipe = lpll = -1; lp_saved = 0; sc_on = 0; src_pipe = -1; full_w = 0;
+    make_chip();
+    W(DDI_FUNC_CTL_EDP, DDI_FUNC_ENABLE | (2u << 24));             /* eDP: input A_ON */
+    W(DSPOFFSET(0), 0);
+    strcpy(buf, "on auto"); r = ctl_fn(VMD_CTL_SET, buf, sizeof buf);
+    CHECK(r == 0 && lit && lpipe == 1 && scaler_got, "lit for scaling: %d", r);
+    uint32_t edp0 = R(DDI_FUNC_CTL_EDP), pfb_sz = R(PF_WIN_SZ(1)), pfb_pos = R(PF_WIN_POS(1));
+    r = scaler_got->show(0, 0, 640, 400, 171, 0, 1024, 768);         /* the 4:3 box on 1366x768 */
+    CHECK(r == 0 && sc_on, "scaling on: %d", r);
+    CHECK(DDI_FUNC_EDP_INPUT(R(DDI_FUNC_CTL_EDP)) == 4, "eDP through A_ONOFF: %08x", R(DDI_FUNC_CTL_EDP));
+    CHECK(R(TR(0, PIPESRC)) == (639u << 16 | 399u), "pipe A source 640x400: %08x", R(TR(0, PIPESRC)));
+    CHECK(R(PF_CTL(0)) == (PF_ENABLE | PF_FILTER_MED_3x3) && R(PF_WIN_POS(0)) == (171u << 16) && R(PF_WIN_SZ(0)) == (1024u << 16 | 768u),
+          "pipe A fitter %08x %08x %08x", R(PF_CTL(0)), R(PF_WIN_POS(0)), R(PF_WIN_SZ(0)));
+    CHECK(R(DSPOFFSET(0)) == 0, "corner");
+    /* HDMI: its window 1920x1078 at 0,1 for the whole 1366x768; the 4:3 box in it */
+    printf("HDMI scaled window: pos %08x size %08x\n", R(PF_WIN_POS(1)), R(PF_WIN_SZ(1)));
+    CHECK(R(TR(1, PIPESRC)) == (639u << 16 | 399u) && (R(PF_WIN_SZ(1)) >> 16) == ((1024u * 1920 / 1366) & ~1u) &&
+          (R(PF_WIN_POS(1)) >> 16) == 171u * 1920 / 1366, "pipe B scaled into its window");
+    /* a mode change while scaled; then back */
+    r = scaler_got->show(0, 0, 640, 480, 171, 0, 1024, 768);
+    CHECK(r == 0 && R(TR(0, PIPESRC)) == (639u << 16 | 479u), "640x480 now");
+    r = scaler_got->show(0, 0, 1366, 768, 0, 0, 1366, 768);
+    CHECK(r == 0 && !sc_on && R(DDI_FUNC_CTL_EDP) == edp0 && R(PF_CTL(0)) == 0 && R(TR(0, PIPESRC)) == (1365u << 16 | 767u),
+          "back: eDP %08x pf %08x src %08x", R(DDI_FUNC_CTL_EDP), R(PF_CTL(0)), R(TR(0, PIPESRC)));
+    CHECK(R(PF_WIN_SZ(1)) == pfb_sz && R(PF_WIN_POS(1)) == pfb_pos && R(TR(1, PIPESRC)) == (1365u << 16 | 767u), "HDMI back");
+    CHECK(scaler_got->show(0, 0, 1366, 768, 0, 0, 1024, 768) != 0, "shrinking refused");
+    /* HDMI turned on again while scaled: still scaled */
+    scaler_got->show(0, 0, 640, 400, 171, 0, 1024, 768);
+    strcpy(buf, "on auto"); ctl_fn(VMD_CTL_SET, buf, sizeof buf);
+    CHECK(sc_on && R(TR(1, PIPESRC)) == (639u << 16 | 399u) && src_w == 1366, "re-lit while scaled");
+    scaler_got->show(0, 0, 1366, 768, 0, 0, 1366, 768);
+
+    /* lid closed: the firmware's pipe A feeds HDMI through its own fitter
+       (1366x768 -> 1920x1080); the 4:3 box maps through that window */
+    lit = 0; adopted = 0; lport = lpipe = lpll = -1; lp_saved = 0; sc_on = 0; src_pipe = -1; full_w = 0;
+    make_chip();
+    W(DDI_FUNC_CTL_EDP, 0); W(PIPECONF_EDP, 0);
+    W(0x60400, DDI_FUNC_ENABLE | (1u << 28) | DDI_FUNC_MODE_HDMI); W(0x70008, PIPECONF_ENABLE);
+    W(0x60000, 1919u | 2199u << 16); W(0x6000C, 1079u | 1124u << 16);
+    W(DDI_BUF_CTL(1), DDI_BUF_ENABLE); W(PORT_CLK_SEL(1), PORT_CLK_SEL_WRPLL(0)); W(WRPLL_CTL(0), fw_pll);
+    W(PF_CTL(0), PF_ENABLE | PF_FILTER_MED_3x3); W(PF_WIN_POS(0), 0); W(PF_WIN_SZ(0), 1920u << 16 | 1080u);
+    strcpy(buf, "on auto"); ctl_fn(VMD_CTL_SET, buf, sizeof buf);
+    CHECK(adopted, "adopted");
+    r = scaler_got->show(0, 0, 640, 400, 171, 0, 1024, 768);
+    CHECK(r == 0 && R(PF_WIN_SZ(0)) == ((1024u * 1920 / 1366 & ~1u) << 16 | 1080u) && (R(PF_WIN_POS(0)) >> 16) == 171u * 1920 / 1366,
+          "through the firmware's window: %08x %08x", R(PF_WIN_POS(0)), R(PF_WIN_SZ(0)));
+    CHECK(R(DDI_FUNC_CTL_EDP) == 0, "no eDP to switch");
+    scaler_got->show(0, 0, 1366, 768, 0, 0, 1366, 768);
+    CHECK(R(PF_WIN_SZ(0)) == (1920u << 16 | 1080u) && R(PF_CTL(0)) == (PF_ENABLE | PF_FILTER_MED_3x3), "the firmware's fitter back");
 
     printf(fails ? "%d FAILED\n" : "all passed\n", fails);
     return fails != 0;

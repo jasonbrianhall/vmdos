@@ -129,6 +129,18 @@ struct vmd_hda_quirk {
     void (*codec)(uint32_t id, int nid, uint32_t (*verb)(int nid, uint32_t verb, uint32_t payload));
 };
 
+/* A video driver's scaler (vmd_kapi.video_scaler): vmdos draws the picture
+   at the size a VGA card puts out, and the card stretches it to the screen.
+   show(): framebuffer rectangle (sx,sy,sw,sh) shown in the screen box
+   (dx,dy,dw,dh), both in framebuffer pixels; the whole framebuffer in
+   itself is back to normal. 0: done; else it can't (vmdos scales it).
+   Called from the video CPU, at a mode change or a scale setting. */
+struct vmd_scaler {
+    const char *name;
+    int (*show)(uint32_t sx, uint32_t sy, uint32_t sw, uint32_t sh,
+                uint32_t dx, uint32_t dy, uint32_t dw, uint32_t dh);
+};
+
 struct vmd_kapi {
     uint32_t size;                  /* sizeof(struct vmd_kapi) of the kernel: newer fields past it are missing */
     uint32_t abi;                   /* VMD_ABI */
@@ -178,6 +190,10 @@ struct vmd_kapi {
     /* graphics drivers: look again for HDMI/DisplayPort audio outputs (a
        port just lit, its audio enabled); how many outputs there are now */
     int (*audio_rescan)(void);
+
+    /* a video driver's scaler (struct vmd_scaler): scale=gpu, or
+       Ctrl+Shift+F8's "GPU scaling" step, use it; 0 removes it */
+    int (*video_scaler)(const struct vmd_scaler *s);
 };
 
 /* init's return values the kernel and VMMOD know (others: "failed") */

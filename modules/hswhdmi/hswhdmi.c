@@ -39,6 +39,11 @@
    VMMOD hswhdmi off        HDMI off (the low-power watermarks back)
    VMMOD hswhdmi regs       the registers it set, as they read now
 
+   It also offers vmdos its panel fitter for scaling (vmd_kapi.video_scaler):
+   with scale=gpu, or Ctrl+Shift+F8's "GPU scaling" step, vmdos draws the
+   picture at the VGA's size and the card stretches it (on the panel and
+   the HDMI screen), smoothly: no CPU spent scaling.
+
    The registers are Linux's (i915_reg.h); nothing here was tested on
    every Haswell. Every step goes to the kernel log (DMESG). */
 #include "../vmdlib.h"
@@ -208,8 +213,15 @@ static u16 want_w, want_h, want_hz;
 
 /* what is lit */
 static int lit, lport = -1, lpipe = -1, lpll = -1, src_pipe = -1;
-static int adopted;                     /* lit by the firmware: only its audio is ours */
+                                        /* adopted: lit by the firmware: only its audio is ours */
 static u32 src_w, src_h;
+static u32 hw_x, hw_y, hw_w, hw_h;      /* our HDMI pipe: where the whole framebuffer goes on it */
+static int hfit;                        /* ... through its panel fitter */
+/* GPU scaling (vmd_kapi.video_scaler) */
+static int sc_on;
+static u32 sc_a[8];                     /* what video.c asked: sx sy sw sh dx dy dw dh */
+static u32 full_w, full_h;              /* the framebuffer: the panel pipe's source before scaling */
+static u32 o_pf_ctl, o_pf_pos, o_pf_sz, o_off, o_edp;   /* the panel pipe as it was */
 static struct mode cur;
 static u32 saved_lp[3];
 static int lp_saved;
@@ -711,6 +723,9 @@ static void audio_off(int p)
     wr(AUD_PIN_ELD_CP_VLD, rd(AUD_PIN_ELD_CP_VLD) & ~(AUDIO_ELD_VALID(p) | AUDIO_OUTPUT_ENABLE(p)));
 }
 
+static int scale_set(void);
+static int adopted;
+
 /* ----------------------------------------------------------- the panel */
 /* The pipe whose plane is on (what the firmware lit; vmdos draws there) */
 static int find_source(void)
@@ -720,6 +735,8 @@ static int find_source(void)
             u32 s = rd(TR(p, PIPESRC));
             src_w = ((s >> 16) & 0x1FFF) + 1;
             src_h = (s & 0x1FFF) + 1;
+            if (sc_on) { src_w = full_w; src_h = full_h; }       /* scaled now: its size before */
+            else { full_w = src_w; full_h = src_h; }
             return p;
         }
     return -1;
@@ -1038,6 +1055,7 @@ static int hdmi_on(void)
     } else {
         wr(PF_CTL(p), 0);
     }
+    hfit = fit; hw_x = px; hw_y = py; hw_w = dw; hw_h = dh;
     wr(TR(t, DDI_FUNC_CTL), DDI_FUNC_ENABLE | DDI_FUNC_PORT(port) | (hdmi ? DDI_FUNC_MODE_HDMI : DDI_FUNC_MODE_DVI) |
                             DDI_FUNC_BPC_8 | (m.pvsync ? DDI_FUNC_PVSYNC : 0) | (m.phsync ? DDI_FUNC_PHSYNC : 0));
     watermarks(p, &m, pixel_rate, cpp);
@@ -1057,6 +1075,7 @@ static int hdmi_on(void)
     wr(DSPOFFSET(p), rd(DSPOFFSET(src_pipe)));
     wrp(DSPSURF(p), rd(DSPSURF(src_pipe)));
     cur = m;
+    if (sc_on) scale_set();                                         /* GPU scaling on: this pipe too */
     say("HDMI on: port %c, pipe %c, %ux%u@%u%s", port_name[port], 'A' + p, m.hdisp, m.vdisp, refresh(&m),
         audio ? ", audio on" : "");
 
@@ -1068,6 +1087,92 @@ static int hdmi_on(void)
     }
     return 0;
 }
+
+/* ------------------------------------------------------ GPU scaling */
+/* vmdos draws the picture at the VGA's size in the framebuffer's corner
+   (scale=gpu); the panel's pipe shows just that rectangle (PIPESRC, the
+   plane's offset) and its panel fitter stretches it to the box vmdos would
+   have drawn: as Linux changes a running pipe's source size and fitter
+   (intel_update_pipe_config). Our HDMI pipe the same, into its own window.
+   Haswell's eDP on pipe A has a fitter only on the power well's path
+   (TRANS_DDI_EDP_INPUT_A_ONOFF; Linux: intel_ddi_transcoder_func_reg_val):
+   switched to it while scaling, back after. */
+static void fit_window(u32 bx, u32 by, u32 bw, u32 bh, u32 *x, u32 *y, u32 *w, u32 *h)
+{
+    /* the box (framebuffer pixels) in an output whose whole-framebuffer window is bx,by,bw,bh */
+    *x = bx + sc_a[4] * bw / full_w;  *y = by + sc_a[5] * bh / full_h;
+    *w = (sc_a[6] * bw / full_w) & ~1u; *h = (sc_a[7] * bh / full_h) & ~1u;
+}
+static void pipe_window(int p, u32 x, u32 y, u32 w, u32 h)
+{
+    wr(TR(p, PIPESRC), (sc_a[2] - 1) << 16 | (sc_a[3] - 1));
+    wr(DSPOFFSET(p), sc_a[1] << 16 | sc_a[0]);
+    wr(PF_WIN_POS(p), x << 16 | y);
+    wr(PF_WIN_SZ(p), w << 16 | h);
+    wrp(PF_CTL(p), PF_ENABLE | PF_FILTER_MED_3x3 | PF_PIPE_SEL(p));
+    wrp(DSPSURF(p), rd(DSPSURF(p)));                                /* the plane's registers take effect */
+}
+static int scale_set(void)
+{
+    int p = src_pipe;
+    if (!sc_on) { o_pf_ctl = rd(PF_CTL(p)); o_pf_pos = rd(PF_WIN_POS(p)); o_pf_sz = rd(PF_WIN_SZ(p));
+                  o_off = rd(DSPOFFSET(p)); o_edp = rd(DDI_FUNC_CTL_EDP); }
+    if (power_well_on()) return -1;                                 /* pipe A's fitter is in it */
+    u32 bx = 0, by = 0, bw = full_w, bh = full_h;                   /* its output: the framebuffer as is, */
+    if (o_pf_ctl & PF_ENABLE) {                                     /* or through the firmware's fitter */
+        bx = o_pf_pos >> 16; by = o_pf_pos & 0xFFFF; bw = o_pf_sz >> 16; bh = o_pf_sz & 0xFFFF;
+    }
+    u32 x, y, w, h;
+    fit_window(bx, by, bw, bh, &x, &y, &w, &h);
+    if (p == 0 && (o_edp & DDI_FUNC_ENABLE) && DDI_FUNC_EDP_INPUT(o_edp) == 0)
+        wrp(DDI_FUNC_CTL_EDP, (o_edp & ~(7u << 12)) | (4u << 12));  /* A_ON -> A_ONOFF */
+    pipe_window(p, x, y, w, h);
+    u32 dsl = rd(PIPEDSL(p)) & 0x1FFF, moving = 0;
+    for (int i = 0; i < 2000 && !moving; i++) { udelay(10); moving = (rd(PIPEDSL(p)) & 0x1FFF) != dsl; }
+    if (!moving) { say("GPU scaling: pipe %c stopped: back to vmdos's scaling", 'A' + p); return -1; }
+    if (lit && !adopted && lpipe >= 0 && lpipe != p) {
+        u32 hx, hy, hww, hh;
+        if (hfit) fit_window(hw_x, hw_y, hw_w, hw_h, &hx, &hy, &hww, &hh);
+        else fit_window(0, 0, cur.hdisp, cur.vdisp, &hx, &hy, &hww, &hh);
+        pipe_window(lpipe, hx, hy, hww, hh);
+    }
+    if (!sc_on) say("GPU scaling on: %ux%u -> %ux%u at %u,%u (pipe %c%s)", sc_a[2], sc_a[3], w, h, x, y, 'A' + p,
+                    lit && !adopted ? ", HDMI too" : "");
+    sc_on = 1;
+    return 0;
+}
+static void scale_off(void)
+{
+    int p = src_pipe;
+    wr(TR(p, PIPESRC), (full_w - 1) << 16 | (full_h - 1));
+    wr(DSPOFFSET(p), o_off);
+    wr(PF_WIN_POS(p), o_pf_pos); wr(PF_WIN_SZ(p), o_pf_sz);
+    wrp(PF_CTL(p), o_pf_ctl);
+    if (p == 0 && (o_edp & DDI_FUNC_ENABLE)) wrp(DDI_FUNC_CTL_EDP, o_edp);
+    wrp(DSPSURF(p), rd(DSPSURF(p)));
+    if (lit && !adopted && lpipe >= 0 && lpipe != p) {
+        wr(TR(lpipe, PIPESRC), (full_w - 1) << 16 | (full_h - 1));
+        wr(DSPOFFSET(lpipe), o_off);
+        if (hfit) { wr(PF_WIN_POS(lpipe), hw_x << 16 | hw_y); wr(PF_WIN_SZ(lpipe), hw_w << 16 | hw_h);
+                    wrp(PF_CTL(lpipe), PF_ENABLE | PF_FILTER_MED_3x3 | PF_PIPE_SEL(lpipe)); }
+        else wrp(PF_CTL(lpipe), 0);
+        wrp(DSPSURF(lpipe), rd(DSPSURF(lpipe)));
+    }
+    if (sc_on) say("GPU scaling off");
+    sc_on = 0;
+}
+static int scaler_show(u32 sx, u32 sy, u32 sw, u32 sh, u32 dx, u32 dy, u32 dw, u32 dh)
+{
+    if (src_pipe < 0 && (src_pipe = find_source()) < 0) return -1;
+    if (sx == dx && sy == dy && sw == dw && sh == dh) { if (sc_on) scale_off(); return 0; }   /* back to normal */
+    if (!full_w || sw < 64 || sh < 64 || sw > full_w || sh > full_h || dw < sw || dh < sh ||
+        dx + dw > full_w || dy + dh > full_h) return -1;            /* stretching up, inside the screen */
+    u32 a[8] = { sx, sy, sw, sh, dx, dy, dw, dh };
+    memcpy(sc_a, a, sizeof a);
+    if (scale_set()) { scale_off(); return -1; }
+    return 0;
+}
+static const struct vmd_scaler scaler = { "hswhdmi (Haswell panel fitter)", scaler_show };
 
 /* ------------------------------------------------- HD Audio quirks */
 /* Haswell's HDMI audio, on vmdos's HD Audio code (vmd_kapi.hda_quirk):
@@ -1207,6 +1312,8 @@ static int hsw_init(const struct vmd_kapi *k)
     /* the load line's settings come through VMMOD's own command afterwards
        ("VMMOD hswhdmi on port=c"); at load, the defaults */
     if (hdmi_on()) say("not lit now; VMMOD hswhdmi on [port=b|c|d] [mode=WxH[@Hz]] [dvi] [noaudio] tries again");
+    if (src_pipe < 0) src_pipe = find_source();
+    if (KAPI_HAS(video_scaler) && src_pipe >= 0) K->video_scaler(&scaler);   /* scale=gpu: the panel fitter scales */
     return 0;                                                       /* loaded either way: it can try again */
 }
 
