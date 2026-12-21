@@ -1097,6 +1097,19 @@ static int hdmi_on(void)
    Haswell's eDP on pipe A has a fitter only on the power well's path
    (TRANS_DDI_EDP_INPUT_A_ONOFF; Linux: intel_ddi_transcoder_func_reg_val):
    switched to it while scaling, back after. */
+/* The eDP transcoder's pipe stopped (0) or started (1); the port and its
+   link stay up meanwhile (the panel shows a frame of nothing) */
+static void edp_pipe(int on)
+{
+    u32 v = rd(PIPECONF_EDP);
+    if (on) {
+        wrp(PIPECONF_EDP, v | PIPECONF_ENABLE);
+        if (wait_bits(PIPECONF_EDP, PIPECONF_ACTIVE, PIPECONF_ACTIVE, 100000)) say("eDP pipe won't start (%08x)", rd(PIPECONF_EDP));
+    } else {
+        wrp(PIPECONF_EDP, v & ~PIPECONF_ENABLE);
+        if (wait_bits(PIPECONF_EDP, PIPECONF_ACTIVE, 0, 100000)) say("eDP pipe won't stop (%08x)", rd(PIPECONF_EDP));
+    }
+}
 static void fit_window(u32 bx, u32 by, u32 bw, u32 bh, u32 *x, u32 *y, u32 *w, u32 *h)
 {
     /* the box (framebuffer pixels) in an output whose whole-framebuffer window is bx,by,bw,bh */
@@ -1126,9 +1139,17 @@ static int scale_set(void)
     }
     u32 x, y, w, h;
     fit_window(bx, by, bw, bh, &x, &y, &w, &h);
-    if (p == 0 && (o_edp & DDI_FUNC_ENABLE) && DDI_FUNC_EDP_INPUT(o_edp) == 0)
-        wrp(DDI_FUNC_CTL_EDP, (o_edp & ~(7u << 12)) | (4u << 12));  /* A_ON -> A_ONOFF */
-    pipe_window(p, x, y, w, h);
+    if (p == 0 && (o_edp & DDI_FUNC_ENABLE) && DDI_FUNC_EDP_INPUT(o_edp) == 0 &&
+        DDI_FUNC_EDP_INPUT(rd(DDI_FUNC_CTL_EDP)) == 0) {
+        /* A_ON -> A_ONOFF with the eDP pipe stopped, as Linux sets it only
+           with the pipe off (live, the panel scans out of step) */
+        edp_pipe(0);
+        wrp(DDI_FUNC_CTL_EDP, (o_edp & ~(7u << 12)) | (4u << 12));
+        pipe_window(p, x, y, w, h);
+        edp_pipe(1);
+    } else {
+        pipe_window(p, x, y, w, h);
+    }
     u32 dsl = rd(PIPEDSL(p)) & 0x1FFF, moving = 0;
     for (int i = 0; i < 2000 && !moving; i++) { udelay(10); moving = (rd(PIPEDSL(p)) & 0x1FFF) != dsl; }
     if (!moving) { say("GPU scaling: pipe %c stopped: back to vmdos's scaling", 'A' + p); return -1; }
@@ -1148,9 +1169,11 @@ static void scale_off(void)
     int p = src_pipe;
     wr(TR(p, PIPESRC), (full_w - 1) << 16 | (full_h - 1));
     wr(DSPOFFSET(p), o_off);
+    int sw_edp = p == 0 && (o_edp & DDI_FUNC_ENABLE) && rd(DDI_FUNC_CTL_EDP) != o_edp;
+    if (sw_edp) edp_pipe(0);                                        /* back to A_ON, stopped as going */
     wr(PF_CTL(p), o_pf_ctl);                                        /* size last: it takes them */
     wr(PF_WIN_POS(p), o_pf_pos); wrp(PF_WIN_SZ(p), o_pf_sz);
-    if (p == 0 && (o_edp & DDI_FUNC_ENABLE)) wrp(DDI_FUNC_CTL_EDP, o_edp);
+    if (sw_edp) { wrp(DDI_FUNC_CTL_EDP, o_edp); edp_pipe(1); }
     wrp(DSPSURF(p), rd(DSPSURF(p)));
     if (lit && !adopted && lpipe >= 0 && lpipe != p) {
         wr(TR(lpipe, PIPESRC), (full_w - 1) << 16 | (full_h - 1));

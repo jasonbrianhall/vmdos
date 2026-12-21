@@ -50,7 +50,8 @@ uint32_t test_rd(uint32_t r)
     if (r == GMBUS2) return gm_pin == monitor_pin ? GMBUS_HW_RDY | GMBUS_HW_WAIT_PHASE : GMBUS_SATOER;
     if (r == GMBUS3) { uint32_t v = 0; for (int k = 0; k < 4; k++) v |= (uint32_t)fake_edid[(gm_pos + k) & 255] << (8 * k); gm_pos += 4; return v; }
     if (r == PIPEDSL(0) || r == PIPEDSL(1) || r == PIPEDSL(2)) { static uint32_t n; return n++ & 0x1FFF; }
-    if ((r == PIPECONF(1) || r == PIPECONF(2)) && (R(r) & PIPECONF_ENABLE)) return R(r) | PIPECONF_ACTIVE;
+    if ((r == PIPECONF(1) || r == PIPECONF(2) || r == PIPECONF_EDP) && (R(r) & PIPECONF_ENABLE)) return R(r) | PIPECONF_ACTIVE;
+    if (r == PIPECONF_EDP) return R(r) & ~PIPECONF_ACTIVE;
     if (r == DDI_BUF_CTL(1) && !(R(r) & DDI_BUF_ENABLE)) return R(r) | DDI_BUF_IS_IDLE;
     return R(r);
 }
@@ -339,6 +340,17 @@ int main(void)
     r = scaler_got->show(0, 0, 640, 400, 171, 0, 1024, 768);         /* the 4:3 box on 1366x768 */
     CHECK(r == 0 && sc_on, "scaling on: %d", r);
     CHECK(DDI_FUNC_EDP_INPUT(R(DDI_FUNC_CTL_EDP)) == 4, "eDP through A_ONOFF: %08x", R(DDI_FUNC_CTL_EDP));
+    {   /* the path switched with the eDP pipe stopped, the fitter set before it starts again */
+        int off = -1, sw = -1, sz = -1, on = -1;
+        for (int i = 0; i < nw; i++) {
+            if (wlog[i][0] == PIPECONF_EDP && !(wlog[i][1] & PIPECONF_ENABLE) && off < 0) off = i;
+            if (wlog[i][0] == DDI_FUNC_CTL_EDP && sw < 0) sw = i;
+            if (wlog[i][0] == PF_WIN_SZ(0) && sz < 0) sz = i;
+            if (wlog[i][0] == PIPECONF_EDP && (wlog[i][1] & PIPECONF_ENABLE) && off >= 0 && on < 0) on = i;
+        }
+        CHECK(off >= 0 && off < sw && sw < sz && sz < on, "eDP: stop %d, switch %d, fitter %d, start %d", off, sw, sz, on);
+        CHECK(R(PIPECONF_EDP) & PIPECONF_ENABLE, "eDP pipe running again");
+    }
     CHECK(R(TR(0, PIPESRC)) == (639u << 16 | 399u), "pipe A source 640x400: %08x", R(TR(0, PIPESRC)));
     CHECK(R(PF_CTL(0)) == (PF_ENABLE | PF_FILTER_MED_3x3) && R(PF_WIN_POS(0)) == (171u << 16) && R(PF_WIN_SZ(0)) == (1024u << 16 | 768u),
           "pipe A fitter %08x %08x %08x", R(PF_CTL(0)), R(PF_WIN_POS(0)), R(PF_WIN_SZ(0)));
