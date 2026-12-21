@@ -1,0 +1,359 @@
+/* Host test for modules/nvhdmi: the module's own source on a fake NVIDIA
+   card: a register file, a PROM with a VBIOS (IFR header, legacy and UEFI
+   images, DCB 4.1), monitors that answer on the DDC pins clock by clock,
+   and an HD Audio codec that keeps the ELD it is given. Register addresses
+   are written out here, from nouveau, not taken from the module's tables. */
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include "vmdlib.h"                     /* its names are libc's; only the declarations */
+
+static uint32_t reg[8 << 18];           /* 8 MiB */
+static int hidden, has_bar = 1, rescans, pci_bad;
+static uint32_t gpu_id = 0x250310DE;    /* RTX 3060 (GA106) */
+static int gone_hdmi_ctrl;              /* HDMI_CTRL doesn't take writes */
+
+static void k_log(const char *f, ...) { va_list ap; va_start(ap, f); vprintf(f, ap); va_end(ap); }
+static void k_logv(const char *f, __builtin_va_list ap) { vprintf(f, ap); }
+static void k_udelay(uint32_t us) { (void)us; }
+static uint32_t k_pci_read(const struct vmd_pci *d, int off)
+{
+    if (off > 0xFC) pci_bad++;                                /* CF8h/CFCh can't reach it */
+    if (d->bus != 1 || d->dev || d->fn > 1) return 0xFFFFFFFF;
+    if (d->fn == 0) return off == 0 ? gpu_id : off == 8 ? 0x030000A1 : off == 0x10 ? 0xDE000000 : 0;
+    if (hidden && !(reg[0x88488 / 4] & (1u << 25))) return 0xFFFFFFFF;
+    return off == 0 ? 0x228E10DE : off == 8 ? 0x040300A1 : off == 0x10 ? (has_bar ? 0xDF080000 : 0) : 0;
+}
+static void k_pci_write(const struct vmd_pci *d, int off, uint32_t v) { (void)d; (void)v; if (off > 0xFC) pci_bad++; }
+static volatile void *k_map_bar(const struct vmd_pci *d, int bar, uint32_t len) { (void)d; (void)bar; return len == 8 << 20 ? reg : 0; }
+static int (*ctl_fn)(int, void *, unsigned);
+static int k_set_control(int (*fn)(int, void *, unsigned)) { ctl_fn = fn; return 0; }
+static int k_rescan(void) { rescans++; return 3; }
+static volatile uint32_t tk;
+static struct vmd_kapi kapi = { sizeof(struct vmd_kapi), VMD_ABI, k_log, k_logv, 0, 0, k_udelay, &tk,
+    k_pci_read, k_pci_write, k_map_bar, 0, 0, 0, 0, 0, 0, k_set_control, 0, k_rescan };
+const struct vmd_kapi *K;
+int vmdlib_init(const struct vmd_kapi *k, uint32_t h) { (void)h; K = k; return 0; }
+void vmdlib_exit(void) {}
+
+static uint32_t wlog[60000][2]; static int nw;
+uint32_t test_rd(uint32_t r);
+void test_wr(uint32_t r, uint32_t v);
+#include "nvhdmi/nvhdmi.c"
+
+static int fails;
+#define CHECK(c, ...) do { if (!(c)) { fails++; printf("FAIL %s:%d: ", __FILE__, __LINE__); printf(__VA_ARGS__); printf("\n"); } } while (0)
+#define R(a) reg[(a) / 4]
+
+/* ---- a monitor's EDID ROM: an I2C slave at 50h, segment pointer at 30h */
+struct mon {
+    int present, blocks;
+    uint8_t e[512];
+    int scl, sda, st, bits, sh, rw, addr, off, seg, sel, drive;   /* drive: 0 = holds SDA low */
+};
+static struct mon mon[16];
+enum { IDLE, ADDR, ADDR_ACK, WR, WR_ACK, RD, RD_ACK };
+
+static void slave(struct mon *m, int scl, int sda)
+{
+    int line = sda && m->drive;
+    if (m->scl && scl && m->sda != sda && m->st != RD) {       /* start / stop */
+        if (!sda) { m->st = ADDR; m->bits = 0; m->sh = 0; m->drive = 1; }
+        else { m->st = IDLE; m->drive = 1; m->seg = 0; }
+    } else if (m->scl && scl && m->sda && !sda && m->st == RD) {
+        m->st = ADDR; m->bits = 0; m->sh = 0; m->drive = 1;
+    } else if (!m->scl && scl) {                               /* clock up: sampled */
+        if (m->st == ADDR || m->st == WR) { m->sh = m->sh << 1 | line; m->bits++; }
+        else if (m->st == RD_ACK && line) m->st = IDLE;        /* the master wants no more */
+    } else if (m->scl && !scl) {                               /* clock down: lines change */
+        switch (m->st) {
+        case ADDR:
+            if (m->bits < 8) break;
+            m->addr = m->sh >> 1; m->rw = m->sh & 1;
+            m->sel = m->addr == 0x50 || (m->addr == 0x30 && m->blocks > 2);
+            if (!m->sel) { m->st = IDLE; break; }
+            m->drive = 0; m->st = ADDR_ACK; break;
+        case WR:
+            if (m->bits < 8) break;
+            if (m->addr == 0x30) m->seg = m->sh; else m->off = m->sh;
+            m->drive = 0; m->st = WR_ACK; break;
+        case ADDR_ACK: case WR_ACK: case RD_ACK:
+            m->drive = 1; m->bits = 0; m->sh = 0;
+            if (m->st == ADDR_ACK && !m->rw) m->st = WR;
+            else if (m->st == WR_ACK) m->st = WR;
+            else { m->st = RD; m->drive = m->e[(m->seg * 256 + m->off) & 511] >> 7 & 1; }
+            break;
+        case RD:
+            if (++m->bits < 8) m->drive = m->e[(m->seg * 256 + m->off) & 511] >> (7 - m->bits) & 1;
+            else { m->off = (m->off + 1) & 255; m->drive = 1; m->st = RD_ACK; }
+            break;
+        case IDLE: m->drive = 1; break;
+        }
+    }
+    m->scl = scl; m->sda = sda;
+}
+
+/* a DDC port shared with DP AUX answers only with its pad switched to I2C */
+static int shared_pad[16];              /* pad + 1; 0: none */
+static uint32_t pad_base = 0xD970;
+static int ddc_on(int p) { return mon[p].present && (!shared_pad[p] ||
+    ((R(pad_base + 0x50 * (shared_pad[p] - 1)) & 0xC003) == 0xC001 && !(R(pad_base + 0xC + 0x50 * (shared_pad[p] - 1)) & 1))); }
+
+static uint8_t codec_eld[8][4][0x60];
+
+uint32_t test_rd(uint32_t r)
+{
+    if (r & 3 || r >= sizeof reg) { CHECK(0, "read of %x", r); return 0; }
+    if (r >= 0xD014 && r < 0xD014 + 0x200 && ((r - 0xD014) & 0x1F) == 0) {
+        int p = (r - 0xD014) / 0x20;
+        uint32_t v = R(r) & 7;
+        if (v & 1) v |= 0x10;
+        if ((v & 2) && (!ddc_on(p) || mon[p].drive)) v |= 0x20;
+        return v;
+    }
+    if (r >= 0x300000 && r < 0x400000 && (R(0x88050) & 1)) return 0xFFFFFFFF;     /* shadowed */
+    return R(r);
+}
+void test_wr(uint32_t r, uint32_t v)
+{
+    if (r & 3 || r >= sizeof reg) { CHECK(0, "write of %x", r); return; }
+    if (nw < 60000) { wlog[nw][0] = r; wlog[nw][1] = v; nw++; }
+    if (r == 0x6165C0 && gone_hdmi_ctrl) return;
+    R(r) = v;
+    if (r >= 0xD014 && r < 0xD014 + 0x200 && ((r - 0xD014) & 0x1F) == 0) {
+        int p = (r - 0xD014) / 0x20;
+        if (ddc_on(p)) slave(&mon[p], v & 1, v >> 1 & 1);
+    }
+    if (r >= 0x10EC00 && r < 0x10EC00 + 0x180 && ((r - 0x10EC00) % 0x30) < 0x10) {
+        int s = (r - 0x10EC00) / 0x30, h = ((r - 0x10EC00) % 0x30) / 4;
+        if ((v >> 8) < 0x60) codec_eld[s][h][v >> 8] = v & 0xFF;
+    }
+}
+
+/* ---- EDIDs */
+static void fix(uint8_t *b) { uint8_t s = 0; for (int i = 0; i < 127; i++) s += b[i]; b[127] = (uint8_t)(0x100 - s); }
+static int cta(uint8_t *c, int hdmi, int audio)
+{
+    int i = 4;
+    static const uint8_t vdb[] = { 0x43, 0x90, 0x04, 0x1F }, adb[] = { 0x26, 0x09, 0x07, 0x07, 0x15, 0x07, 0x50 },
+                         sdb[] = { 0x83, 0x01, 0, 0 }, vsdb[] = { 0x65, 0x03, 0x0C, 0x00, 0x10, 0x00 }, vcdb[] = { 0xE2, 0x00, 0x40 };
+#define ADD(a) do { memcpy(c + i, a, sizeof a); i += sizeof a; } while (0)
+    c[0] = 2; c[1] = 3; c[3] = audio ? 0x40 : 0;
+    ADD(vdb);
+    if (audio) { ADD(adb); ADD(sdb); }
+    if (hdmi) ADD(vsdb);
+    ADD(vcdb);
+    c[2] = (uint8_t)i;
+    fix(c);
+    return i;
+}
+static void monitor(int p, const char *name, int blocks, int hdmi, int audio)
+{
+    struct mon *m = &mon[p];
+    memset(m, 0, sizeof *m);
+    m->present = 1; m->blocks = blocks; m->scl = m->sda = m->drive = 1;
+    uint8_t *e = m->e;
+    memcpy(e, "\x00\xFF\xFF\xFF\xFF\xFF\xFF\x00", 8);
+    memcpy(e + 8, "\x4C\x2D\x34\x12", 4);
+    static const uint8_t dtd[18] = { 0x02, 0x3A, 0x80, 0x18, 0x71, 0x38, 0x2D, 0x40, 0x58, 0x2C, 0x45, 0, 0, 0, 0, 0, 0, 0x1E };
+    memcpy(e + 54, dtd, 18);                                  /* 1920x1080, 148.5 MHz */
+    memcpy(e + 72, "\x00\x00\x00\xFC\x00             ", 18);
+    memcpy(e + 77, name, strlen(name)); e[77 + strlen(name)] = 0x0A;
+    e[126] = (uint8_t)(blocks - 1);
+    fix(e);
+    if (blocks == 2) cta(e + 128, hdmi, audio);
+    if (blocks == 3) { e[128] = 0xF0; e[129] = 2; fix(e + 128); cta(e + 256, hdmi, audio); }   /* a block map first */
+}
+
+/* ---- the VBIOS */
+static uint8_t *prom = (uint8_t *)&reg[0x300000 / 4];
+static void p16(uint32_t o, uint32_t v) { prom[o] = (uint8_t)v; prom[o + 1] = (uint8_t)(v >> 8); }
+static void p32(uint32_t o, uint32_t v) { p16(o, v); p16(o + 2, v >> 16); }
+/* TMDS on SOR macro 0 (HDMI, CCB 0: DDC port 3, pad 2) and macro 2 (CCB 1: port 5), a DP output before them */
+static void vbios(int ifr, int ccbver)
+{
+    memset(prom, 0xFF, 0x100000);
+    uint32_t b = 0;
+    if (ifr == 1) { p32(0, 0x4947564E); p32(4, 0x00000100 | 0x40 << 16); p32(0x44, 0x9400); b = 0x9400; }
+    if (ifr == 3) { p32(0, 0x4947564E); p32(4, 0x300); p32(8, 0x80); p32(0x80, 0x200); p32(0x1200, 0x44524652); p32(0x1208, 0x9400); b = 0x9400; }
+    memset(prom + b, 0, 0x20000);
+    p16(b, 0xAA55); p16(b + 0x18, 0x40);
+    p32(b + 0x40, 0x52494350); p16(b + 0x4A, 0x18); p16(b + 0x50, 0x10); prom[b + 0x54] = 0;     /* 8 KiB */
+    uint32_t u = b + 0x2000;
+    p16(u, 0xAA55); p16(u + 0x18, 0x40);
+    p32(u + 0x40, 0x52494350); p16(u + 0x4A, 0x18); p16(u + 0x50, 0x10); prom[u + 0x54] = 3;     /* UEFI, 8 KiB */
+    uint32_t x = u + 0x2000;
+    p16(x, 0xAA55); p16(x + 0x18, 0x40);
+    p32(x + 0x40, 0x52494350); p16(x + 0x4A, 0x18); p16(x + 0x50, 0x10); prom[x + 0x54] = 0xE0; prom[x + 0x55] = 0x80;
+    /* the DCB is pointed to past the first image: it's in the E0h one */
+    p16(b + 0x36, 0x2100);
+    uint32_t d = x + 0x100;
+    prom[d] = 0x41; prom[d + 1] = 0x23; prom[d + 2] = 16; prom[d + 3] = 8; p16(d + 4, 0x2300); p32(d + 6, 0x4EDCBDCB);
+    uint32_t e = d + 0x23;
+    p32(e, 0x02000F06 | 2 << 4); p32(e + 4, 0x00000010);       /* DP, CCB 2 */
+    p32(e + 8, 0x01000F02 | 0 << 4); p32(e + 12, 0x00000010);   /* TMDS, macro 0, link A, CCB 0 */
+    p32(e + 16, 0x04000F02 | 1 << 4); p32(e + 20, 0x00000010);  /* TMDS, macro 2, link A, CCB 1 */
+    p32(e + 24, 0x0000000E);
+    uint32_t c = x + 0x300;
+    prom[c] = (uint8_t)ccbver; prom[c + 1] = 5; prom[c + 2] = 16; prom[c + 3] = 4;
+    if (ccbver >= 0x41) { p32(c + 5, 3 | 2 << 5); p32(c + 9, 5 | 31 << 5); p32(c + 13, 31 | 4 << 5); }
+    else { p32(c + 5, 0x05000000 | 3 | (2 << 1 | 1) << 8); p32(c + 9, 0x05000000 | 5); p32(c + 13, 0x06000000 | 31 | 4 << 5); }
+}
+
+/* ---- the card as the firmware leaves it: SOR s on head h, 1080p60 */
+static void light(int gv, int s, int h, int proto)
+{
+    if (gv) {
+        R(0x688300 + s * 0x20) = (uint32_t)proto << 8 | 1u << h;
+        uint32_t b = 0x68A000 + h * 0x400;
+        R(b + 0x64) = 1125u << 16 | 2200; R(b + 0x6C) = 40u << 16 | 191; R(b + 0x70) = 1120u << 16 | 2111; R(b + 0x0C) = 148500000;
+    } else {
+        R(0x640200 + s * 0x20) = (uint32_t)proto << 8 | 1u << h;
+        uint32_t b = 0x640400 + h * 0x300;
+        R(b + 0x14) = 1125u << 16 | 2200; R(b + 0x1C) = 40u << 16 | 191; R(b + 0x20) = 1120u << 16 | 2111; R(b + 0x50) = 148500000;
+    }
+}
+static void card(uint32_t boot0, int ifr, int ccbver)
+{
+    memset(reg, 0, sizeof reg); memset(codec_eld, 0xEE, sizeof codec_eld); memset(mon, 0, sizeof mon); memset(shared_pad, 0, sizeof shared_pad);
+    R(0) = boot0; R(0x88050) = 1; R(0x88488) = 1u << 25; R(0x8A15C) = 0x0F;
+    R(0x610060) = 0x0F0F; R(0x612004) = 0x0F0F;
+    for (int p = 0; p < 16; p++) R(0xD014 + p * 0x20) = 7;
+    vbios(ifr, ccbver);
+    shared_pad[3] = 3;                                        /* DDC port 3 is on pad 2, left on AUX */
+    pad_base = (boot0 >> 20 & 0x1FF) >= 0x120 ? 0xD970 : 0xE500;
+    R(pad_base + 2 * 0x50) = 0x0002;
+    hidden = 0; has_bar = 1; gone_hdmi_ctrl = 0;
+    want_port = -1; want_force = 0; nlinks = 0; ctl_fn = 0; rescans = 0; nw = 0; pci_bad = 0;
+}
+static int set(const char *s) { static char b[2048]; strcpy(b, s); int r = ctl_fn(VMD_CTL_SET, b, sizeof b); printf("--- %s: %s\n", s, b); return r; }
+static int wrote(uint32_t lo, uint32_t hi) { int n = 0; for (int i = 0; i < nw; i++) n += wlog[i][0] >= lo && wlog[i][0] < hi; return n; }
+
+static void check_avi(uint32_t a, int vic)
+{
+    uint8_t f[17]; uint32_t h = R(a + 8), l0 = R(a + 12), h0 = R(a + 16), l1 = R(a + 20), h1 = R(a + 24);
+    for (int i = 0; i < 3; i++) f[i] = (uint8_t)(h >> 8 * i);
+    for (int i = 0; i < 4; i++) { f[3 + i] = (uint8_t)(l0 >> 8 * i); f[10 + i] = (uint8_t)(l1 >> 8 * i); }
+    for (int i = 0; i < 3; i++) { f[7 + i] = (uint8_t)(h0 >> 8 * i); f[14 + i] = (uint8_t)(h1 >> 8 * i); }
+    uint8_t s = 0; for (int i = 0; i < 17; i++) s += f[i];
+    CHECK(R(a) & 1, "AVI on");
+    CHECK(!s && f[0] == 0x82 && f[1] == 2 && f[2] == 13 && f[4] == 0x10 && f[5] == 0x28 && f[6] == 8 && f[7] == vic,
+          "AVI %02x %02x %02x %02x %02x %02x %02x %02x sum %02x", f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], s);
+}
+
+int main(void)
+{
+    char buf[2048];
+
+    /* ---- an RTX 3060: SOR 1 on head 0 feeds macro 0; the firmware lit it with DVI signaling */
+    card(0xB76000A1 & 0x1FFFFFFF, 1, 0x41);
+    monitor(3, "TEST TV", 2, 1, 1);
+    light(1, 1, 0, 1); R(0x612308) = 2;                       /* macro 0 link A <- SOR 1 */
+    CHECK(vmd_module.init(&kapi) == 0, "init");
+    CHECK(chip == 0x176 && !strcmp(F->name, "Ampere"), "GA106: %03x %s", chip, F->name);
+    CHECK(nlinks == 1 && links[0].on && links[0].sor == 1 && links[0].head == 0 && links[0].port == 3, "link %d on %d port %d", nlinks, links[0].on, links[0].port);
+    CHECK(links[0].m.hdisp == 1920 && links[0].m.vdisp == 1080 && links[0].m.vic == 16, "mode %ux%u vic %u", links[0].m.hdisp, links[0].m.vdisp, links[0].m.vic);
+    CHECK(R(0x6165C0) == (0x40000000 | 6 << 16 | 56), "HDMI_CTRL %08x", R(0x6165C0));   /* (280 - 56 - 18) / 32 */
+    CHECK(R(0x6F00C0) == 1 && R(0x6F00CC) == 0x10 && R(0x6F0080) == 0x82000000, "GCP, ACR");
+    check_avi(0x6F0000, 16);
+    const uint8_t *eld = codec_eld[1][0];
+    printf("ELD:"); for (int i = 0; i < 40; i++) printf(" %02x", eld[i]); printf("\n");
+    CHECK(eld[0] == 0x10 && eld[2] == 8 && eld[4] == (3 << 5 | 7) && eld[5] == 0x20 && eld[7] == 1, "ELD header %u", eld[2]);
+    CHECK(!memcmp(eld + 16, "\x4C\x2D\x34\x12", 4) && !memcmp(eld + 20, "TEST TV\x09\x07\x07\x15\x07\x50", 13), "ELD body");
+    for (int i = 36; i < 0x60; i++) CHECK(!eld[i], "ELD cleared at %d", i);
+    CHECK((R(0x10EC10 + 0x30) & 0x80000003) == 0x80000003, "presence, ELD valid %08x", R(0x10EC40));
+    CHECK(rescans == 1, "rescans %d", rescans);
+    CHECK(R(0x88050) == 1 && R(0xD014 + 3 * 0x20) == 7 && R(0xD970 + 2 * 0x50) == 2, "ROM shadow, DDC pins, pad put back");
+    CHECK(!wrote(0x680000, 0x6F0000) && !wrote(0x610000, 0x616000) && !wrote(0x61C000, 0x620000) && !wrote(0x690000, 0x6A0000), "the picture isn't touched");
+    CHECK(!pci_bad, "config space past FFh");
+    ctl_fn(VMD_CTL_STATUS, buf, sizeof buf); printf("--- status:\n%s\n", buf);
+    CHECK(strstr(buf, "Ampere") && strstr(buf, "TEST TV"), "status");
+    set("REGS");
+    CHECK(set("OFF") == 0 && !(R(0x6165C0) & 0x40000000) && !(R(0x6F0000) & 1) && !(R(0x10EC40) & 3) && rescans == 2, "off");
+    CHECK(set("on") == 0 && links[0].on && (R(0x6165C0) & 0x40000000) && rescans == 3, "on again");
+    { char small[60]; memset(small, 'Z', sizeof small); ctl_fn(VMD_CTL_STATUS, small, 50); CHECK(small[50] == 'Z' && memchr(small, 0, 50), "a small buffer"); }
+
+    /* ---- the firmware had HDMI mode on and sent its own InfoFrame: kept; IFR version 3 */
+    card(0x176000A1, 3, 0x41);
+    monitor(3, "TEST TV", 2, 1, 1); light(1, 0, 1, 1); R(0x612308) = 1;
+    R(0x6165C0 + 0x800) = 0x40050038; R(0x6F0400) = 0x101; R(0x6F0408) = 0x123;
+    CHECK(vmd_module.init(&kapi) == 0 && links[0].on && links[0].head == 1, "head 1");
+    CHECK(R(0x6F0408) == 0x123 && R(0x6F0400) == 0x101, "the firmware's AVI kept");
+    CHECK((R(0x616528 + 0x800) & 0x70) == 0x10 && codec_eld[0][1][0] == 0x10 && (R(0x10EC14) & 3) == 3, "head 1's device entry and ELD");
+    set("off");
+    CHECK(R(0x6165C0 + 0x800) == 0x40050038 && (R(0x6F0400) & 1), "off: the firmware's HDMI mode back");
+
+    /* ---- a block map and a third EDID block (segment pointer), an EDID on an unshared port */
+    card(0x176000A1, 0, 0x41);
+    monitor(5, "BIG TV", 3, 1, 1); light(1, 2, 0, 1); R(0x612308 + 4 * 0x80) = 3;
+    CHECK(vmd_module.init(&kapi) == 0 && links[0].on && links[0].port == 5 && !strcmp(links[0].s.name, "BIG TV"), "3 blocks, port %d", links[0].port);
+
+    /* ---- two HDMI monitors, and a DisplayPort one that isn't ours */
+    card(0x176000A1, 1, 0x41);
+    monitor(3, "ONE", 2, 1, 1); monitor(5, "TWO", 2, 1, 1);
+    light(1, 0, 0, 1); light(1, 1, 1, 1); light(1, 3, 2, 8); R(0x612308) = 1; R(0x612308 + 4 * 0x80) = 2;
+    CHECK(vmd_module.init(&kapi) == 0 && nlinks == 2 && links[0].on && links[1].on, "both on");
+    CHECK(!memcmp(codec_eld[0][0] + 20, "ONE", 3) && !memcmp(codec_eld[1][1] + 20, "TWO", 3), "each its own ELD");
+    CHECK(rescans == 1, "one rescan for both");
+
+    /* ---- DVI monitor, silent HDMI monitor: left alone */
+    for (int k = 0; k < 2; k++) {
+        card(0x176000A1, 1, 0x41);
+        monitor(3, "QUIET", k ? 2 : 1, k, 0); light(1, 1, 0, 1); R(0x612308) = 2;
+        CHECK(vmd_module.init(&kapi) == 0 && !links[0].on && !rescans && !R(0x6165C0) && !wrote(0x10EC00, 0x10EE00), "no sound: nothing changed");
+    }
+    /* ---- no EDID: left alone; force; HDMI mode on already: basic stereo */
+    card(0x176000A1, 1, 0x41); light(1, 1, 0, 1); R(0x612308) = 2;
+    CHECK(vmd_module.init(&kapi) == 0 && !links[0].on && !R(0x6165C0), "no EDID: left alone");
+    CHECK(set("on force") == 0 && links[0].on && codec_eld[1][0][5] == 0x10 && !memcmp(codec_eld[1][0] + 20, "HDMI\x09\x07\x01", 7), "force");
+    card(0x176000A1, 1, 0x41); light(1, 1, 0, 1); R(0x612308) = 2; R(0x6165C0) = 0x40060038;
+    CHECK(vmd_module.init(&kapi) == 0 && links[0].on, "the firmware uses HDMI mode: basic sound");
+    /* ---- no VBIOS: the ports are tried */
+    card(0x176000A1, 1, 0x41); memset(prom, 0, 0x100000); shared_pad[3] = 0;
+    monitor(3, "TEST TV", 2, 1, 1); light(1, 1, 0, 1);
+    CHECK(vmd_module.init(&kapi) == 0 && links[0].on && links[0].port == 3, "no VBIOS: found by looking");
+    monitor(7, "OTHER", 2, 1, 1);
+    CHECK(set("on") != 0 && !links[0].on, "two alike: not guessed");
+    CHECK(set("on port=7") == 0 && links[0].port == 7, "port=7");
+    /* ---- dark: a monitor nothing feeds */
+    card(0x176000A1, 1, 0x41); monitor(3, "DARK", 2, 1, 1);
+    CHECK(vmd_module.init(&kapi) == 0 && nlinks == 0, "nothing lit");
+    ctl_fn(VMD_CTL_STATUS, buf, sizeof buf); CHECK(strstr(buf, "\"DARK\" is connected but the firmware left it dark"), "said");
+    /* ---- the audio function hidden; without an address; a card that doesn't take the write, beside one that does */
+    card(0x176000A1, 1, 0x41); R(0x88488) = 0; hidden = 1;
+    monitor(3, "TEST TV", 2, 1, 1); light(1, 1, 0, 1); R(0x612308) = 2;
+    CHECK(vmd_module.init(&kapi) == 0 && links[0].on && R(0x88488) == 1u << 25 && !pci_bad, "hidden function shown");
+    card(0x176000A1, 1, 0x41); has_bar = 0; monitor(3, "TEST TV", 2, 1, 1); light(1, 1, 0, 1); R(0x612308) = 2;
+    CHECK(vmd_module.init(&kapi) == 0 && !links[0].on && !R(0x6165C0), "no BAR");
+    card(0x176000A1, 1, 0x41); gone_hdmi_ctrl = 1; monitor(3, "ONE", 2, 1, 1); monitor(5, "TWO", 2, 1, 1);
+    light(1, 1, 0, 1); light(1, 2, 1, 1); R(0x612308) = 2; R(0x612308 + 4 * 0x80) = 3;
+    CHECK(vmd_module.init(&kapi) == 0 && !links[0].on && links[1].on && !(R(0x10EC40) & 3), "one refused, the other on");
+
+    /* ---- the other generations: GTX 1660 (TU116), RTX 4070 (AD104), GTX 1060 (GP106), GTX 770 (GK104), GT 520 (GF119) */
+    static const struct { uint32_t boot; int gv, ccb; uint32_t ctrl, gcp, gcpd, acr, avi, entry; } g[] = {
+        { 0x168000A1, 1, 0x41, 0x6165C0, 0x6F00C0, 0x6F00CC, 0x6F0080, 0x6F0000, 0x616528 },
+        { 0x194000A1, 1, 0x41, 0x6165C0, 0x6F00C0, 0x6F00CC, 0x6F0080, 0x6F0000, 0x616528 },
+        { 0x136000A1, 0, 0x41, 0x616798, 0x6900C0, 0x6900CC, 0x690080, 0x690000, 0x616548 },
+        { 0x0E4000A1, 0, 0x40, 0x616798, 0x6900C0, 0x6900CC, 0x690080, 0x690000, 0x616548 },
+        { 0x0D9000A1, 0, 0x40, 0x616798, 0x6167A4, 0x6167AC, 0,        0x616714, 0x616548 },
+    };
+    for (unsigned i = 0; i < sizeof g / sizeof g[0]; i++) {
+        card(g[i].boot, 0, g[i].ccb);
+        if (g[i].boot >> 20 == 0x136) { R(0x8A15C) = 0; R(0x101034) = 0xF; }
+        monitor(3, "TEST TV", 2, 1, 1); light(g[i].gv, 0, 0, 1); R(0x612308) = g[i].boot >> 20 >= 0x120 ? 1 : 0;
+        CHECK(vmd_module.init(&kapi) == 0 && links[0].on && links[0].port == 3 && links[0].m.vic == 16, "%08x", g[i].boot);
+        CHECK(R(g[i].ctrl) == (0x40000000 | 6 << 16 | 56) && (R(g[i].gcp) & 1) && R(g[i].gcpd) == 0x10 && (!g[i].acr || R(g[i].acr) == 0x82000000), "%08x HDMI", g[i].boot);
+        check_avi(g[i].avi, 16);
+        CHECK(codec_eld[0][0][0] == 0x10 && (R(0x10EC10) & 3) == 3, "%08x ELD", g[i].boot);
+        CHECK(!wrote(0x640000, 0x690000), "%08x picture", g[i].boot);
+    }
+    /* ---- chips it doesn't know, no NVIDIA card */
+    card(0x1B3000A1, 0, 0x41); CHECK(vmd_module.init(&kapi) == VMD_ERR_NODEV && !nw, "Blackwell: refused, nothing written");
+    card(0x0C0000A1, 0, 0x41); CHECK(vmd_module.init(&kapi) == VMD_ERR_NODEV && !nw, "Fermi GF100: refused");
+    card(0x176000A1, 0, 0x41); gpu_id = 0x0A168086; CHECK(vmd_module.init(&kapi) == VMD_ERR_NODEV && !nw, "Intel: not ours");
+
+    printf(fails ? "%d FAILED\n" : "all passed\n", fails);
+    return fails != 0;
+}

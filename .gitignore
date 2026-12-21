@@ -17,3 +17,5 @@ tests/hvsim/hvsim
 build-486/
 .vmdos-cpu
 deps/
+tests/*hdmi/t
+tests/*hdmi/test.log
