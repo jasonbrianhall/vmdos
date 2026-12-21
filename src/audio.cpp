@@ -336,6 +336,16 @@ static int route_to_dac(int cad, int nid, int depth) {
 
 
 // ---- HDMI / DisplayPort output (the graphics card's or chipset's codec)
+// A pin with a device list (DP 1.2 capable codecs; Intel's from Haswell on,
+// where entry n is display pipe n) reports presence and the ELD of the
+// entry selected; Linux: snd_hda_set_dev_select.
+static int pin_devices(int cad, int pin) {
+    if (!(param(cad, pin, 0x09) & (1 << 9))) return 1;        // not digital
+    return (int)(param(cad, pin, 0x15) & 0x3F) + 1;           // AC_PAR_DEVLIST_LEN, 0-based
+}
+static void pin_dev_select(int cad, int pin, int dev) {
+    if (pin_devices(cad, pin) > 1) verb(cad, pin, 0x735, (uint32_t)dev);
+}
 // A digital pin carries sound only when a monitor is attached (presence
 // detect), its converter is switched to digital, and the monitor is told
 // what's coming in an audio InfoFrame. As Linux's generic HDMI codec code.
@@ -381,11 +391,26 @@ static void hdmi_infoframe(int cad, int pin, bool dp) {
     }
     verb(cad, pin, 0x730, 0);                                 // DIP index: packet 0, byte 0
     verb(cad, pin, 0x732, 0x00);                              // stop sending it
+    // Cleared first, then written: the byte index wraps at the packet
+    // buffer's own size (Intel's are smaller than 32), so zeros written
+    // after the frame would land on it (Linux: hdmi_clear_dip_buffers,
+    // "byte index wrapped back").
+    verb(cad, pin, 0x730, 0);
+    int size = 0;
+    for (int i = 0; i < 64; i++) {
+        verb(cad, pin, 0x731, 0);
+        size++;
+        if ((verb(cad, pin, 0xF30, 0) & 0x1F) == 0) break;    // wrapped to byte 0
+    }
     verb(cad, pin, 0x730, 0);
     for (int i = 0; i < n; i++) verb(cad, pin, 0x731, f[i]);
-    for (int i = n; i < 32; i++) verb(cad, pin, 0x731, 0);    // clear the rest of the buffer
     verb(cad, pin, 0x730, 0);
     verb(cad, pin, 0x732, 0xC0);                              // send it, best effort
+    uint8_t back[9];
+    for (int i = 0; i < n; i++) back[i] = (uint8_t)verb(cad, pin, 0xF31, 0);   // read it back
+    verb(cad, pin, 0x730, 0);
+    printf("HDA:   audio InfoFrame: buffer %d bytes (DIP size %u), reads back %02x %02x %02x %02x %02x\n", size,
+           verb(cad, pin, 0xF2E, 0) & 0xFF, back[0], back[1], back[2], back[3], back[4]);
 }
 // ---- Microphone: a pin that takes input, and an ADC that reaches it.
 static int16_t cap_ring[RING_FRAMES * 2] __attribute__((aligned(4096)));
@@ -554,9 +579,9 @@ static void consider_mic(int cad, int n, uint32_t pcaps, int start, int count, b
 // What hda_setup_codec does with each audio function group it finds.
 enum HdaMode { HDA_ANALOG, HDA_DIGITAL, HDA_LIST };
 static HdaMode hda_mode;
-static int want_cad, want_pin;                  // HDA_DIGITAL: the pin to play through
+static int want_cad, want_pin, want_dev;        // HDA_DIGITAL: the pin (and its device entry) to play through
 // HDA_LIST results: whether there's an analog output, and every HDMI/DP pin.
-struct HdaPin { uint8_t cad, nid; bool dp, present; char name[32]; };
+struct HdaPin { uint8_t cad, nid, dev; bool dp, present; char name[32]; };
 static HdaPin list_pins[16];
 static int list_npins;
 static bool list_analog;
@@ -577,13 +602,45 @@ static bool is_analog_out(int cad, int n, uint32_t pcaps, int relax = 0) {
 // Digital pin n: route it from a converter, switch the converter to digital
 // and tell the monitor (if any) what's coming. Played through whether or not
 // a monitor answers: some only show up once there's a signal.
+// The codec's other HDMI/DP pins (and our pin's other device entries):
+// unmuted, as Linux's hdmi_init_pin does for every pin, and none left
+// selecting our converter (Linux: intel_not_share_assigned_cvt). On Intel's
+// codecs the pins share one connection list, so after a reset every pin
+// selects the first converter; a muted pin on the converter we play through
+// silences it ("muting one pin may make other pins have no sound output").
+static void hdmi_free_converter(int cad, int pin, int cvt) {
+    for (int k = 1; k < 128; k++) {
+        Widget& o = widgets[k];
+        if (!o.valid || o.type != 4 || !(o.caps & (1 << 9))) continue;   // digital pins
+        if (k != pin && (o.caps & (1 << 2))) unmute_out(cad, k);
+        if (o.nconn < 2) continue;
+        int ndev = pin_devices(cad, k);
+        for (int dv = 0; dv < ndev && dv < 4; dv++) {
+            if (k == pin && dv == want_dev) continue;
+            pin_dev_select(cad, k, dv);
+            uint32_t sel = verb(cad, k, 0xF01, 0) & 0xFF;
+            if (sel >= o.nconn || o.conn[sel] != cvt) continue;
+            for (int c = 0; c < o.nconn; c++)
+                if (o.conn[c] != cvt) {
+                    verb(cad, k, 0x701, (uint32_t)c);
+                    printf("HDA:   pin %d entry %d: off converter %d (to %d), it plays through pin %d\n", k, dv, cvt,
+                           o.conn[c], pin);
+                    break;
+                }
+        }
+        if (k != pin && ndev > 1) pin_dev_select(cad, k, 0);
+    }
+}
+
 static bool hdmi_config_pin(int cad, int n, uint8_t stream_tag, uint16_t fmt) {
     Widget& w = widgets[n];
     uint32_t pcaps = param(cad, n, 0x0C);
     char name[32];
+    pin_dev_select(cad, n, want_dev);
     int type = hdmi_eld(cad, n, name, sizeof name);
     bool dp = type == 1 || (type < 0 && !(pcaps & (1 << 7)));
     verb(cad, n, 0x705, 0);                               // pin to D0
+    if ((param(cad, 0, 0x00) >> 16) == 0x8086) io_delay(40000);   // Intel: give it 40 ms (Linux: haswell_verify_D0)
     route_digital = true;
     int cvt = route_to_dac(cad, n, 0);
     if (cvt < 0) { printf("HDA: codec %d pin %d: no converter reaches it\n", cad, n); return false; }
@@ -596,14 +653,65 @@ static bool hdmi_config_pin(int cad, int n, uint8_t stream_tag, uint16_t fmt) {
     verb(cad, n, 0x734, 0x00);                            // channel 0 -> slot 0
     verb(cad, n, 0x734, 0x11);                            // channel 1 -> slot 1
     if (w.caps & (1 << 2)) unmute_out(cad, n);
+    hdmi_free_converter(cad, n, cvt);
+    pin_dev_select(cad, n, want_dev);
     verb(cad, n, 0x707, 0x40);                            // pin out enable
     hdmi_infoframe(cad, n, dp);
     printf("HDA: codec %d pin %d -> converter %d (%s%s%s%s)\n", cad, n, cvt, dp ? "DisplayPort" : "HDMI",
            name[0] ? ", \"" : "", name, name[0] ? "\"" : "");
+    // What the codec holds now (for a silent HDMI/DP output)
+    uint32_t sense = verb(cad, n, 0xF09, 0);
+    printf("HDA:   pin %d: entry %u of %d, sense %08x (%s%s), ctl %02x, conn sel %u, power %02x\n", n,
+           pin_devices(cad, n) > 1 ? verb(cad, n, 0xF35, 0) & 0x3F : 0, pin_devices(cad, n), sense,
+           sense & (1u << 31) ? "present" : "not present", sense & (1u << 30) ? ", ELD valid" : "",
+           verb(cad, n, 0xF07, 0) & 0xFF, verb(cad, n, 0xF01, 0) & 0xFF, verb(cad, n, 0xF05, 0) & 0xFF);
+    printf("HDA:   converter %d: format %04x, stream %02x, digital %04x, channels %u, power %02x\n", cvt,
+           verb4(cad, cvt, 0xA, 0) & 0xFFFF, verb(cad, cvt, 0xF06, 0) & 0xFF, verb(cad, cvt, 0xF0D, 0) & 0xFFFF,
+           (verb(cad, cvt, 0xF2D, 0) & 0xF) + 1, verb(cad, cvt, 0xF05, 0) & 0xFF);
     return true;
 }
 
 static const char* boot_cmdline;                      // sb= when the Sound Blaster restarts, hda_gpio=
+
+// Intel's HDMI/DP codecs from Haswell (8086:2807) on keep their second and
+// third pins and converters hidden, and their per-pipe device lists off,
+// until told (Linux: intel_haswell_enable_all_pins,
+// intel_haswell_fixup_enable_dp12; vendor widget 08h). Before the widgets
+// are read. Gemini Lake (vendor widget 0Bh) is left alone.
+static void intel_hdmi_codec_fixup(int cad) {
+    uint32_t id = param(cad, 0, 0x00);
+    if ((id >> 16) != 0x8086 || (id & 0xFFFF) < 0x2807 || (id & 0xFFFF) > 0x280C) return;
+    const int vnid = 0x08;
+    uint32_t v = verb(cad, vnid, 0xF81, 0);
+    if (v == 0xFFFFFFFF) return;
+    uint32_t want = v | 0x01 | 0x02;                          // all pins/converters, DP 1.2
+    if (want != v) {
+        verb(cad, vnid, 0x781, want & 0xFF);
+        printf("HDA: codec %d: Intel HDMI %04x: all pins on, device lists on (%02x -> %02x)\n",
+               cad, id & 0xFFFF, v & 0xFF, verb(cad, vnid, 0xF81, 0) & 0xFF);
+    }
+}
+
+// Haswell / Broadwell: the HD Audio controller in the GPU clocks its link
+// from the display core clock, through EM4/EM5 (Linux: snd_hdac_i915_set_bclk);
+// a graphics driver module tells us that clock (vmd_kapi.hda_display_clock).
+static uint32_t gpu_cdclk_khz;
+extern "C" void audio_hda_display_clock(uint32_t khz) { gpu_cdclk_khz = khz; }
+static bool controller_in_gpu(uint16_t vendor, uint16_t device) {
+    return vendor == 0x8086 && (device == 0x0a0c || device == 0x0c0c || device == 0x0d0c || device == 0x160c);
+}
+static void hsw_set_bclk() {
+    uint16_t m, n;
+    switch (gpu_cdclk_khz) {
+    case 337500: m = 16; n = 225; break;
+    case 540000: m = 4;  n = 90;  break;
+    case 675000: m = 8;  n = 225; break;
+    default:     m = 4;  n = 75;  break;              // 450 MHz
+    }
+    w16(0x100C, m);                                   // EM4
+    w16(0x1010, n);                                   // EM5
+    printf("HDA: link clock from the display clock (%u kHz): M %u N %u\n", gpu_cdclk_khz, m, n);
+}
 
 // Laptop amplifiers on the codec's GPIO pins. IDT / SigmaTel codecs (Dell
 // Latitudes, HPs) switch the speaker and headphone amp with GPIO0, and
@@ -677,6 +785,7 @@ static bool hda_setup_codec(int cad, uint8_t stream_tag, uint16_t fmt) {
     for (int fg = fg_start; fg < fg_start + fg_count && fg < 128; fg++) {
         if ((param(cad, fg, 0x05) & 0xFF) != 0x01) continue;  // audio function group only
         afg_of[cad & 15] = (uint8_t)fg;
+        intel_hdmi_codec_fixup(cad);
         power_d0(cad, fg);                                     // power up the group, and wait for it
         if (hda_mode == HDA_ANALOG) hda_gpio(cad, fg);
         uint32_t ws = param(cad, fg, 0x04);
@@ -725,9 +834,29 @@ static bool hda_setup_codec(int cad, uint8_t stream_tag, uint16_t fmt) {
                 if (!is_analog_out(cad, n, pcaps) && is_digital_out(pcaps) && (verb(cad, n, 0xF1C, 0) >> 30) != 1 &&
                     list_npins < (int)(sizeof list_pins / sizeof list_pins[0])) {
                     HdaPin& p = list_pins[list_npins++];
-                    p.cad = (uint8_t)cad; p.nid = (uint8_t)n;
-                    p.present = hdmi_present(cad, n, pcaps);
-                    int type = hdmi_eld(cad, n, p.name, sizeof p.name);
+                    p.cad = (uint8_t)cad; p.nid = (uint8_t)n; p.dev = 0;
+                    int ndev = pin_devices(cad, n), type = -1;
+                    p.present = false; p.name[0] = 0;
+                    // The entry to play through: the one with a valid ELD (the
+                    // pipe whose audio the graphics side turned on); presence
+                    // alone is the port's hot-plug line, the same on every entry.
+                    int best = -1;
+                    for (int dv = 0; dv < ndev && dv < 4; dv++) {
+                        pin_dev_select(cad, n, dv);
+                        char nm[32];
+                        bool pr = hdmi_present(cad, n, pcaps);
+                        int t = hdmi_eld(cad, n, nm, sizeof nm);
+                        int score = t >= 0 || nm[0] ? 2 : pr ? 1 : 0;
+                        if (ndev > 1) printf("HDA: codec %d pin %d entry %d: %s%s%s\n", cad, n, dv,
+                                             t >= 0 ? "ELD valid" : pr ? "monitor present, no ELD" : "nothing",
+                                             nm[0] ? ", " : "", nm);
+                        if (score > best) {
+                            best = score;
+                            p.dev = (uint8_t)dv; p.present = pr; type = t;
+                            memcpy(p.name, nm, sizeof p.name);
+                        }
+                    }
+                    if (ndev > 1) pin_dev_select(cad, n, p.dev);
                     p.dp = type == 1 || (type < 0 && !(pcaps & (1 << 7)));
                 }
                 continue;
@@ -924,6 +1053,8 @@ static uint16_t hda_open(const PciDevice& d) {
     w8(0x4C, 0); w8(0x5C, 0);
     for (int i = 0; i < 1000 && ((r8(0x4C) & 2) || (r8(0x5C) & 2)); i++) io_delay(1);
 
+    if (gpu_cdclk_khz && controller_in_gpu(vendor, device)) hsw_set_bclk();
+
     // Controller reset (Linux: snd_hdac_bus_reset_link), clock gating off
     // around it on Skylake+ (CGCTL.MISCBDCGE).
     if (skl) pci_write(d, 0x48, pci_read(d, 0x48) & ~(1u << 6));
@@ -1031,6 +1162,13 @@ static bool hda_try(const PciDevice& d, bool digital) {
     w16(sd + 0x12, fmt);
     w8(sd + 0x02, tag << 4);                          // stream number (CTL bits 23:20)
     w8(sd + 0x00, 0x02);                              // run
+    if (digital) {                                    // does the stream move? (a silent HDMI/DP output)
+        uint32_t p0 = r32(sd + 0x04);
+        io_delay(20000);
+        uint32_t p1 = r32(sd + 0x04);
+        printf("HDA: HDMI/DP stream %u: position %u -> %u in 20 ms (%s), status %02x, GCAP %04x\n", tag, p0, p1,
+               p1 != p0 ? "running" : "not moving", r8(sd + 0x03), r16(0x00));
+    }
     if (!digital) {
         if (!nins) printf("HDA: no microphone input\n");
         else if (!hda_iss) printf("HDA: no input streams: no microphone\n");
@@ -1487,7 +1625,7 @@ static bool arg_is(const char* cmdline, const char* want) {
 // monitor is on it), AC'97, a Sound Blaster, and the PC speaker. One plays
 // at a time; audio_select() switches.
 enum OutKind : uint8_t { OUT_SPEAKER, OUT_HDA_ANALOG, OUT_HDA_DIGITAL, OUT_AC97, OUT_SB, OUT_USB };
-struct AudioOut { OutKind kind; PciDevice d; uint8_t cad, pin; bool monitor; char name[64]; };
+struct AudioOut { OutKind kind; PciDevice d; uint8_t cad, pin, dev; bool monitor; char name[64]; };
 #define MAX_OUTS 24
 static AudioOut outs[MAX_OUTS];
 static int nouts, cur_out = -1;
@@ -1535,7 +1673,7 @@ static bool start_out(int i) {
     switch (o.kind) {
     case OUT_HDA_ANALOG:  ok = hda_try(o.d, false); if (ok) driver = AUDIO_HDA; break;
     case OUT_HDA_DIGITAL:
-        want_cad = o.cad; want_pin = o.pin;
+        want_cad = o.cad; want_pin = o.pin; want_dev = o.dev;
         ok = hda_try(o.d, true); if (ok) driver = AUDIO_HDA; break;
     case OUT_AC97:        ok = ac97_init();         if (ok) driver = AUDIO_AC97; break;
     case OUT_SB:          ok = sb_init(boot_cmdline); if (ok) driver = AUDIO_SB; break;
@@ -1672,7 +1810,7 @@ AudioDriver audio_init(const char* cmdline) {
             else snprintf(name, sizeof name, "%s %s %d%s (%02x:%02x.%x)", hda_vendor(d), hp.dp ? "DP" : "HDMI",
                           p + 1, hp.present ? "" : ", no monitor seen", d.bus, d.dev, d.fn);
             AudioOut* o = add_out(OUT_HDA_DIGITAL, &d, name);
-            if (o) { o->cad = hp.cad; o->pin = hp.nid; o->monitor = true; }
+            if (o) { o->cad = hp.cad; o->pin = hp.nid; o->dev = hp.dev; o->monitor = true; }
         }
     }
     if (ac97_init()) { ac97_stop(); add_out(OUT_AC97, nullptr, "AC'97"); }
@@ -1712,6 +1850,67 @@ AudioDriver audio_init(const char* cmdline) {
     if (cur_out < 0) start_out(nouts - 1);            // the PC speaker
     printf("Audio: %d output%s\n", nouts, nouts == 1 ? "" : "s");
     return driver;
+}
+
+// A graphics driver lit a port and turned its audio on (vmd_kapi.audio_rescan):
+// look at every HD Audio controller again, add the HDMI/DP outputs (and a
+// controller's speakers) that weren't there at boot, and keep playing what
+// played; with audio=hdmi, switch to a monitor that just appeared. From
+// sound_tick (sound.c), between two renders, as Ctrl+Shift+F2's switch is.
+// Returns whether something plays through a card now.
+extern "C" int audio_rescan_now(void) {
+    int was = cur_out;
+    bool want_hdmi = arg_is(boot_cmdline, "hdmi");
+    stop_current();                                   // hda_list resets the controllers
+    int first_new = -1;
+    PciDevice d;
+    for (int i = 0; i < 8 && hda_find(i, &d); i++) {
+        hda_list(d);
+        auto same = [&](const AudioOut& o) { return o.d.bus == d.bus && o.d.dev == d.dev && o.d.fn == d.fn; };
+        if (list_analog) {
+            bool have = false;
+            for (int k = 0; k < nouts; k++) if (outs[k].kind == OUT_HDA_ANALOG && same(outs[k])) have = true;
+            if (!have) {
+                char name[64];
+                snprintf(name, sizeof name, "%s speakers/headphones (%02x:%02x.%x)", hda_vendor(d), d.bus, d.dev, d.fn);
+                add_out(OUT_HDA_ANALOG, &d, name);
+            }
+        }
+        for (int p = 0; p < list_npins; p++) {
+            const HdaPin& hp = list_pins[p];
+            printf("HDA: %02x:%02x.%x codec %d pin %d dev %d: %s%s%s\n", d.bus, d.dev, d.fn, hp.cad, hp.nid, hp.dev,
+                   hp.present ? "monitor present" : "no monitor seen", hp.name[0] ? ", " : "", hp.name);
+            if (!hp.present && !hp.name[0]) continue;
+            char name[64];
+            if (hp.name[0]) snprintf(name, sizeof name, "%s %s %d \"%s\" (%02x:%02x.%x)", hda_vendor(d),
+                                     hp.dp ? "DP" : "HDMI", p + 1, hp.name, d.bus, d.dev, d.fn);
+            else snprintf(name, sizeof name, "%s %s %d (%02x:%02x.%x)", hda_vendor(d), hp.dp ? "DP" : "HDMI",
+                          p + 1, d.bus, d.dev, d.fn);
+            int k = 0;
+            for (; k < nouts; k++)
+                if (outs[k].kind == OUT_HDA_DIGITAL && same(outs[k]) && outs[k].cad == hp.cad && outs[k].pin == hp.nid) break;
+            if (k < nouts) {                          // known: its device entry and name may have changed
+                outs[k].dev = hp.dev; outs[k].monitor = true;
+                snprintf(outs[k].name, sizeof outs[k].name, "%s", name);
+                continue;
+            }
+            AudioOut* o = add_out(OUT_HDA_DIGITAL, &d, name);
+            if (!o) break;
+            o->cad = hp.cad; o->pin = hp.nid; o->dev = hp.dev; o->monitor = true;
+            if (first_new < 0) first_new = (int)(o - outs);
+            printf("Audio: new output: %s\n", name);
+        }
+    }
+    int pick = was;
+    if (first_new >= 0 && (want_hdmi || was < 0 || outs[was].kind == OUT_SPEAKER)) pick = first_new;
+    if (pick < 0 || !start_out(pick)) {
+        if (pick != was && was >= 0 && start_out(was)) {}
+        else for (int k = 0; k < nouts && cur_out < 0; k++) if (outs[k].kind != OUT_SPEAKER) start_out(k);
+        if (cur_out < 0) for (int k = 0; k < nouts; k++) if (outs[k].kind == OUT_SPEAKER) { start_out(k); break; }
+    }
+    printf("Audio: %d output%s after the rescan, playing through %s\n", nouts, nouts == 1 ? "" : "s",
+           cur_out >= 0 ? outs[cur_out].name : "nothing");
+    return driver != AUDIO_NONE;
 }
 
 uint32_t audio_play_pos() {
