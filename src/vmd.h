@@ -1,7 +1,7 @@
 /* vmd.h: loadable kernel modules (.VMD), the interface between vmdos and them.
 
    A module is a relocatable 32-bit ELF object (ld -r), loaded after boot by
-   VMMOD.COM from DOS (usually C:\LIB\MODULES\NAME.VMD). The kernel lays its
+   VMMOD.COM from DOS (usually C:\LIB\MODULES\<KIND>\NAME.VMD: NIC, WIFI, VIDEO ...). The kernel lays its
    sections out in its own memory, applies the R_386_32 / R_386_PC32 / PLT32
    relocations, finds the global symbol "vmd_module" (a struct vmd_module)
    and calls its init with the kernel's function table.

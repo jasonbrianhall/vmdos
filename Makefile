@@ -414,10 +414,13 @@ C_ONLY_MAP   += $(if $(OPENSSL_EXE),$(OPENSSL_EXE)=VMDOS/NET/OPENSSL.EXE third_p
 LYNX_EXE     := $(wildcard third_party/lynx/bin/LYNX.EXE)
 C_ONLY_DEPS  += $(LYNX_EXE) $(if $(LYNX_EXE),third_party/lynx/LYNX.CFG)
 C_ONLY_MAP   += $(if $(LYNX_EXE),$(LYNX_EXE)=VMDOS/NET/LYNX.EXE third_party/lynx/LYNX.CFG=VMDOS/NET/LYNX.CFG)
-# loadable modules (VMMOD LOAD name) in C:\LIB\MODULES, firmware for them in C:\LIB\FIRMWARE
+# loadable modules (VMMOD LOAD name) in C:\LIB\MODULES, a folder for each kind
+# (NIC, WIFI, VIDEO, ...: VMMOD looks in every folder there), firmware for
+# them in C:\LIB\FIRMWARE
 C_ONLY_DEPS  += $(BUILD)/modules/ATH9K.VMD $(BUILD)/modules/RTLWIFI.VMD $(BUILD)/modules/HSWHDMI.VMD dos/lib/FIRMWARE.TXT
-C_ONLY_MAP   += $(BUILD)/modules/ATH9K.VMD=LIB/MODULES/ATH9K.VMD dos/lib/FIRMWARE.TXT=LIB/FIRMWARE/README.TXT \
-                $(BUILD)/modules/RTLWIFI.VMD=LIB/MODULES/RTLWIFI.VMD $(BUILD)/modules/HSWHDMI.VMD=LIB/MODULES/HSWHDMI.VMD
+C_ONLY_MAP   += $(BUILD)/modules/ATH9K.VMD=LIB/MODULES/WIFI/ATH9K.VMD dos/lib/FIRMWARE.TXT=LIB/FIRMWARE/README.TXT \
+                $(BUILD)/modules/RTLWIFI.VMD=LIB/MODULES/WIFI/RTLWIFI.VMD \
+                $(BUILD)/modules/HSWHDMI.VMD=LIB/MODULES/VIDEO/HSWHDMI.VMD
 # Firmware put on C: as it is: dos/lib/firmware/<Linux path>, uncompressed
 # (e.g. dos/lib/firmware/rtlwifi/rtl8723befw_36.bin -> C:\LIB\FIRMWARE\rtlwifi\...)
 FIRMWARE_FILES := $(shell find dos/lib/firmware -type f 2>/dev/null)
@@ -849,7 +852,7 @@ net: watcom
 
 # ---- loadable modules (.VMD: src/vmd.h, src/module.cpp, modules/) ----
 # Each is one relocatable object (ld -r) with vmdlib and libgcc in it; on C:
-# in LIB\MODULES, loaded by VMMOD LOAD name. Firmware for them goes in
+# in LIB\MODULES\<kind> (NIC, WIFI, VIDEO, ...), loaded by VMMOD LOAD name. Firmware for them goes in
 # LIB\FIRMWARE under the Linux /lib/firmware paths.
 MOD_CFLAGS := -m32 $(ARCH) -ffreestanding -fno-builtin -fno-pic -fno-pie -fno-stack-protector \
               -fcf-protection=none -mgeneral-regs-only -fno-asynchronous-unwind-tables -fno-common \

@@ -1,4 +1,4 @@
-C:\LIB\FIRMWARE: firmware files for vmdos's loadable drivers (C:\LIB\MODULES).
+C:\LIB\FIRMWARE: firmware files for vmdos's loadable drivers (C:\LIB\MODULES\...).
 
 Copy them here under the same paths as Linux's /lib/firmware (from the
 linux-firmware package), e.g. C:\LIB\FIRMWARE\ath10k\QCA6174\hw3.0\...
