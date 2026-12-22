@@ -103,10 +103,14 @@ DOS COMMANDS (in C:\VMDOS, on the PATH)
                           lets scale=gpu (Ctrl+Shift+F8) scale on the card;
                           VMMOD SKLHDMI, VMMOD SKLHDMI OFF, VMMOD SKLHDMI REPORT
                           (into DMESG). No HDMI sound or port lighting yet
+                          VMMOD SKLHDMI MODES: with GPU scaling on, an HDMI
+                          monitor gets each DOS mode's own resolution, or the
+                          nearest it has; MODES OFF: the first one always
   VMMOD LOAD NVHDMI     NVIDIA cards (GeForce 600 to RTX 40): sound on the HDMI
                           monitor (Ctrl+Shift+F2 picks it); VMMOD NVHDMI shows
                           what it did, VMMOD NVHDMI OFF, VMMOD NVHDMI ON FORCE
-                          (GTX 16 to RTX 30: scale=gpu, Ctrl+Shift+F8, too)
+                          (GTX 16 to RTX 30: scale=gpu, Ctrl+Shift+F8, too,
+                          and VMMOD NVHDMI MODES, as for SKLHDMI)
   VMMOD LOAD RADHDMI    AMD Radeons (HD 7790, R9 290 and RX 400 to RX 7000,
                           Vega, A-series and Ryzen graphics): the same; VMMOD RADHDMI, VMMOD RADHDMI OFF. Both can be
                           loaded, for a machine with one of each

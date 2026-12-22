@@ -38,6 +38,11 @@
    VMMOD nvhdmi planes      the heads' viewports and the core channel
    VMMOD nvhdmi report      both into the kernel log (DMESG > file)
 
+   VMMOD nvhdmi modes       the monitor's own mode for each DOS mode, or the
+                            nearest it has with the scaler's help
+                            (GTX 16, RTX 20, RTX 30; with GPU scaling on)
+   VMMOD nvhdmi modes off   the firmware's mode for all of them
+
    scale=gpu (Ctrl+Shift+F8's "GPU scaling") uses the card's scaler, on
    GTX 16, RTX 20 and RTX 30 cards.
 
@@ -46,6 +51,7 @@
    dispnv50/disp.c; NVIDIA's open-gpu-doc class headers. Every step goes to
    the kernel log (DMESG). */
 #include "../vmdlib.h"
+#include "../modes.h"
 
 typedef uint8_t u8;
 typedef uint16_t u16;
@@ -133,6 +139,7 @@ struct link {                                       /* a SOR lit with TMDS */
     int on;                                         /* sound on, by us */
     int fw_hdmi, fw_avi;                            /* the firmware had HDMI mode / an AVI InfoFrame on */
     u32 fw_ctrl;
+    int own;                                        /* in a mode of ours: the InfoFrame too */
 };
 static struct link links[8];
 static int nlinks;
@@ -263,6 +270,37 @@ struct outp { u8 or, sublinks, port, shared; };     /* or: mask; port FFh: none;
 static struct outp outps[16];
 static int noutps;
 
+/* The limits of the heads' pixel PLLs, kHz. Linux: bit_entry,
+   pll_limits_table, nvbios_pll_parse, tables 4.0 and 5.0 */
+static struct pll_lim { u32 ref, max, in_min, in_max; u8 min_m, max_m, min_n, max_n, min_p, max_p; } vpll[4];
+static void read_plls(void)
+{
+    memset(vpll, 0, sizeof vpll);
+    u32 bit = 0, tab = 0;
+    for (u32 o = 0; o + 5 < rom_size0 && !bit; o++)
+        if (rom8_raw(o) == 0xFF && rom8_raw(o + 1) == 0xB8 && rom_raw(o + 2, 3) == 0x544942) bit = o;      /* "BIT" */
+    if (!bit) return;
+    for (u32 i = 0, e = bit + 12; i < rom(bit + 10, 1); i++, e += rom(bit + 9, 1)) {
+        if (rom(e, 1) != 'C') continue;
+        u32 v = rom(e + 1, 1), len = rom(e + 2, 2), at = rom(e + 4, 2);
+        tab = v == 1 && len >= 10 ? rom(at + 8, 2) : v == 2 && len >= 4 ? rom(at, 4) : 0;
+        break;
+    }
+    u32 ver = tab ? rom(tab, 1) : 0, hdr = rom(tab + 1, 1), len = rom(tab + 2, 1), cnt = rom(tab + 3, 1);
+    if (ver != 0x40 && ver != 0x50) return;
+    for (u32 i = 0, e = tab + hdr; i < cnt; i++, e += len) {
+        u32 t = rom(e, 1), d;
+        if (t < 0x80 || t > 0x83) continue;                                     /* VPLL 0 .. 3 */
+        struct pll_lim *l = &vpll[t - 0x80];
+        if (ver == 0x40) { l->ref = rom(e + 9, 2) * 1000; d = rom(e + 1, 2); }
+        else             { l->ref = rom(e + 1, 2) * 1000; d = e + 5; }
+        l->max = rom(d + 2, 2) * 1000; l->in_min = rom(d + 4, 2) * 1000; l->in_max = rom(d + 6, 2) * 1000;
+        l->min_m = (u8)rom(d + 8, 1); l->max_m = (u8)rom(d + 9, 1); l->min_n = (u8)rom(d + 10, 1); l->max_n = (u8)rom(d + 11, 1);
+        l->min_p = (u8)rom(d + 12, 1); l->max_p = (u8)rom(d + 13, 1);
+        if (!l->ref) l->ref = 27000;                                            /* the crystal */
+    }
+}
+
 /* Linux: dcb_table, dcb_outp_parse, dcb_i2c_table, dcb_i2c_parse */
 static void read_dcb(void)
 {
@@ -270,6 +308,7 @@ static void read_dcb(void)
     u32 shadow = rd(PCI_ROM_SHADOW);
     wr(PCI_ROM_SHADOW, shadow & ~1u);               /* the PROM itself, not its copy */
     if (rom_open()) goto out;
+    if (chip >= 0x160) read_plls();
     u32 dcb = rom(0x36, 2), ver = dcb ? rom(dcb, 1) : 0;
     if (ver < 0x30 || ver >= 0x42 || rom(dcb + 6, 4) != 0x4EDCBDCB) { say("VBIOS: no DCB it knows (at %04x, version %02x)", dcb, ver); goto out; }
     u32 hdr = rom(dcb + 1, 1), cnt = rom(dcb + 2, 1), len = rom(dcb + 3, 1), ccb = rom(dcb + 4, 2);
@@ -583,7 +622,7 @@ static void hdmi_mode(const struct link *l)
     mask(GCP(h), 1, 1);
     if (F->acr) wr(ACR(h), 0x82000000);             /* audio clock regeneration, CTS by the hardware */
     mask(HDMI_CTRL(h), HDMI_CTRL_MASK, HDMI_ENABLE | (u32)ac << 16 | HDMI_REKEY);
-    if (l->fw_avi) return;                          /* the firmware's own InfoFrame is right for its picture */
+    if (l->fw_avi && !l->own) return;               /* the firmware's own InfoFrame is right for its picture */
     u8 f[17];                                       /* type, version, length, checksum, 13 bytes */
     memset(f, 0, sizeof f);
     f[0] = 0x82; f[1] = 2; f[2] = 13;
@@ -810,8 +849,70 @@ static void method(u32 m, u32 v)
     push[put / 4 + 1] = v;
     put += 8;
 }
+/* the heads' pixel PLLs. Linux: tu102_devinit_pll_set, ga100_devinit_pll_set */
+#define VPLL_CTL(h)             (0xEF00u + 0x40u * (h))
+#define VPLL_COEF(h)            (0xEF04u + 0x40u * (h))     /* P 21:16, Turing N 15:8, M 7:0 */
+#define VPLL_0C(h)              (0xEF0Cu + 0x40u * (h))
+#define VPLL_FRAC(h)            (0xEF10u + 0x40u * (h))     /* Turing: fN 31:16 */
+#define VPLL_NFRAC(h)           (0xEF18u + 0x40u * (h))     /* Ampere: N 31:16, fN 15:0 */
+#define VPLL_GO(h)              (0xE9C0u + 4u * (h))
+struct coef { u32 m, n, p, fn; };
+static int pll_want = -1;                           /* the head whose PLL the next supervisor 2 sets */
+static struct coef pll_new;
+static void pll_get(u32 h, struct coef *c)
+{
+    u32 v = rd(VPLL_COEF(h)), f = rd(chip >= 0x170 ? VPLL_NFRAC(h) : VPLL_FRAC(h));
+    c->m = v & 0xFF; c->p = v >> 16 & 0x3F;
+    if (chip >= 0x170) { c->n = f >> 16; c->fn = f & 0xFFFF; }
+    else { c->n = v >> 8 & 0xFF; c->fn = f >> 16; }
+}
+static void pll_put(u32 h, const struct coef *c)
+{
+    if (chip >= 0x170) {
+        wr(VPLL_CTL(h), 0x02080004);
+        wr(VPLL_NFRAC(h), c->n << 16 | c->fn);
+        wr(VPLL_COEF(h), c->p << 16 | c->m);
+        wr(VPLL_GO(h), 1);
+    } else {
+        wr(VPLL_FRAC(h), c->fn << 16);
+        wr(VPLL_COEF(h), c->p << 16 | c->n << 8 | c->m);
+        wr(VPLL_0C(h), 0x900);
+        wr(VPLL_CTL(h), 0x02000014);
+    }
+}
+/* kHz: ref * (N + (fN + 4096) / 8192) / (M * P), fN signed */
+static u32 pll_khz(const struct pll_lim *l, const struct coef *c)
+{
+    u32 d = c->m * c->p;
+    return d ? (u32)((uint64_t)l->ref * (c->n * 8192 + 4096 + (u32)(int)(int16_t)c->fn) / 8192 / d) : 0;
+}
+/* Linux: gt215_pll_calc */
+static int pll_calc(const struct pll_lim *l, u32 khz, struct coef *c)
+{
+    if (!l->ref || !l->max || !l->in_min || !l->in_max || !l->max_p) return -1;
+    c->p = l->max / khz;
+    if (c->p > l->max_p) c->p = l->max_p;
+    if (c->p < l->min_p) c->p = l->min_p;
+    u32 lo = (l->ref + l->in_max) / l->in_max, hi = (l->ref + l->in_min) / l->in_min;
+    if (lo < l->min_m) lo = l->min_m;
+    if (hi > l->max_m) hi = l->max_m;
+    if (lo > hi) lo = hi;
+    for (c->m = lo; c->m && c->m <= hi; c->m++) {
+        uint64_t t = (uint64_t)khz * c->p * c->m;
+        u32 n = (u32)(t / l->ref), f = (u32)(t % l->ref);
+        if (f < l->ref / 2) { n--; f += l->ref; }
+        if (n < l->min_n) continue;
+        if (n > l->max_n) return -1;
+        c->n = n;
+        c->fn = ((u32)((((uint64_t)f << 13) + l->ref / 2) / l->ref) - 4096) & 0xFFFF;
+        return 0;
+    }
+    return -1;
+}
+
 /* What was pushed, done by the channel: 0; the display's supervisors (a
-   mode's clocks, normally the driver's job) told to go on: no mode changes */
+   mode's clocks, normally the driver's job) told to go on; at the second
+   the head's pixel PLL is set, if its mode is changing (pll_want) */
 static int core_kick(void)
 {
     if (put > 4096 - 256) {                         /* go round, for the next time */
@@ -825,6 +926,10 @@ static int core_kick(void)
         u32 e = rd(EVT_CTRL) & 7;
         if (e) {
             wr(EVT_CTRL, e);
+            if ((e & 2) && pll_want >= 0 && (rd(SUPER_HEAD((u32)pll_want)) & 0x10000)) {   /* Linux: nv50_disp_super_2_1 */
+                pll_put((u32)pll_want, &pll_new);
+                pll_want = -1;
+            }
             for (u32 h = 0; h < 8; h++) wr(SUPER_HEAD(h), 0);
             wr(SUPER_MAIN, 1u << 31);
             supers++;
@@ -931,11 +1036,118 @@ static int armed(int h, u32 m, u32 v)
     for (int i = 0; i < 2000; i++) { if (rd(ARMED(HM((u32)h, m))) == v) return 1; udelay(100); }
     return 0;
 }
+
+/* --------------------------------------------- the monitor's own modes */
+/* VMMOD nvhdmi modes: the head's timings, sync polarities and pixel clock
+   changed to a mode the monitor lists for the picture (modes.h), in the same
+   update as its viewports. Linux: headc37d_mode, headc37d_or; the clock as
+   gv100_disp_super does. What Linux does and this doesn't: the VBIOS's
+   scripts for the output at the supervisors (IED); the port keeps the drive
+   the firmware gave it for its faster clock. So only an HDMI/DVI port
+   below 340 MHz, one screen, never a faster clock, and only if the PLL's
+   registers and the VBIOS's limits give the clock the head says it has. */
+static const u16 time_m[] = { 0x2004, 0x200C, 0x2028, 0x2064, 0x2068, 0x206C, 0x2070 };    /* output, clock, its bound, raster size, sync end, blank end, start */
+#define NTIME ((int)(sizeof time_m / sizeof time_m[0]))
+static volatile int want_modes, ask_anew, busy;
+static int modes_failed;
+static struct vmode modes[VM_MAX];
+static int nmodes, mhead = -1, mcur = -1;           /* the head they are for; the mode it is in, -1: the firmware's */
+static struct link *mlink;
+static struct { u32 t[NTIME], khz; struct coef pll; struct mode m; u32 avi[5]; } nat;   /* the firmware's */
+
+static int modes_ready(int h)
+{
+    if (mhead == h) return 1;
+    const char *no = 0;
+    struct link *l = 0;
+    int n = 0;
+    for (int i = 0; i < nlinks; i++) if (links[i].head == h) l = &links[i];
+    for (int i = 0; i < NTIME; i++) nat.t[i] = rd(ARMED(HM((u32)h, time_m[i])));
+    nat.khz = (nat.t[1] & 0x7FFFFFFF) / 1000;
+    if (!l || h > 3) no = "only HDMI ports change modes";
+    else if (nat.khz > 340000) no = "the port is past 340 MHz";
+    else if ((nat.t[0] >> 4 & 15) != 4) no = "the port has deep color on";
+    else if (chip < 0x160) no = "not on this chip";
+    else {
+        pll_get((u32)h, &nat.pll);
+        u32 k = pll_khz(&vpll[h], &nat.pll), d = k > nat.khz ? k - nat.khz : nat.khz - k;
+        say("modes: head %d's PLL: M %u N %u P %u fN %04x, reference %u: %u kHz; the head: %u", h, nat.pll.m, nat.pll.n, nat.pll.p, nat.pll.fn, vpll[h].ref, k, nat.khz);
+        if (!k || d > nat.khz / 200) no = "the pixel PLL isn't understood";
+    }
+    if (!no) {
+        int shared = 0xFF;
+        for (int i = 0; i < noutps; i++) if (outps[i].port == l->port) shared = outps[i].shared;
+        if (l->port < 0 || !(n = read_edid(l->port, shared))) no = "no EDID from the monitor";
+    }
+    if (no) { say("modes: head %d: %s", h, no); modes_failed = 1; return 0; }
+    struct coef c;
+    int all = vm_from_edid(edid, n, modes);
+    nmodes = 0;
+    for (int i = 0; i < all; i++) if (!pll_calc(&vpll[h], modes[i].clock, &c)) modes[nmodes++] = modes[i];
+    nat.m = l->m;
+    for (u32 i = 0; i < 5; i++) nat.avi[i] = rd(AVI(h) + 8 + 4 * i);
+    mhead = h; mlink = l; mcur = -1;
+    say("modes: the monitor lists %d it knows", nmodes);
+    for (int i = 0; i < nmodes; i++)
+        printf("nvhdmi: mode %ux%u@%u, %u kHz%s\n", modes[i].hdisp, modes[i].vdisp, vm_hz(&modes[i]), modes[i].clock, modes[i].clock > nat.khz ? " (too fast)" : "");
+    return 1;
+}
+/* The timings of modes[i] (-1: the firmware's) pushed; the update is the
+   caller's, then mode_done */
+static void mode_push(int i)
+{
+    u32 h = (u32)mhead, t[NTIME];
+    memcpy(t, nat.t, sizeof t);
+    pll_new = nat.pll;
+    if (i >= 0) {
+        const struct vmode *m = &modes[i];
+        pll_calc(&vpll[h], m->clock, &pll_new);
+        u32 hs = m->hse - m->hss - 1u, vs = m->vse - m->vss - 1u;
+        t[0] = (t[0] & ~0xCu) | (m->phsync ? 0 : 4) | (m->pvsync ? 0 : 8);
+        t[1] = t[2] = m->clock * 1000;
+        t[3] = (u32)m->vtot << 16 | m->htot;
+        t[4] = vs << 16 | hs;
+        t[5] = (vs + m->vtot - m->vse) << 16 | (hs + m->htot - m->hse);
+        t[6] = (m->vtot - (m->vss - m->vdisp) - 1u) << 16 | (m->htot - (m->hss - m->hdisp) - 1u);
+    }
+    for (int k = 0; k < NTIME; k++) method(HM(h, time_m[k]), t[k]);
+    pll_want = mhead;
+}
+/* The packets for the mode that is on now (audio clock and ELD go on) */
+static void mode_done(int i)
+{
+    struct link *l = mlink;
+    mcur = i;
+    if (pll_want >= 0) {                            /* no supervisor came for it: a mode refused half way, taken back */
+        struct coef c;
+        pll_get((u32)mhead, &c);
+        if (i < 0 && memcmp(&c, &pll_new, sizeof c)) pll_put((u32)mhead, &pll_new);
+        else if (i >= 0) say("modes: head %d: the card didn't ask for a new clock", mhead);
+    }
+    pll_want = -1;
+    if (i >= 0) {
+        l->m.clock = modes[i].clock; l->m.hdisp = modes[i].hdisp; l->m.htot = modes[i].htot;
+        l->m.vdisp = modes[i].vdisp; l->m.vtot = modes[i].vtot; l->m.vic = modes[i].vic;
+    } else l->m = nat.m;
+    l->own = i >= 0;
+    if (l->on || l->fw_hdmi) {
+        hdmi_mode(l);
+        if (i < 0 && l->fw_avi) {                   /* the firmware's own InfoFrame again */
+            mask(AVI(l->head), 1, 0);
+            for (u32 k = 0; k < 5; k++) wr(AVI(l->head) + 8 + 4 * k, nat.avi[k]);
+            mask(AVI(l->head), 1, 1);
+        }
+    }
+    say("modes: head %d: %ux%u@%u, %u kHz%s", l->head, l->m.hdisp, l->m.vdisp, refresh(&l->m), l->m.clock, i < 0 ? " (the firmware's)" : "");
+}
+
 static int scale_off(void)
 {
-    int e = 0;
+    int e = 0, back = mcur >= 0;
+    if (back) mode_push(-1);
     for (int i = 0; i < nsc; i++) for (int k = 0; k < NVIEW; k++) method(HM((u32)schead[i].head, view_m[k]), schead[i].was[k]);
     if (nsc && !core_failed) e = view_set();
+    if (back) mode_done(-1);
     if (sc_on) say("GPU scaling off");
     sc_on = nsc = 0;
     return e;
@@ -985,6 +1197,7 @@ static int scaler_show(u32 sx, u32 sy, u32 sw, u32 sh, u32 dx, u32 dy, u32 dw, u
     if (sx == dx && sy == dy && sw == dw && sh == dh) { if (sc_on) scale_off(); return 0; }   /* back to normal */
     if (K->video_screen(&now, 0) || !our_screen(&now)) return -1;
     if (sw < 64 || sh < 64 || sx + sw > now.w || sy + sh > now.h || dw < sw || dh < sh || dx + dw > now.w || dy + dh > now.h) return -1;
+    if (busy) return -1;                            /* (asked again when it's done) */
     if (core_failed) { no("failed before, see VMMOD NVHDMI"); return -1; }
     int was = sc_on;
     if (!sc_on) {
@@ -992,12 +1205,20 @@ static int scaler_show(u32 sx, u32 sy, u32 sw, u32 sh, u32 dx, u32 dy, u32 dw, u
         if (!find_heads(&now)) { no("no output matches this screen"); return -1; }
         if (core_take()) { nsc = 0; no("can't take the display channel"); return -1; }
     }
-    u32 in = sh << 16 | sw;
+    u32 in = sh << 16 | sw, box[4];
+    int want = -1, change;                          /* the mode for it */
+    if (ask_anew && mcur < 0) { ask_anew = modes_failed = 0; mhead = -1; }
+    if (want_modes && !modes_failed && nsc == 1 && schead[0].bw == schead[0].w && schead[0].bh == schead[0].h && modes_ready(schead[0].head))
+        want = vm_pick(modes, nmodes, nat.khz, sw, sh, schead[0].w, schead[0].h, dw * schead[0].w / full_w, dh * schead[0].h / full_h, box);
+    change = want != mcur;
+again:
+    if (change) mode_push(want);
     for (int i = 0; i < nsc; i++) {
         u32 h = (u32)schead[i].head;
         u32 w = (dw * schead[i].bw / full_w) & ~1u, hh = (dh * schead[i].bh / full_h) & ~1u;
         u32 x = schead[i].bx + dx * schead[i].bw / full_w, y = schead[i].by + dy * schead[i].bh / full_h;
         int ax = (int)x - (int)((schead[i].w - w) / 2), ay = (int)y - (int)((schead[i].h - hh) / 2);
+        if (want >= 0) { w = box[2]; hh = box[3]; ax = ay = 0; }    /* in the middle of the mode */
         u32 b = schead[i].was[1] | 1u << 8;
         if (chip >= 0x160) b = (b & ~0x7000u) | 1u << 12;
         method(HM(h, M_SCALER), 0x11);
@@ -1008,9 +1229,20 @@ static int scaler_show(u32 sx, u32 sy, u32 sw, u32 sh, u32 dx, u32 dy, u32 dw, u
         method(HM(h, M_POINT_OUT), ((u32)ay & 0xFFFF) << 16 | ((u32)ax & 0xFFFF));
     }
     int e = view_set();
+    if (change) {
+        mode_done(want);
+        if (!e && want >= 0 && !armed(mhead, 0x2064, (u32)modes[want].vtot << 16 | modes[want].htot)) e = -1;
+        mdelay(50);                                 /* the PLL and the raster start over */
+    }
     for (int i = 0; i < nsc && !e; i++) {
         if (!armed(schead[i].head, M_SIZE_IN, in)) { say("GPU scaling: head %d didn't take it", schead[i].head); e = -1; }
         else if (!head_moves(schead[i].head)) { say("GPU scaling: head %d stopped", schead[i].head); e = -1; }
+    }
+    if (e && want >= 0 && !core_failed) {           /* the scaler alone, in the firmware's mode */
+        say("modes: %ux%u didn't work: the firmware's mode from now on (VMMOD nvhdmi modes tries again)", modes[want].hdisp, modes[want].vdisp);
+        modes_failed = 1;
+        want = -1; change = 1;
+        goto again;
     }
     if (e) {
         no("the card didn't take it");
@@ -1025,6 +1257,15 @@ static int scaler_show(u32 sx, u32 sy, u32 sw, u32 sh, u32 dx, u32 dy, u32 dw, u
 static const struct vmd_scaler scaler = { "nvhdmi (NVIDIA)", scaler_show };
 
 /* ----------------------------------------------------- the commands */
+static int scales(void) { return chip >= 0x140 && chip < 0x180 && KAPI_HAS(video_screen); }
+/* The links looked at anew with the heads in the firmware's mode: vmdos is
+   asked to lay out again, before (busy: not yet) and after */
+static void links_busy(int b)
+{
+    if (!scales()) return;
+    if (b) busy = ask_anew = 1; else busy = 0;
+    K->video_scaler(&scaler);
+}
 static int control(int op, void *vbuf, unsigned len)
 {
     char *buf = vbuf;
@@ -1032,6 +1273,7 @@ static int control(int op, void *vbuf, unsigned len)
         int on = 0;
         for (int i = 0; i < nlinks; i++) on += links[i].on;
         int n = snprintf(buf, len, "nvhdmi: NVIDIA %04x (%s, chip %03x), HDMI sound %s\r\n", gpu_dev, F->name, chip, on ? "on" : "off");
+        if (want_modes && n < (int)len) n += snprintf(buf + n, len - n, "modes: %s\r\n", modes_failed ? "given up, see below (VMMOD nvhdmi modes tries again)" : mcur >= 0 ? "the monitor is in one of its own" : "on");
         for (const char *s = logbuf; *s && n + 3 < (int)len; s++) {
             if (*s == '\n') buf[n++] = '\r';
             buf[n++] = *s;
@@ -1039,13 +1281,23 @@ static int control(int op, void *vbuf, unsigned len)
         buf[n < (int)len ? n : (int)len - 1] = 0;
         return 0;
     }
-    if (op == VMD_CTL_SCAN) { snprintf(buf, len, "nvhdmi: nothing to scan (VMMOD nvhdmi on | off | regs | planes)"); return 0; }
+    if (op == VMD_CTL_SCAN) { snprintf(buf, len, "nvhdmi: nothing to scan (VMMOD nvhdmi on | off | modes | regs | planes)"); return 0; }
     char cmd[128];
     strncpy(cmd, buf, sizeof cmd - 1);
     cmd[sizeof cmd - 1] = 0;
     for (char *c = cmd; *c; c++) *c = (char)tolower(*c);           /* DOS users type in capitals */
+    if (!strncmp(cmd, "modes", 5)) {
+        if (!scales() || chip < 0x160) { snprintf(buf, len, "nvhdmi: only for GTX 16, RTX 20 and RTX 30"); return 1; }
+        want_modes = !strstr(cmd, "off");
+        ask_anew = 1;
+        K->video_scaler(&scaler);                   /* (the firmware's mode first) */
+        snprintf(buf, len, want_modes ? "nvhdmi: the monitor's own modes, with GPU scaling (Ctrl+Shift+F8 or scale=gpu)" : "nvhdmi: the firmware's mode for everything");
+        return 0;
+    }
     if (!strncmp(cmd, "off", 3)) {
+        links_busy(1);
         hdmi_off();
+        links_busy(0);
         snprintf(buf, len, "nvhdmi: HDMI sound off");
         return 0;
     }
@@ -1093,7 +1345,9 @@ static int control(int op, void *vbuf, unsigned len)
         }
         while (*a && *a != ' ') a++;
     }
+    links_busy(1);
     int e = hdmi_on();
+    links_busy(0);
     snprintf(buf, len, "nvhdmi: %s (VMMOD nvhdmi shows the steps)", e ? "no HDMI sound" : "HDMI sound on");
     return e ? 1 : 0;
 }
@@ -1138,7 +1392,7 @@ found:
     if (open_card(&best, best_id)) { vmdlib_exit(); return 2; }
     if (KAPI_HAS(set_control)) K->set_control(control);
     if (hdmi_on()) say("no HDMI sound now; VMMOD nvhdmi on [port=N] [force] tries again");
-    if (chip >= 0x140 && chip < 0x180 && KAPI_HAS(video_screen)) K->video_scaler(&scaler);   /* scale=gpu */
+    if (scales()) K->video_scaler(&scaler);   /* scale=gpu */
     return 0;                                       /* loaded either way: it can try again */
 }
 

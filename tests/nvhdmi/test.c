@@ -115,12 +115,28 @@ static uint8_t codec_eld[8][4][0x60];
 /* ---- the core channel (Volta on): what is pushed goes to the assembly
    state, an update puts that on the screen (armed), after the driver has
    answered the supervisors if a mode's registers changed or it likes to */
-static struct { int on, wipe, supers, step, dead, hang, stands, updates, other; uint32_t get; } cc;
+static struct { int on, wipe, supers, step, dead, hang, stands, updates, other, modes, refuse; uint32_t get; } cc;
+static int is_time(uint32_t m) { m &= ~0xC00u; return m == 0x2004 || m == 0x200C || m == 0x2028 || (m >= 0x2064 && m <= 0x2070); }
+static int time_changes(int h) { for (uint32_t m = 0x2000; m < 0x2400; m += 4) if (is_time(m) && R(0x680000 + h * 0x400 + m) != R(0x688000 + h * 0x400 + m)) return 1; return 0; }
+/* what head h's pixel PLL gives, Hz: from its registers (nouveau) */
+static double vpll_hz(int h)
+{
+    uint32_t v = R(0xEF04 + h * 0x40); int amp = R(0) >> 20 >= 0x170;
+    double n = amp ? R(0xEF18 + h * 0x40) >> 16 : v >> 8 & 0xFF; int16_t f = (int16_t)(amp ? R(0xEF18 + h * 0x40) : R(0xEF10 + h * 0x40) >> 16);
+    return 27e6 * (n + (f + 4096) / 8192.0) / (v & 0xFF) / (v >> 16);
+}
 static int is_view(uint32_t m) { m &= ~0xC00u; return m == 0x2014 || m == 0x2030 || (m >= 0x2048 && m < 0x2050) || m == 0x2058 || m == 0x205C; }
 static void exception(uint32_t m, uint32_t v, uint32_t code) { R(0x611020) = 0x80002000u | m >> 2; R(0x611024) = v; R(0x611028) = code; }
 static void core_update(void)
 {
     cc.updates++;
+    for (int h = 0; h < 4; h++) if (R(0x682064 + h * 0x400) && time_changes(h)) {
+        double hz = R(0x68200C + h * 0x400);
+        if (cc.refuse && hz < 148e6) { exception(0x2064, 0, 3); return; }
+        CHECK(vpll_hz(h) > hz * 0.9995 && vpll_hz(h) < hz * 1.0005, "head %d's PLL gives %.0f Hz, not %.0f", h, vpll_hz(h), hz);
+        CHECK(R(0x68200C + h * 0x400) == R(0x682028 + h * 0x400), "clock bound");
+        cc.modes++;
+    }
     for (int h = 0; h < 4; h++) {
         uint32_t b = 0x682000 + h * 0x400, in = R(b + 0x4C), out = R(b + 0x58), adj = R(b + 0x5C);
         if (!R(b + 0x64)) continue;
@@ -130,7 +146,7 @@ static void core_update(void)
         if ((oh > (int)(in >> 16) || ow > (int)(in & 0x7FFF)) && !(R(b + 0x30) & 0x100)) { exception(0x2030, R(b + 0x30), 2); return; }
     }
     for (uint32_t m = 0x208; m < 0x4000; m += 4) {
-        if (R(0x680000 + m) != R(0x688000 + m) && !is_view(m) && m != 0x218 && m != 0x21C) { cc.other++; printf("armed %04x: %08x -> %08x\n", m, R(0x688000 + m), R(0x680000 + m)); }
+        if (R(0x680000 + m) != R(0x688000 + m) && !is_view(m) && !(want_modes && is_time(m)) && m != 0x218 && m != 0x21C) { cc.other++; printf("armed %04x: %08x -> %08x\n", m, R(0x688000 + m), R(0x680000 + m)); }
         R(0x688000 + m) = R(0x680000 + m);
     }
 }
@@ -148,7 +164,7 @@ static void core_run(uint32_t put_)
         CHECK(!(h >> 29) && n, "header %08x at %x", h, cc.get - 4);
         for (; n; n--, m += 4, cc.get += 4) {
             CHECK(cc.get < 4096, "past the page");
-            if (m == 0x200) { if (cc.supers) { cc.step = 1; R(0x611860) = 1; } else core_update(); }
+            if (m == 0x200) { if (cc.supers || time_changes(0) || time_changes(1)) { cc.step = 1; R(0x611860) = 1; } else core_update(); }
             else R(0x680000 + m) = q[cc.get / 4];
         }
     }
@@ -179,7 +195,10 @@ void test_wr(uint32_t r, uint32_t v)
     if (r == 0x611020) { R(r) = 0; return; }
     if (r == 0x6107A8 && (v >> 31) && cc.step) {
         CHECK(!R(0x611860), "supervisor %d let go before its event", cc.step);
-        if (cc.step == 3) { cc.step = 0; core_update(); } else R(0x611860) = 1u << cc.step++;
+        if (cc.step == 3) { cc.step = 0; core_update(); } else {
+            R(0x611860) = 1u << cc.step++;
+            for (int h = 0; h < 4; h++) R(0x6107AC + 4 * h) = time_changes(h) ? 0x11000 : 0;
+        }
         return;
     }
     if (r == 0x6254E8) { R(r) = v & 1 ? v : v & ~2u; return; }
@@ -189,6 +208,7 @@ void test_wr(uint32_t r, uint32_t v)
         for (uint32_t m = 0x208; m < 0x4000; m += 4) R(0x680000 + m) = cc.wipe ? 0 : R(0x688000 + m);
     }
     CHECK(r < 0x688000 || r >= 0x690000, "write of the armed state %x", r);
+    if (r >= 0xEF00 && r < 0xF000) CHECK(cc.step == 2 || cc.refuse, "PLL written at step %d", cc.step);   /* the 2nd supervisor; or put back after a refusal */
     R(r) = v;
     if (r == 0x680000) core_run(v);
     if (r >= 0xD014 && r < 0xD014 + 0x200 && ((r - 0xD014) & 0x1F) == 0) {
@@ -301,6 +321,24 @@ static void card(uint32_t boot0, int ifr, int ccbver)
     R(pad_base + 2 * 0x50) = 0x0002;
     hidden = 0; has_bar = 1; gone_hdmi_ctrl = 0;
     want_port = -1; want_force = 0; nlinks = 0; ctl_fn = 0; rescans = 0; nw = 0; pci_bad = 0;
+}
+/* the VBIOS's PLL limits (BIT 'C', table 4.0 or 5.0), head h's PLL at 148.5 MHz, more modes in the EDID */
+static void plls(int ver, int h)
+{
+    uint32_t b = 0x9400, t = b + 0x900, bit = b + 0x700;     /* (card(.., 1, ..)'s first image) */
+    memcpy(prom + bit, "\xFF\xB8" "BIT", 6); prom[bit + 9] = 6; prom[bit + 10] = 2;
+    prom[bit + 12] = 'i'; prom[bit + 18] = 'C'; prom[bit + 19] = 2; p16(bit + 20, 4); p16(bit + 22, 0x880); p32(b + 0x880, 0x900);
+    prom[t] = (uint8_t)ver; prom[t + 1] = 4; prom[t + 2] = ver == 0x40 ? 11 : 19; prom[t + 3] = 5;
+    for (int i = 0; i < 5; i++) {
+        uint32_t e = t + 4 + i * prom[t + 2], d = ver == 0x40 ? b + 0xA00 + i * 16 : e + 5;
+        prom[e] = i ? 0x7F + i : 1; p16(e + (ver == 0x40 ? 9 : 1), 27); if (ver == 0x40) p16(e + 1, 0xA00 + i * 16);
+        p16(d, 1500); p16(d + 2, 3000); p16(d + 4, 13); p16(d + 6, 38);
+        prom[d + 8] = 1; prom[d + 9] = 255; prom[d + 10] = 8; prom[d + 11] = 255; prom[d + 12] = 1; prom[d + 13] = 63;
+    }
+    uint32_t f = (uint32_t)(uint16_t)(0 - 4096);             /* 27 * 110 / 20 = 148.5 */
+    if (R(0) >> 20 >= 0x170) { R(0xEF04 + h * 0x40) = 20 << 16 | 1; R(0xEF18 + h * 0x40) = 110 << 16 | f; }
+    else { R(0xEF04 + h * 0x40) = 20 << 16 | 110 << 8 | 1; R(0xEF10 + h * 0x40) = f << 16; }
+    mon[3].e[35] = 0x21; mon[3].e[36] = 0x08; memset(mon[3].e + 38, 1, 16); fix(mon[3].e);
 }
 static int set(const char *s) { static char b[2048]; strcpy(b, s); int r = ctl_fn(VMD_CTL_SET, b, sizeof b); printf("--- %s: %s\n", s, b); return r; }
 static int wrote(uint32_t lo, uint32_t hi) { int n = 0; for (int i = 0; i < nw; i++) n += wlog[i][0] >= lo && wlog[i][0] < hi; return n; }
@@ -466,6 +504,51 @@ int main(void)
         CHECK(A(0x204C) == (1080u << 16 | 1920), "the picture as it was (%d) %08x", k, A(0x204C));
     }
 
+    /* ---- the monitor's own modes: RTX 3060, GTX 1660 */
+    for (int k = 0; k < 4; k++) {
+        card(k & 1 ? 0x168000A1 : 0x176000A1, 1, 0x41); monitor(3, "TEST TV", 2, 1, 1); light(1, 1, 0, 1); R(0x612308) = 2; plls(k & 2 ? 0x40 : 0x50, 0);
+        A(0x2028) = A(0x200C); A(0x2068) = 4u << 16 | 43; want_modes = modes_failed = ask_anew = busy = 0; mhead = mcur = pll_want = -1;
+        if (k == 2) { R(0x6165C0) = 0x40060038; R(0x6F0000) = 1; R(0x6F0008) = 0x0D0282; R(0x6F000C) = 0x28100000; R(0x6F0010) = 0x1234; }   /* the firmware's InfoFrame */
+        vmd_module.init(&kapi);
+        CHECK(sc->show(0, 0, 640, 480, 240, 0, 1440, 1080) == 0 && !cc.modes, "not asked: the scaler");
+        CHECK(sc->show(0, 0, 1920, 1080, 0, 0, 1920, 1080) == 0, "normal");
+        static uint32_t fw[0x1000 / 4]; memcpy(fw, &A(0x2000), sizeof fw); uint32_t c4 = R(0xEF04), c0 = R(0xEF10), c8 = R(0xEF18);
+        CHECK(set("MODES") == 0 && want_modes, "on");
+        CHECK(sc->show(0, 0, 640, 480, 240, 0, 1440, 1080) == 0 && cc.modes == 1, "a mode it has");
+        CHECK(A(0x2064) == (525u << 16 | 800) && A(0x2068) == (1u << 16 | 95) && A(0x206C) == (34u << 16 | 143) && A(0x2070) == (514u << 16 | 783) && A(0x200C) == 25175000,
+              "640x480's raster %08x %08x %08x %08x", A(0x2064), A(0x2068), A(0x206C), A(0x2070));
+        CHECK(A(0x2004) == 0x4C && A(0x204C) == A(0x2058) && A(0x2058) == (480u << 16 | 640) && !A(0x205C), "polarities, one to one");
+        { uint32_t h = R(0x6F0010); CHECK((h & 0xFF) == 1 && (R(0x6F000C) >> 16 & 0xFF) == 0x18 && (R(0x6F0000) & 1), "InfoFrame: VIC 1, 4:3 (%08x)", h); }
+        CHECK(links[0].on && (R(0x10EC40) & 3) == 3, "sound goes on");
+        CHECK(sc->show(0, 0, 640, 400, 240, 0, 1440, 1080) == 0 && cc.modes == 1 && A(0x204C) == (400u << 16 | 640) && A(0x2058) == (480u << 16 | 640), "the nearest is that one: scaled in it");
+        CHECK(sc->show(0, 0, 800, 600, 240, 0, 1440, 1080) == 0 && cc.modes == 2 && A(0x2004) == 0x40 && A(0x2064) == (628u << 16 | 1056) && A(0x2058) == (600u << 16 | 800), "800x600");
+        CHECK(sc->show(0, 0, 848, 480, 0, 0, 1920, 1080) == 0 && cc.modes == 3 && A(0x2064) == (806u << 16 | 1344) && A(0x2058) == (768u << 16 | 1024), "848x480 on 1024x768");
+        CHECK(sc->show(0, 0, 1600, 1000, 160, 0, 1600, 1080) == 0 && cc.modes == 4 && mcur < 0 && A(0x2064) == (1125u << 16 | 2200) && A(0x2058) == (1080u << 16 | 1600), "nothing holds it: the firmware's");
+        CHECK(sc->show(0, 0, 640, 480, 240, 0, 1440, 1080) == 0 && mcur >= 0 && set("on") == 0 && mcur >= 0, "in a mode");
+        CHECK(sc->show(0, 0, 640, 480, 240, 0, 1440, 1080) == 0, "again");
+        CHECK(sc->show(0, 0, 1920, 1080, 0, 0, 1920, 1080) == 0 && !memcmp(fw, &A(0x2000), sizeof fw) && c4 == R(0xEF04) && c0 == R(0xEF10) && c8 == R(0xEF18), "every method and the PLL as they were");
+        CHECK(links[0].m.vic == 16 && links[0].m.hdisp == 1920, "and the link");
+        if (k == 2) CHECK(R(0x6F0010) == 0x1234 && (R(0x6F0000) & 1), "and the firmware's InfoFrame");
+        CHECK(!cc.other, "nothing else changed");
+        /* refused by the card: the firmware's mode, scaled, and not again until asked */
+        cc.refuse = 1; int n = cc.modes;
+        CHECK(sc->show(0, 0, 800, 600, 240, 0, 1440, 1080) == 0 && modes_failed && !core_failed && mcur < 0 && A(0x2064) == (1125u << 16 | 2200) && A(0x2058) == (1080u << 16 | 1440), "refused: scaled");
+        CHECK(sc->show(0, 0, 640, 480, 240, 0, 1440, 1080) == 0 && cc.modes == n, "not again");
+        cc.refuse = 0; ctl_fn(VMD_CTL_STATUS, buf, sizeof buf); CHECK(strstr(buf, "given up"), "said");
+        set("modes"); CHECK(sc->show(0, 0, 640, 480, 240, 0, 1440, 1080) == 0 && mcur >= 0, "asked again");
+        sc->show(0, 0, 1920, 1080, 0, 0, 1920, 1080); set("modes off"); CHECK(sc->show(0, 0, 640, 480, 240, 0, 1440, 1080) == 0 && mcur < 0, "off");
+    }
+    /* ---- heads it leaves alone: a PLL that doesn't add up, no limits in the VBIOS, 4K60, deep color, no EDID, DisplayPort */
+    for (int k = 0; k < 6; k++) {
+        card(0x176000A1, 1, 0x41); monitor(3, "TEST TV", 2, 1, 1); light(1, 1, 0, k == 5 ? 8 : 1); R(0x612308) = 2; if (k != 1) plls(0x50, 0);
+        want_modes = 1; modes_failed = ask_anew = busy = 0; mhead = mcur = pll_want = -1;
+        if (k == 0) R(0xEF18) = 100u << 16;
+        if (k == 2) A(0x200C) = 594000000;
+        if (k == 3) A(0x2004) = 0x50;
+        vmd_module.init(&kapi);
+        if (k == 4) mon[3].present = 0;
+        CHECK(sc->show(0, 0, 640, 480, 240, 0, 1440, 1080) == 0 && !cc.modes && modes_failed && A(0x2058) == (1080u << 16 | 1440), "left alone (%d)", k);
+    }
     printf(fails ? "%d FAILED\n" : "all passed\n", fails);
     return fails != 0;
 }

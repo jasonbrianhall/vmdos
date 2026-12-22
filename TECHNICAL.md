@@ -378,7 +378,16 @@ pipe left running, not yet tried on a real one; RADHDMI, on Radeons from
 the HD 7790 and R9 290 on, the ones before Ryzen's not yet tried), the picture is drawn at the size a VGA card puts out in the framebuffer's corner and the card stretches it to the box
 the CPU would have drawn into (on the panel and a mirrored HDMI screen),
 smoothly and with no CPU spent scaling; without one, or in a mode the card
-can't, it scales as `scale=sharp`. `aspect=fill` stretches
+can't, it scales as `scale=sharp`. With `VMMOD SKLHDMI MODES` or
+`VMMOD NVHDMI MODES` (GTX 16 to RTX 30) GPU scaling also changes the HDMI
+port's own resolution: to the DOS mode's size if the monitor's EDID lists it,
+else to the smallest it lists that holds the picture, scaled into that
+(640x400 on 640x480); the monitor goes black for a moment at each change. Not
+on panels, DisplayPort, two screens at once or above 340 MHz (4K at 60 Hz),
+never a faster pixel clock than the firmware's, and if a mode doesn't start
+the firmware's comes back. Neither has been tried on a real card yet.
+RADHDMI only scales: a Radeon's HDMI clock is set by its BIOS's own code
+(ATOM), which vmdos can't run. `aspect=fill` stretches
 the picture to the whole screen. Ctrl+Shift+F8 steps through sharp,
 smooth, xBRZ, widescreen (as `aspect=fill`, smoothly: the whole screen,
 no black bars), no scaling and, with a driver's scaler, GPU scaling while a program runs, whatever the command line chose. Set them on the kernel command line
