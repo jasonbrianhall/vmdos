@@ -30,9 +30,12 @@ static int k_quirk(const struct vmd_hda_quirk *q) { quirk_got = q; return 0; }
 static int k_rescan(void) { rescans++; return 3; }
 static const struct vmd_scaler *scaler_got;
 static int k_scaler(const struct vmd_scaler *sc) { scaler_got = sc; return 0; }
+static int (*sel_fn)(int); static int sel_n;
+static int k_screens(int n, int (*f)(int)) { sel_n = n; sel_fn = f; return 0; }
 static volatile uint32_t tk;
 static struct vmd_kapi kapi = { sizeof(struct vmd_kapi), VMD_ABI, k_log, k_logv, 0, 0, k_udelay, &tk,
-    k_pci_read, k_pci_write, k_map_bar, 0, 0, 0, 0, 0, k_map_phys, k_set_control, k_quirk, k_rescan, k_scaler };
+    k_pci_read, k_pci_write, k_map_bar, 0, 0, 0, 0, 0, k_map_phys, k_set_control, k_quirk, k_rescan, k_scaler,
+    0, 0, 0, 0, k_screens };
 const struct vmd_kapi *K;
 int vmdlib_init(const struct vmd_kapi *k, uint32_t h) { (void)h; K = k; return 0; }
 void vmdlib_exit(void) {}
@@ -462,8 +465,26 @@ int main(void)
     scaler_got->show(0, 0, 1366, 768, 0, 0, 1366, 768);
     CHECK(!sc_on && R(TR(1, PIPESRC)) == (1365u << 16 | 767u) && R(PF_CTL(1)) == 0 && R(TR(0, PIPESRC)) == (1365u << 16 | 767u),
           "back: %08x %08x", R(TR(1, PIPESRC)), R(PF_CTL(1)));
+    /* Ctrl+Shift+F8's screens: 2; the HDMI screen only blanks the panel
+       (its limit no longer counts), the panel only blanks the HDMI screen
+       (640x400 on the panel: 1.6x/1.9x, taken) */
+    CHECK(sel_n == 2 && sel_fn, "two screens offered: %d", sel_n);
+    sel_fn(2);
+    CHECK(!(R(DSPCNTR(1)) & DSP_ENABLE) && (R(DSPCNTR(0)) & DSP_ENABLE), "HDMI only: the panel blanked");
+    CHECK(scaler_got->show(0, 0, 640, 400, 171, 0, 1024, 768) != 0, "HDMI only: 640x400 still past 2x there");
+    CHECK(scaler_got->show(0, 0, 960, 600, 171, 0, 1024, 768) == 0 && sc_on, "HDMI only: 960x600 scaled");
+    CHECK(!(R(DSPCNTR(1)) & DSP_ENABLE), "the panel stays blanked while scaled");
+    sel_fn(1);
+    CHECK((R(DSPCNTR(1)) & DSP_ENABLE) && !(R(DSPCNTR(0)) & DSP_ENABLE), "panel only: the HDMI screen blanked");
+    CHECK(scaler_got->show(0, 0, 640, 400, 171, 0, 1024, 768) == 0 && sc_on && R(TR(1, PIPESRC)) == (639u << 16 | 399u),
+          "panel only: 640x400 scaled by the card");
+    sel_fn(0);
+    CHECK((R(DSPCNTR(1)) & DSP_ENABLE) && (R(DSPCNTR(0)) & DSP_ENABLE), "both back");
+    scaler_got->show(0, 0, 1366, 768, 0, 0, 1366, 768);
+    sel_fn(2);                                                       /* HDMI off with the panel blanked: back on */
     /* off and on again: the panel stays on pipe B, HDMI back on pipe A */
     strcpy(buf, "off"); ctl_fn(VMD_CTL_SET, buf, sizeof buf);
+    CHECK(sel_n == 1, "one screen after HDMI off: %d", sel_n);
     CHECK(!lit && (R(DSPCNTR(1)) & DSP_ENABLE) && DDI_FUNC_EDP_INPUT(R(DDI_FUNC_CTL_EDP)) == 5, "off: the panel on pipe B");
     strcpy(buf, "on"); r = ctl_fn(VMD_CTL_SET, buf, sizeof buf);
     CHECK(r == 0 && lit && lpipe == 0 && src_pipe == 1, "on again: HDMI pipe %d, panel %d", lpipe, src_pipe);

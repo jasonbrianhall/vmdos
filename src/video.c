@@ -606,6 +606,19 @@ void video_scaler_why(const char *why)
     for (; why && why[i] && i < sizeof gpu_why - 1; i++) gpu_why[i] = why[i];
     gpu_why[i] = 0;
 }
+/* A driver showing the picture on more than one screen (vmd_kapi.scaler_screens):
+   gpu_opt 1 all of them, 2.. only screen 1.. (the others blanked) */
+static int (*gpu_select)(int which);
+static int gpu_screens;
+int video_scaler_screens(int n, int (*select)(int))
+{
+    gpu_select = n > 1 ? select : 0;
+    gpu_screens = n > 1 ? n : 0;
+    if (gpu_opt > 1 && gpu_opt - 1 > gpu_screens) gpu_opt = 1;  /* that screen is gone */
+    if (gpu_select) gpu_select(gpu_opt > 1 ? gpu_opt - 1 : 0);
+    last_layout_mode = -1;
+    return 0;
+}
 static void gpu_unscale(void)                   /* back to the CPU's picture */
 {
     if (gpu_scaler) gpu_scaler->show(0, 0, fb_w, fb_h, 0, 0, fb_w, fb_h);
@@ -3183,17 +3196,21 @@ static void video_refresh_(void)
         /* sharp -> smooth -> xBRZ -> widescreen -> none -> sharp. Widescreen:
            stretched to the whole screen (no black bars), smoothly, since
            whole pixels can't stretch evenly to another shape. */
-        if (gpu_opt > 0) gpu_opt = 0, unscaled = 0, aspect_fill = 0, smooth_opt = 0, xbrz_opt = 0;
+        if (gpu_opt > 0 && gpu_select && gpu_opt <= gpu_screens) gpu_opt++;   /* all, screen 1 only, screen 2 only, ... */
+        else if (gpu_opt > 0) gpu_opt = 0, unscaled = 0, aspect_fill = 0, smooth_opt = 0, xbrz_opt = 0;
         else if (unscaled) unscaled = 0, aspect_fill = 0, smooth_opt = 0, xbrz_opt = 0, gpu_opt = gpu_scaler != 0;
         else if (aspect_fill) aspect_fill = 0, smooth_opt = 0, xbrz_opt = 0, unscaled = 1;
         else if (!smooth_opt) smooth_opt = 1, xbrz_opt = 0;
         else if (!xbrz_opt) xbrz_opt = 1;
         else aspect_fill = 1, no_scale = 0, smooth_opt = 1, xbrz_opt = 0;
+        if (gpu_select) gpu_select(gpu_opt > 1 ? gpu_opt - 1 : 0);  /* the others back on when leaving */
         last_layout_mode = -1;
         layout();
-        char no[72];
+        char no[72], sel[48];
+        if (gpu_select && gpu_opt > 1) snprintf(sel, sizeof sel, "GPU scaling: screen %d only", gpu_opt - 1);
+        else snprintf(sel, sizeof sel, gpu_select ? "GPU scaling: all screens" : "GPU scaling (the video card's own)");
         snprintf(no, sizeof no, "No GPU scaling: %s", gpu_why[0] ? gpu_why : "no driver for this screen's card");
-        const char *m = gpu_opt > 0 ? (gpu_now ? "GPU scaling (the video card's own)" : no) :
+        const char *m = gpu_opt > 0 ? (gpu_now ? sel : no) :
                         unscaled ? "No scaling (VGA size, black border)" :
                         aspect_fill ? (smooth ? "Widescreen (stretched to fill the screen)" : "Widescreen (stretched, whole pixels)") :
                         !smooth_opt ? "Sharp scaling (whole pixels)" :

@@ -49,7 +49,9 @@
    It also offers vmdos its panel fitter for scaling (vmd_kapi.video_scaler):
    with scale=gpu, or Ctrl+Shift+F8's "GPU scaling" step, vmdos draws the
    picture at the VGA's size and the card stretches it (on the panel and
-   the HDMI screen), smoothly: no CPU spent scaling.
+   the HDMI screen), smoothly: no CPU spent scaling. With both screens lit,
+   Ctrl+Shift+F8's GPU step is three: both screens, the panel only, the
+   HDMI screen only (the other one blanked).
 
    The registers are Linux's (i915_reg.h); nothing here was tested on
    every Haswell. Every step goes to the kernel log (DMESG). */
@@ -242,6 +244,8 @@ static u32 max_scale = 200;                                        /* past it pi
    scaling stays on; close the lid for a clean HDMI picture, on pipe A);
    VMMOD hswhdmi on maxscaleb=150 to have vmdos scale the mirror instead. */
 static u32 max_scale_b = 200;                                      /* as pipe A: GPU scaling stays the card's */
+static int show_sel;                    /* Ctrl+Shift+F8: 0 both screens, 1 the panel only, 2 the HDMI one only */
+static u32 sel_cntr[3];                 /* a blanked screen's plane, to turn back on */
 static struct mode cur;
 static u32 saved_lp[3];
 static int lp_saved;
@@ -745,6 +749,9 @@ static void audio_off(int p)
 
 static int scale_set(void);
 static int move_panel(int to);
+static void screens_changed(void);
+static int screen_select(int which);
+static void plane_shown(int p, int on);
 static int adopted;
 
 /* ----------------------------------------------------------- the panel */
@@ -849,7 +856,9 @@ static void hdmi_off(void)
     }
     if (lpll >= 0) wrp(WRPLL_CTL(lpll), rd(WRPLL_CTL(lpll)) & ~WRPLL_ENABLE);
     lp_watermarks_back();
+    if (show_sel) { plane_shown(src_pipe, 1); show_sel = 0; }        /* the panel back on */
     lit = 0; lpipe = lpll = -1;
+    screens_changed();
     say("HDMI off (port %c)", port >= 0 ? port_name[port] : '?');
     lport = -1;
     if (KAPI_HAS(audio_rescan)) K->audio_rescan();
@@ -1102,6 +1111,8 @@ static int hdmi_on(void)
     wrp(DSPSURF(p), rd(DSPSURF(src_pipe)));
     cur = m;
     if (sc_on) scale_set();                                         /* GPU scaling on: this pipe too */
+    if (show_sel) screen_select(show_sel);                          /* the screen picked stays picked */
+    screens_changed();
     say("HDMI on: port %c, pipe %c, %ux%u@%u%s", port_name[port], 'A' + p, m.hdisp, m.vdisp, refresh(&m),
         audio ? ", audio on" : "");
 
@@ -1237,8 +1248,8 @@ static int scale_set(void)
         else fit_window(0, 0, cur.hdisp, cur.vdisp, &hx, &hy, &hww, &hh);
     }
     u32 lim = p ? max_scale_b : max_scale, limh = lpipe > 0 ? max_scale_b : max_scale;
-    int over_p = w * 100 > sc_a[2] * lim || h * 100 > sc_a[3] * lim;
-    int over_h = hd && (hww * 100 > sc_a[2] * limh || hh * 100 > sc_a[3] * limh);
+    int over_p = show_sel != 2 && (w * 100 > sc_a[2] * lim || h * 100 > sc_a[3] * lim);       /* a blanked screen: */
+    int over_h = hd && show_sel != 1 && (hww * 100 > sc_a[2] * limh || hh * 100 > sc_a[3] * limh);   /* no limit */
     if (over_p || over_h) {
         say("GPU scaling: %ux%u to %ux%u (pipe %c) is past %u.%02ux: drawn larger, or scaled by vmdos", sc_a[2], sc_a[3],
             over_h ? hww : w, over_h ? hh : h, 'A' + (over_h ? lpipe : p), (over_h ? limh : lim) / 100, (over_h ? limh : lim) % 100);
@@ -1314,6 +1325,30 @@ static int scaler_show(u32 sx, u32 sy, u32 sw, u32 sh, u32 dx, u32 dy, u32 dw, u
     if (e) { scale_off(); return -1; }
     return 0;
 }
+/* Ctrl+Shift+F8 (vmd_kapi.scaler_screens): screen 1 the panel, 2 the HDMI
+   one; the one not shown is blanked (its plane off: nothing else changes) */
+static void plane_shown(int p, int on)
+{
+    if (p < 0) return;
+    u32 c = rd(DSPCNTR(p));
+    if (!on && (c & DSP_ENABLE)) { sel_cntr[p] = c; wr(DSPCNTR(p), c & ~DSP_ENABLE); wrp(DSPSURF(p), rd(DSPSURF(p))); }
+    if (on && !(c & DSP_ENABLE) && sel_cntr[p]) { wr(DSPCNTR(p), sel_cntr[p]); wrp(DSPSURF(p), rd(DSPSURF(p))); sel_cntr[p] = 0; }
+}
+static int screen_select(int which)
+{
+    int hd = lit && !adopted && lpipe >= 0 && lpipe != src_pipe;
+    show_sel = hd ? which : 0;
+    plane_shown(src_pipe, show_sel != 2);
+    if (hd) plane_shown(lpipe, show_sel != 1);
+    say("screens: %s", show_sel == 1 ? "the panel only" : show_sel == 2 ? "the HDMI screen only" : "both");
+    return 0;
+}
+static void screens_changed(void)                                   /* the HDMI screen lit or not */
+{
+    int hd = lit && !adopted && lpipe >= 0 && lpipe != src_pipe;
+    if (KAPI_HAS(scaler_screens) && K->scaler_screens) K->scaler_screens(hd ? 2 : 1, screen_select);
+}
+
 static const struct vmd_scaler scaler = { "hswhdmi (Haswell panel fitter)", scaler_show };
 
 /* ------------------------------------------------- HD Audio quirks */
@@ -1467,6 +1502,7 @@ static int hsw_init(const struct vmd_kapi *k)
     if (hdmi_on()) say("not lit now; VMMOD hswhdmi on [port=b|c|d] [mode=WxH[@Hz]] [dvi] [noaudio] tries again");
     if (src_pipe < 0) src_pipe = find_source();
     if (KAPI_HAS(video_scaler) && src_pipe >= 0) K->video_scaler(&scaler);   /* scale=gpu: the panel fitter scales */
+    screens_changed();
     return 0;                                                       /* loaded either way: it can try again */
 }
 

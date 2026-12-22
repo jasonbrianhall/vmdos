@@ -225,6 +225,13 @@ struct vmd_kapi {
        HDMI/DP output (hda: its controller): the graphics side can see that
        the samples arrive. One per module */
     int (*audio_started)(void (*fn)(const struct vmd_pci *hda));
+
+    /* a video driver that shows vmdos's picture on more than one screen
+       (the panel and an HDMI one): n of them, and select(which) to show
+       0 all, or only screen 1..n (the others blanked). Ctrl+Shift+F8's GPU
+       scaling then steps: all screens, screen 1 only, ... screen n only.
+       n < 2 (or select 0): one step, as before. */
+    int (*scaler_screens)(int n, int (*select)(int which));
 };
 
 /* init's return values the kernel and VMMOD know (others: "failed") */
