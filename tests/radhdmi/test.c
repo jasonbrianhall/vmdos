@@ -41,6 +41,8 @@ static char whys[64];
 static void k_why(const char *s) { snprintf(whys, sizeof whys, "%s", s); if (strlen(s) > 32) { printf("FAIL: too long for the note: %s\n", s); exit(1); } }
 static struct vmd_pci used; static int nuse;
 static void k_use(const struct vmd_pci *a) { nuse++; if (a) used = *a; else memset(&used, 0, sizeof used); }
+static void (*start_fn)(const struct vmd_pci *);
+static int k_started(void (*f)(const struct vmd_pci *)) { start_fn = f; return 0; }
 static int k_rescan(void) { rescans++; return 3; }
 static volatile uint32_t tk;
 static const struct vmd_scaler *sc;
@@ -49,7 +51,7 @@ static const struct vmd_screen nv_screen = { 0x4000000000ull, 2560, 1440, 10240,
 static struct vmd_screen scr;
 static int k_screen(struct vmd_screen *now, const struct vmd_screen *to) { if (now) *now = scr; if (to) scr = *to; return 0; }
 static struct vmd_kapi kapi = { sizeof(struct vmd_kapi), VMD_ABI, k_log, k_logv, 0, 0, k_udelay, &tk,
-    k_pci_read, k_pci_write, k_map_bar, k_pci_d0, 0, 0, 0, 0, 0, k_set_control, k_quirk, k_rescan, k_scaler, k_screen, k_why, k_use };
+    k_pci_read, k_pci_write, k_map_bar, k_pci_d0, 0, 0, 0, 0, 0, k_set_control, k_quirk, k_rescan, k_scaler, k_screen, k_why, k_use, k_started };
 const struct vmd_kapi *K;
 int vmdlib_init(const struct vmd_kapi *k, uint32_t h) { (void)h; K = k; return 0; }
 void vmdlib_exit(void) {}
@@ -239,13 +241,14 @@ static void card(const char *dcn, uint16_t dev)
 }
 /* the firmware's picture on OTG o: a crossed path (OPP, mixer 1-o, HUBP 1-o), so that nothing works by equal numbers */
 static uint64_t mc_base;
+static uint32_t fw_bot = 0, fw_mix = 0;       /* a real Cezanne's: 0 under mixer 0, not blending */
 static void plane(int o, uint32_t w, uint32_t h, uint32_t pitch, uint64_t off)
 {
     uint32_t i = 1u - (uint32_t)o, sh = i * (Y->scfg1 - Y->scfg), sd = i * (Y->mode1 - Y->mode), so = (uint32_t)o * (Y->ic1 - Y->ic0);
     int newer = X->dcn[0] == '3' && X->dcn[2] != '0';
     R(Y->src0 + so) = i << (newer ? 16 : 8);
     R((i ? Y->mux1 : Y->mux0)) = (uint32_t)o;
-    R((o ? Y->top1 : Y->top0)) = i; R((o ? Y->top1 : Y->top0) + 4) = 15;
+    R((o ? Y->top1 : Y->top0)) = i; R((o ? Y->top1 : Y->top0) + 4) = fw_bot; R((o ? Y->top1 : Y->top0) + 12) = fw_mix; R((o ? Y->top1 : Y->top0) + 36) = 0x555;
     mc_base = 0xF400000000ull;
     R(Y->fbbase) = 0xF400; R(Y->fbtop) = 0xF41F;
     R(Y->scfg + sh) = 8; R(Y->pitch + sh) = pitch - 1; R(Y->ret + sh) = 0xE40000;
@@ -270,9 +273,11 @@ static void latch(int o)
         CHECK(x0 >= 0 && x0 <= .5 && x1 > (vd & 0xFFFF) - 1.0 && x1 < (vd & 0xFFFF) && y1 > (vd >> 16) - 1.0 && y1 < (vd >> 16), "the scaler's span %f..%f, ..%f of %ux%u", x0, x1, y1, vd & 0xFFFF, vd >> 16);
         CHECK(R(Y->hrc + sd) == R(Y->hr + sd) && R(Y->vib + sd) == R(Y->vi + sd) + R(Y->vr + sd) && R(Y->vibc + sd) == R(Y->vib + sd) && R(Y->taps + sd) == 0x1111 && !R(Y->autocal + sd) && !R(Y->ctl2 + sd), "scaler set-up");
     }
+    uint32_t mx = o ? Y->top1 : Y->top0;
+    if ((b & 0xFFFF) < 1920 || (b >> 16) < 1080) CHECK((R(mx + 12) & 0xFFFF0033) == 0xFFFF0022 && R(mx + 4) == 15 && !R(mx + (strcmp(X->dcn, "3.2.0") && strcmp(X->dcn, "3.2.1") ? 36 : 40)), "the mixer: one picture on black (%08x %08x)", R(mx + 12), R(mx + 4));
     shown[o][0] = vs; shown[o][1] = vd; shown[o][2] = a; shown[o][3] = b; shown[o][4] = R(Y->mode + sd) & 7;
 }
-static void snap(uint32_t *d, int o) { uint32_t i = 1u - (uint32_t)o, sh = i * (Y->scfg1 - Y->scfg), sd = i * (Y->mode1 - Y->mode); memcpy(d, &R(Y->scfg + sh), 0x230); memcpy(d + 0x8C, &R(Y->mode + sd), 0x6C); }
+static void snap(uint32_t *d, int o) { uint32_t i = 1u - (uint32_t)o, sh = i * (Y->scfg1 - Y->scfg), sd = i * (Y->mode1 - Y->mode); memcpy(d, &R(Y->scfg + sh), 0x230); memcpy(d + 0x8C, &R(Y->mode + sd), 0x6C); memcpy(d + 0xA8, &R(o ? Y->top1 : Y->top0), 0x2C); }
 static int set(const char *s) { static char b[2048]; strcpy(b, s); int r = ctl_fn(VMD_CTL_SET, b, sizeof b); printf("--- %s: %s\n", s, b); return r; }
 static int wrote(uint32_t lo, uint32_t hi) { int n = 0; for (int i = 0; i < nw; i++) n += wlog[i] >= lo && wlog[i] < hi; return n; }
 static void check_avi(int i, int vic)
@@ -402,6 +407,17 @@ int main(void)
     vmd_module.init(&kapi);
     CHECK(set("screen") == 0 && !moved, "there already");
     CHECK(sc->show(0, 0, 640, 400, 160, 0, 960, 720) == 0 && shown[0][2] == 240 && shown[0][3] == (1080u << 16 | 1440) && shown[1][3] == shown[0][3], "both, through the firmware's scaling: %x %x", shown[0][2], shown[0][3]);
+    /* ---- two pictures blended: left alone. The one output on, its surface not where the firmware said: still that one */
+    card("2.1.0", 0x1638); fw_bot = 2; fw_mix = 3; light(1, 1, 1, 2, 1); plane(1, 1920, 1080, 1920, 0); fw_bot = fw_mix = 0;
+    scr = (struct vmd_screen){ 0x7C00000000ull, 1920, 1080, 7680, 32, 16, 8, 0 };
+    vmd_module.init(&kapi); whys[0] = 0;
+    CHECK(sc->show(0, 0, 640, 400, 240, 0, 1440, 1080) != 0 && !planes_wr && whys[0], "blended: refused");
+    R(Y->top1 + 12) = 0; scr.phys += 0x200000;
+    CHECK(sc->show(0, 0, 640, 400, 240, 0, 1440, 1080) == 0, "the only output");
+    /* ---- samples restarted once the stream runs */
+    monitor(1, "TV", 2, 1, 1); R(X->d[1].apkt) = 0; CHECK(set("on") == 0 && (R(X->d[1].apkt) & 0x1F0030) == 0x30010, "audio packets a line %08x", R(X->d[1].apkt));
+    { struct vmd_pci nv = { 1, 0, 1 }, us = { 8, 0, 1 }; int w = nw; start_fn(&nv); CHECK(nw == w, "another card's stream"); start_fn(&us); CHECK(nw > w && (R(X->d[1].pkt) & 0x800801) == 0x801, "samples on"); }
+    set("off"); CHECK(!R(X->d[1].apkt), "as it was");
     /* ---- surfaces it can't use: tiled, 10 bits a color, out of the CPU's reach; nothing lit */
     for (int k = 0; k < 4; k++) {
         card("2.1.0", 0x1638); if (k < 3) { light(1, 1, 1, 2, 1); plane(1, 1920, 1080, 1920, k == 2 ? 0x10000000 : 0); }

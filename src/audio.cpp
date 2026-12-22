@@ -1102,6 +1102,13 @@ static void hda_list(const PciDevice& d) {
     w8(0x4C, 0); w8(0x5C, 0);                         // CORB / RIRB stopped
 }
 
+// Graphics driver modules that want to know a stream plays (vmd_kapi.audio_started).
+static void (*started_fn[4])(const vmd_pci* hda);
+extern "C" int audio_started(void (*fn)(const vmd_pci* hda)) {
+    for (auto& f : started_fn) if (!f || f == fn) { f = fn; return 0; }
+    return 1;
+}
+
 // Start playing through controller d: its analog outputs, or (digital) the
 // HDMI/DP pin want_cad/want_pin.
 static bool hda_try(const PciDevice& d, bool digital) {
@@ -1148,6 +1155,8 @@ static bool hda_try(const PciDevice& d, bool digital) {
         uint32_t p1 = r32(sd + 0x04);
         printf("HDA: HDMI/DP stream %u: position %u -> %u in 20 ms (%s), status %02x, GCAP %04x\n", tag, p0, p1,
                p1 != p0 ? "running" : "not moving", r8(sd + 0x03), r16(0x00));
+        vmd_pci at = {(uint8_t)d.bus, (uint8_t)d.dev, (uint8_t)d.fn};
+        for (auto f : started_fn) if (f) f(&at);
     }
     if (!digital) {
         if (!nins) printf("HDA: no microphone input\n");

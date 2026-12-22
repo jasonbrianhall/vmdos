@@ -154,6 +154,7 @@ extern "C" int audio_hda_quirk(const vmd_hda_quirk* q);  // audio.cpp
 extern "C" int video_scaler(const vmd_scaler* s);         // video.c
 extern "C" int video_screen(vmd_screen* now, const vmd_screen* to);   // video.c
 extern "C" void video_scaler_why(const char* why);         // video.c
+extern "C" int audio_started(void (*fn)(const vmd_pci* hda));   // audio.cpp
 extern "C" void audio_use(const vmd_pci* hda);              // sound.c
 extern "C" int audio_rescan(void);                         // sound.c
 namespace {
@@ -174,6 +175,7 @@ const vmd_kapi kapi = {
     video_screen,
     video_scaler_why,
     audio_use,
+    audio_started,
 };
 
 // ---- linking ----

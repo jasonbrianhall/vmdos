@@ -220,6 +220,11 @@ struct vmd_kapi {
     /* play through the HDMI/DP output of this HD Audio controller (after
        an audio_rescan asked for before it); 0: back to what played before */
     void (*audio_use)(const struct vmd_pci *hda);
+
+    /* fn is called each time a stream has just started playing through an
+       HDMI/DP output (hda: its controller): the graphics side can see that
+       the samples arrive. One per module */
+    int (*audio_started)(void (*fn)(const struct vmd_pci *hda));
 };
 
 /* init's return values the kernel and VMMOD know (others: "failed") */

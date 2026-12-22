@@ -165,7 +165,7 @@ struct link {                                       /* a DIG lit with TMDS */
     struct sink s;
     int ep, on;                                     /* audio endpoint; sound on, by us */
     int our_avi;
-    u32 fw_be, fw_hdmi, fw_gen0, fw_gen1, fw_vbi, fw_db;    /* as the firmware left them */
+    u32 fw_be, fw_hdmi, fw_gen0, fw_gen1, fw_vbi, fw_db, fw_apkt, fw_acrp;    /* as the firmware left them */
 };
 static struct link links[6];
 static int nlinks;
@@ -184,6 +184,7 @@ static void say(const char *fmt, ...)
     va_start(ap, fmt);
     vsnprintf(line, sizeof line, fmt, ap);
     va_end(ap);
+    if ((!strncmp(line, "OTG ", 4) || !strncmp(line, "GPU scaling: ", 13)) && strstr(logbuf, line)) return;   /* said already: at every mode change */
     printf("radhdmi: %s\n", line);
     unsigned l = strlen(line);
     while (loglen + l + 2 > sizeof logbuf) {        /* drop the oldest lines */
@@ -471,6 +472,7 @@ static void find_links(void)
         if (mode != MODE_HDMI && mode != MODE_DVI) continue;
         l->dvi = mode == MODE_DVI;
         l->fw_be = be; l->fw_hdmi = rd(DIG(fe, hdmi)); l->fw_vbi = rd(DIG(fe, vbi)); l->fw_db = rd(DIG(fe, db));
+        l->fw_apkt = rd(DIG(fe, apkt)); l->fw_acrp = rd(DIG(fe, acrp));
         l->fw_gen0 = rd(DIG(fe, gen0)); l->fw_gen1 = rd(DIG(fe, gen1));
         nlinks++;
     }
@@ -574,7 +576,11 @@ static void hdmi_mode(struct link *l)
     mask(DIG(fe, info1), 0x3F00, 2u << 8);
     mask(DIG(fe, ainfo), 0x80, 0x80);
 
+    /* audio packets a line: as many as Linux's radeon and older amdgpu set
+       (a port the firmware set up for DVI can have none: silence) */
     mask(DIG(fe, apkt), 0x30, 0x10);
+    if (!L->vpg) mask(DIG(fe, apkt), 0x1F0000, 3u << 16);           /* (DCN 3 has no such field) */
+    mask(DIG(fe, pkt), 1u << 11, 1u << 11);         /* its FIFO emptied whenever the stream stops */
     mask(DIG(fe, pkt), 1u << 26, 1u << 26);         /* channel status from the registers below */
     mask(DIG(fe, pkt2), 1u << 28 | 1, 0);
     static const u32 n[3] = { 4096, 6272, 6144 };   /* 32, 44.1, 48 kHz: CTS is then the clock in kHz */
@@ -661,6 +667,7 @@ static void link_off(struct link *l)                /* sound off, HDMI mode as t
     mask(DIG(fe, acrp), 1u << 12, 0);
     if (l->our_avi) { wr(DIG(fe, gen0), l->fw_gen0); wr(DIG(fe, gen1), l->fw_gen1); wr(DIG(fe, db), l->fw_db & 0x1000); }
     wr(DIG(fe, vbi), l->fw_vbi);
+    wr(DIG(fe, apkt), l->fw_apkt);
     if (l->dvi) {
         mask(DIG(l->be, be), 7u << 16, l->fw_be & 7u << 16);
         wr(DIG(fe, hdmi), l->fw_hdmi);
@@ -703,6 +710,34 @@ static void codec(u32 id, int nid, u32 (*verb)(int nid, u32 verb, u32 payload))
     } else {
         verb(nid, 0x789, 0);                        /* channels in pairs */
         verb(nid, 0x777, 0x01);                     /* slots 0, 1: channels 0, 1, on */
+    }
+}
+/* What the card makes of the samples: the clock regeneration it measures
+   (at 48 kHz: N 6144, CTS the pixel clock in kHz; CTS 0: no audio clock or
+   no samples), the formatter's state, errors */
+static int live(const struct link *l, char *b, unsigned len)
+{
+    int f = l->fe;
+    return snprintf(b, len, "CTS %u N %u (%u kHz), AFMT %08x, HDMI %08x, BE %08x, packets %08x (was %08x), ACR %08x (was %08x)",
+                    rd(DIG(f, acr) + 6) >> 12, rd(DIG(f, acr) + 7) & 0xFFFFF, l->m.clock, rd(DIG(f, pkt) - 1), rd(DIG(f, hdmi) + 1),
+                    rd(DIG(l->be, be)), rd(DIG(f, apkt)), l->fw_apkt, rd(DIG(f, acrp)), l->fw_acrp);
+}
+static void started(const struct vmd_pci *a)        /* vmdos plays through an HDMI output now */
+{
+    if (a->bus != gpu.bus || a->dev != gpu.dev) return;
+    for (int i = 0; i < nlinks; i++) {
+        struct link *l = &links[i];
+        if (!l->on) continue;
+        u32 p = DIG(l->fe, pkt);
+        mask(p, 1, 0);                              /* the samples again from an empty FIFO */
+        mask(p, 1u << 23, 1u << 23);
+        udelay(100);
+        mask(p, 1u << 23, 0);
+        mask(p, 1, 1);
+        mdelay(20);
+        char b[180];
+        live(l, b, sizeof b);
+        say("DIG %c plays: %s", 'A' + l->be, b);
     }
 }
 static const struct vmd_hda_quirk quirk = { 0, codec };
@@ -827,7 +862,14 @@ static const struct plane_regs *P;
 #define  OPTC_GLOBAL            0                   /* 10: it ran dry, 12: clear that */
 #define  OPTC_SOURCE            1
 
-struct pipe { int otg, dpp; u32 w, h; uint64_t surf; };         /* w, h: the timing's */
+struct pipe { int otg, dpp, mpcc, opp; u32 w, h; uint64_t surf; };         /* w, h: the timing's */
+#define MPCC(m, o)              (P->mpcc + P->dmpcc * (u32)(m) + (o))
+#define  M_TOP                  0
+#define  M_BOT                  1                   /* the mixer under it: 15 none */
+#define  M_OPP                  2
+#define  M_CONTROL              3                   /* 1:0: 2 its own picture only, 3 blended on the one under it */
+#define  M_LOCK                 5
+#define  M_BG                   (C->major == 3 && C->minor == 2 ? 10 : 9)      /* red, green, blue */
 static struct pipe pipes[6];
 static int npipes;
 
@@ -849,11 +891,14 @@ static void find_pipes(void)
         if (opp > 5 || (C->major > 1 && (s & 3))) { say("OTG %d: fed by more than one pipe (%08x)", o, s); continue; }
         u32 m = rd(P->mux + P->dmux * opp) & 15;
         if (m > 7) { say("OTG %d: shows nothing (OPP %u, mixer %u)", o, opp, m); continue; }
-        u32 top = rd(P->mpcc + P->dmpcc * m) & 15, bot = rd(P->mpcc + P->dmpcc * m + 1) & 15;
-        if (top > 5 || bot != 15) { say("OTG %d: more or less than one picture mixed (%u, %u)", o, top, bot); continue; }
+        u32 top = rd(MPCC(m, M_TOP)) & 15, bot = rd(MPCC(m, M_BOT)) & 15, mc = rd(MPCC(m, M_CONTROL));
+        if (top > 5) { say("OTG %d: mixer %u shows no picture (%u)", o, m, top); continue; }
+        /* The firmware can leave "under it" at 0: only a mixer that blends
+           has one, and never itself (Linux: mpc1_init_mpcc_list_from_hw) */
+        if ((mc & 3) == 3 && bot < 8 && bot != m) { say("OTG %d: two pictures blended (%u, %u, %08x)", o, top, bot, mc); continue; }
         struct pipe *q = &pipes[npipes++];
         u32 hb = rd(OTG(o, OTG_H_BLANK)), vb = rd(OTG(o, OTG_V_BLANK));
-        q->otg = o; q->dpp = (int)top;
+        q->otg = o; q->dpp = (int)top; q->mpcc = (int)m; q->opp = (int)opp;
         q->w = (hb & 0x7FFF) - (hb >> 16 & 0x7FFF);
         q->h = (vb & 0x7FFF) - (vb >> 16 & 0x7FFF);
         q->surf = (uint64_t)(rd(SURF_ADDR(top) + 1) & 0xFFFF) << 32 | rd(SURF_ADDR(top));
@@ -931,7 +976,8 @@ static int screen_back(void)
 static const u8 keep_scl[] = { SCL_MODE, SCL_TAPS, SCL_CONTROL, SCL_2TAP, SCL_H_RATIO, SCL_H_INIT, 7, 8, SCL_V_RATIO, SCL_V_INIT, SCL_V_INIT_BOT,
                                12, 13, 14, SCL_AUTOCAL, SCL_RECOUT, SCL_RECOUT + 1, SCL_MPC_SIZE, SCL_LB_MEM };
 #define NKEEP ((int)sizeof keep_scl)
-struct scaled { int otg, dpp; u32 bx, by, bw, bh; u32 scl[sizeof keep_scl], vp[6]; };
+static const u8 keep_m[] = { M_BOT, M_CONTROL, M_LOCK };
+struct scaled { int otg, dpp, mpcc; u32 bx, by, bw, bh; u32 scl[sizeof keep_scl], vp[6], mix[3], bg[3]; };
 static struct scaled scs[6];                        /* the pipes scaled, as they were */
 static int nsc;
 static u32 full_w, full_h;
@@ -966,6 +1012,7 @@ static void pipe_restore(const struct scaled *q)
     otg_lock(q->otg, 1);
     for (int i = 0; i < NKEEP; i++) wr(DSCL(q->dpp, keep_scl[i]), q->scl[i]);
     for (u32 i = 0; i < 6; i++) wr(HUBP(q->dpp, VP_START) + (i ^ 1), q->vp[i ^ 1]);
+    for (u32 i = 0; i < 3; i++) { wr(MPCC(q->mpcc, keep_m[i]), q->mix[i]); wr(MPCC(q->mpcc, M_BG + i), q->bg[i]); }
     otg_lock(q->otg, 0);
 }
 static void pipe_scale(const struct scaled *q, const struct pipe *t, u32 sx, u32 sy, u32 sw, u32 sh, u32 dx, u32 dy, u32 dw, u32 dh)
@@ -993,6 +1040,12 @@ static void pipe_scale(const struct scaled *q, const struct pipe *t, u32 sx, u32
     wr(DSCL(d, SCL_TAPS), 0x1111);
     wr(DSCL(d, SCL_2TAP), 0x00010001);
     mask(DSCL(d, SCL_MODE), 7, 1);
+    /* the mixer as Linux has it for one picture smaller than the screen
+       (mpc1_insert_plane): that one alone, opaque, black around it */
+    wr(MPCC(q->mpcc, M_BOT), 15);
+    mask(MPCC(q->mpcc, M_CONTROL), 0xFFFF00F3u, 0xFFFF0000u | 2u << 4 | 2);
+    wr(MPCC(q->mpcc, M_LOCK), (u32)t->opp);
+    for (u32 i = 0; i < 3; i++) wr(MPCC(q->mpcc, M_BG + i), 0);
     otg_lock(q->otg, 0);
 }
 static void scale_off(void)
@@ -1000,6 +1053,24 @@ static void scale_off(void)
     for (int i = 0; i < nsc; i++) pipe_restore(&scs[i]);
     if (sc_on) say("GPU scaling off");
     sc_on = nsc = 0;
+}
+static uint64_t bar0(void)
+{
+    u32 lo = K->pci_read(&gpu, 0x10);
+    return ((lo & 6) == 4 ? (uint64_t)K->pci_read(&gpu, 0x14) << 32 : 0) | (lo & ~15u);
+}
+static int our_bar(uint64_t phys) { uint64_t b = bar0(); return b && phys >= b && phys - b < 256u << 20; }
+/* The picture's path as the registers have it, once, when it isn't as expected */
+static void path_log(void)
+{
+    static int done;
+    if (done++) return;
+    for (int o = 0; o < C->digs; o++)
+        printf("radhdmi: path %d: OTG %08x OPTC %08x mux %08x | mixer %08x %08x %08x %08x lock %08x | HUBP %08x tiling %08x viewport %08x size %08x pitch %08x at %x%08x | DSCL %08x recout %08x %08x auto %08x\n", o,
+               rd(OTG(o, OTG_CONTROL)), rd(OPTC(o, OPTC_SOURCE)), rd(P->mux + P->dmux * (u32)o),
+               rd(MPCC(o, M_TOP)), rd(MPCC(o, M_BOT)), rd(MPCC(o, M_OPP)), rd(MPCC(o, M_CONTROL)), rd(MPCC(o, M_LOCK)),
+               rd(HUBP(o, SURF_CONFIG)), rd(HUBP(o, SURF_TILING)), rd(HUBP(o, VP_START)), rd(HUBP(o, VP_SIZE)), rd(SURF_PITCH(o)), rd(SURF_ADDR(o) + 1), rd(SURF_ADDR(o)),
+               rd(DSCL(o, SCL_MODE)), rd(DSCL(o, SCL_RECOUT)), rd(DSCL(o, SCL_RECOUT + 1)), rd(DSCL(o, SCL_AUTOCAL)));
 }
 static int scaler_show(u32 sx, u32 sy, u32 sw, u32 sh, u32 dx, u32 dy, u32 dw, u32 dh)
 {
@@ -1014,9 +1085,13 @@ static int scaler_show(u32 sx, u32 sy, u32 sw, u32 sh, u32 dx, u32 dy, u32 dw, u
         full_w = now.w; full_h = now.h;
         for (int i = 0; i < npipes; i++) {
             struct pipe *t = &pipes[i];
-            if (pipe_screen(t, &s) || s.phys != now.phys || s.w != now.w || s.h != now.h) continue;
+            int bad = pipe_screen(t, &s);
+            if (s.w != now.w || s.h != now.h) { say("OTG %d: reads %ux%u, vmdos's screen is %ux%u", t->otg, s.w, s.h, now.w, now.h); continue; }
+            /* the only output on, on the card vmdos's screen is on: that's it, wherever the firmware says it is */
+            if ((bad || s.phys != now.phys) && !(npipes == 1 && our_bar(now.phys))) continue;
             struct scaled *q = &scs[nsc];
-            q->otg = t->otg; q->dpp = t->dpp;
+            q->otg = t->otg; q->dpp = t->dpp; q->mpcc = t->mpcc;
+            for (u32 k = 0; k < 3; k++) { q->mix[k] = rd(MPCC(q->mpcc, keep_m[k])); q->bg[k] = rd(MPCC(q->mpcc, M_BG + k)); }
             for (int k = 0; k < NKEEP; k++) q->scl[k] = rd(DSCL(q->dpp, keep_scl[k]));
             for (u32 k = 0; k < 6; k++) q->vp[k] = rd(HUBP(q->dpp, VP_START) + k);
             u32 st = rd(DSCL(q->dpp, SCL_RECOUT)), z = rd(DSCL(q->dpp, SCL_RECOUT + 1));
@@ -1028,8 +1103,7 @@ static int scaler_show(u32 sx, u32 sy, u32 sw, u32 sh, u32 dx, u32 dy, u32 dw, u
             pipes[nsc++] = *t;                      /* pipes[i] is scs[i]'s */
         }
         if (!nsc) {                                 /* vmdos is on another card? */
-            uint64_t bar = (uint64_t)K->pci_read(&gpu, 0x14) << 32 | (K->pci_read(&gpu, 0x10) & ~15u);
-            if (now.phys >= bar && now.phys - bar < 256u << 20) no("no output matches this screen");
+            if (our_bar(now.phys)) { path_log(); no("no output matches this screen"); }
             return -1;
         }
         npipes = nsc;
@@ -1045,6 +1119,7 @@ static int scaler_show(u32 sx, u32 sy, u32 sw, u32 sh, u32 dx, u32 dy, u32 dw, u
         if (d || (m & 7) != 1) {
             say("GPU scaling: OTG %d: OPTC %08x, DSCL mode %08x", o, rd(OPTC(o, OPTC_GLOBAL)), m);
             scale_off();
+            path_log();
             no(d < 0 ? "the output stopped" : d ? "the card runs out of pixels" : "the card didn't take it");
             return -1;
         }
@@ -1063,6 +1138,12 @@ static int control(int op, void *vbuf, unsigned len)
         int on = 0;
         for (int i = 0; i < nlinks; i++) on += links[i].on;
         int n = snprintf(buf, len, "radhdmi: Radeon %04x (%s, DCN %u.%u), HDMI sound %s\r\n", gpu_dev, C->name, C->major, C->minor, on ? "on" : "off");
+        for (int i = 0; i < nlinks && n + 2 < (int)len; i++) {
+            char b[180];
+            if (!links[i].on) continue;
+            live(&links[i], b, sizeof b);
+            n += snprintf(buf + n, len - (unsigned)n, "now: %s\r\n", b);
+        }
         for (const char *s = logbuf; *s && n + 3 < (int)len; s++) {
             if (*s == '\n') buf[n++] = '\r';
             buf[n++] = *s;
@@ -1205,6 +1286,7 @@ found:
     if (open_card(&best, best_id)) { vmdlib_exit(); return 2; }
     if (KAPI_HAS(set_control)) K->set_control(control);
     if (KAPI_HAS(hda_quirk)) K->hda_quirk(&quirk);
+    if (KAPI_HAS(audio_started)) K->audio_started(started);
     if (hdmi_on()) say("no HDMI sound now; VMMOD radhdmi on [port=N] [force] tries again");
     if (KAPI_HAS(video_screen)) K->video_scaler(&scaler);   /* scale=gpu, when vmdos is on this card */
     return 0;                                       /* loaded either way: it can try again */

@@ -42,7 +42,7 @@ static void k_why(const char *s) { snprintf(whys, sizeof whys, "%s", s); if (str
 static uint8_t pagemem[8192] __attribute__ (( aligned(4096) ));
 static void *k_page(uint32_t n) { return n <= 4096 ? pagemem : 0; }
 static struct vmd_kapi kapi = { sizeof(struct vmd_kapi), VMD_ABI, k_log, k_logv, k_page, 0, k_udelay, &tk,
-    k_pci_read, k_pci_write, k_map_bar, 0, 0, 0, 0, 0, 0, k_set_control, 0, k_rescan, k_scaler, k_screen, k_why, 0 };
+    k_pci_read, k_pci_write, k_map_bar, 0, 0, 0, 0, 0, 0, k_set_control, 0, k_rescan, k_scaler, k_screen, k_why, 0, 0 };
 const struct vmd_kapi *K;
 int vmdlib_init(const struct vmd_kapi *k, uint32_t h) { (void)h; K = k; return 0; }
 void vmdlib_exit(void) {}
