@@ -101,8 +101,6 @@ typedef uint32_t u32;
 #define DIO_MEM_STATUS          SEG2(0x1EDD)        /* the encoders' memories: their state */
 #define DIO_MEM_CTRL            SEG2(0x1EDE)        /* 0: all on (HDMI's, which the sound packets go through) */
 #define DIO_MEM_STATUS1         SEG2(0x1EF0)        /* DCN 1, 2: 10, 8 .. 0: the audio formatters' */
-#define DIO_CLK_CNTL2           SEG2(0x1EF2)        /* 23:17, 13:7: 1: the formatters' clocks never gated */
-#define DIO_CLK_CNTL3           SEG2(0x1EF3)        /* 16:10, 6:0: the TMDS encoders' */
 #define PHY_AUX_CNTL            SEG2(0x28FF)        /* AUXn_PAD_RXSEL: 2 bits each from bit 10 */
 #define DDC_PORTS               6
 
@@ -522,13 +520,11 @@ static int find_sink(struct link *l)
    start-up (dcn10_init_hw: "power AFMT HDMI memory", dcn10_dio_mem_pwr_ctrl).
    Firmware that lights a port as DVI has no need of it and may leave it off */
 static int mem_on;
-static u32 fw_mem, fw_clk2, fw_clk3;
+static u32 fw_mem;
 static void memory_on(void)
 {
     if (mem_on) return;
     fw_mem = rd(DIO_MEM_CTRL);
-    fw_clk2 = rd(DIO_CLK_CNTL2);
-    fw_clk3 = rd(DIO_CLK_CNTL3);
     u32 s = rd(DIO_MEM_STATUS), s1 = L->vpg ? 0 : rd(DIO_MEM_STATUS1);
     wr(DIO_MEM_CTRL, 0);
     udelay(100);
@@ -540,8 +536,6 @@ static void memory_back(void)
 {
     if (!mem_on) return;
     wr(DIO_MEM_CTRL, fw_mem);
-    wr(DIO_CLK_CNTL2, fw_clk2);
-    wr(DIO_CLK_CNTL3, fw_clk3);
     mem_on = 0;
 }
 
@@ -743,26 +737,15 @@ static void endpoints_check(void)
         mask(DIG(l->fe, pkt), 1, 1);
     }
 }
-/* Ways to send the samples, the next one each time the output is chosen
-   (Ctrl+Shift+F2 around to it), until it's known which these cards want */
-static const struct { const char *name; u8 paired, layout, all, swcts, clocks; } ways[] = {
-    { "as Linux's current driver",    0, 0, 0, 0, 0 },
-    { "clocks kept on",               0, 0, 0, 0, 1 },
-    { "clocks kept on, stereo packets forced, CTS given", 0, 1, 0, 1, 1 },
-    { "clocks kept on, slots in pairs, all channels, CTS given", 1, 0, 1, 1, 1 },   /* amdgpu's older code */
-};
-#define NWAYS ((int)(sizeof ways / sizeof ways[0]))
-static int way = -1;
 static void codec(u32 id, int nid, u32 (*verb)(int nid, u32 verb, u32 payload))
 {
     if (id >> 16 != 0x1002) return;
     endpoints_check();
     if (!nid) return;
-    way = (way + 1) % NWAYS;                        /* the output chosen again: the next way */
-    int rev3 = (id & 0xFFFF) == 0xAA01 && (verb(0, 0xF00, 0x02) & 0xFF00) >= 0x0300, single = rev3 && !ways[way].paired;
+    int rev3 = (id & 0xFFFF) == 0xAA01 && (verb(0, 0xF00, 0x02) & 0xFF00) >= 0x0300, single = rev3;
     verb(nid, 0x771, 0);                            /* channel allocation: front left, right */
     verb(nid, 0x772, 0);                            /* no downmix information */
-    verb(nid, 0x789, (u32)single);                  /* each channel its own slot, or in pairs */
+    verb(nid, 0x789, (u32)single);                  /* each channel its own slot; an older codec's go in pairs */
     /* Every slot, as Linux (hdmi_std_setup_channel_mapping): 0 and 1 take
        channels 0 and 1, the other six are off. Left on (they are, after a
        reset), what goes out isn't the stereo the InfoFrame announces */
@@ -789,27 +772,17 @@ static int live(const struct link *l, char *b, unsigned len)
 }
 /* Do the samples carry sound? The formatter's CRC over 480 of them, three
    times: all the same is silence (or nothing), different is sound */
-static void sample_crc(const struct link *l, u32 *c, u32 source)
+static void sample_crc(const struct link *l, u32 *c)
 {
     u32 r = DIG(l->fe, pkt) - 8;                    /* AFMT_AUDIO_CRC_CONTROL; the result is 6 on */
     for (int k = 0; k < 3; k++) {
         wr(r, 0);
         udelay(50);
-        wr(r, 480u << 16 | source << 8 | 1);
+        wr(r, 480u << 16 | 1);
         for (int i = 0; i < 300 && !(rd(r + 6) & 1); i++) udelay(100);
         c[k] = rd(r + 6);
     }
     wr(r, 0);
-}
-/* The encoder's HDMI and audio registers, all of them, once: for the log */
-static void block_log(const struct link *l)
-{
-    static int done;
-    if (done++) return;
-    for (u32 i = 0x2068; i < 0x20E8; i += 8) {
-        u32 a = DIGX(l->fe, i);
-        printf("radhdmi: %04x: %08x %08x %08x %08x %08x %08x %08x %08x\n", i, rd(a), rd(a + 1), rd(a + 2), rd(a + 3), rd(a + 4), rd(a + 5), rd(a + 6), rd(a + 7));
-    }
 }
 static void started(const struct vmd_pci *a)        /* vmdos plays through an HDMI output now */
 {
@@ -822,27 +795,18 @@ static void started(const struct vmd_pci *a)        /* vmdos plays through an HD
         mask(p, 1u << 23, 1u << 23);
         udelay(100);
         mask(p, 1u << 23, 0);
-        int w = way < 0 ? 0 : way;
-        /* the packets' layout: two channels, or what the codec says */
-        mask(DIG(l->fe, pkt2), 0xFF03, (ways[w].all ? 0xFF00u : 0x0300u) | ways[w].layout);
-        mask(DIG(l->fe, acrp), 1u << 8, (u32)ways[w].swcts << 8);
-        /* the formatters' and TMDS encoders' clocks: never gated, or as they were */
-        wr(DIO_CLK_CNTL2, fw_clk2 | (ways[w].clocks ? 0x00FE3F80 : 0));
-        wr(DIO_CLK_CNTL3, fw_clk3 | (ways[w].clocks ? 0x0001FC7F : 0));
+        mask(DIG(l->fe, pkt2), 0xFF03, 0x0300);     /* two channels, the packets' layout by the hardware */
+        mask(DIG(l->fe, acrp), 1u << 8, 0);         /* CTS as measured */
         /* (Linux's dce_v10_0_afmt_setmode, "fglrx sets" these) */
         wr(p - 7, 0x00FFFFFF); wr(p - 6, 0x007FFFFF); wr(p - 5, 1); wr(p - 4, 1);
         /* channel status and InfoFrame taken anew, from the stream there is now */
         mask(p, 1u << 26, 1u << 26);
         mask(DIG(l->fe, ainfo), 0x80, 0x80);
         mask(p, 1, 1);
-        say("way %d of %d: %s", w + 1, NWAYS, ways[w].name);
         mdelay(20);
         char b[180];
         live(l, b, sizeof b);
         say("DIG %c plays: %s", 'A' + l->be, b);
-        say("memory %08x %08x, clocks %08x %08x %08x, DTO %08x", rd(DIO_MEM_STATUS), L->vpg ? 0 : rd(DIO_MEM_STATUS1),
-            rd(SEG2(0x1EE0)), rd(DIO_CLK_CNTL2), rd(DIO_CLK_CNTL3), rd(DCCG_AUDIO_DTO_SOURCE));
-        block_log(l);
     }
 }
 static void sounding(const struct vmd_pci *a)       /* and what vmdos sends isn't silence */
@@ -853,11 +817,9 @@ static void sounding(const struct vmd_pci *a)       /* and what vmdos sends isn'
         if (!l->on) continue;
         u32 c[3];
         char b[180];
-        sample_crc(l, c, 0);
+        sample_crc(l, c);
         say("DIG %c: samples at the port: %s (%08x %08x %08x)", 'A' + l->be, !((c[0] | c[1] | c[2]) & 1) ? "none counted" :
             c[0] == c[1] && c[1] == c[2] ? "silence" : "sound", c[0], c[1], c[2]);
-        sample_crc(l, c, 1);                        /* the CRC's other tap */
-        say("DIG %c: the other tap: %08x %08x %08x", 'A' + l->be, c[0], c[1], c[2]);
         live(l, b, sizeof b);
         say("DIG %c: %s", 'A' + l->be, b);
     }
@@ -1288,7 +1250,7 @@ static int control(int op, void *vbuf, unsigned len)
             live(&links[i], b, sizeof b);
             n += snprintf(buf + n, len - (unsigned)n, "now: %s\r\n", b);
             u32 c[3], f = (u32)links[i].fe;
-            sample_crc(&links[i], c, 0);
+            sample_crc(&links[i], c);
             if (n + 2 < (int)len)
                 n += snprintf(buf + n, len - (unsigned)n, "samples: %s (%08x %08x %08x), InfoFrame %08x: %08x %08x, status %08x %08x\r\n",
                               !((c[0] | c[1] | c[2]) & 1) ? "none counted" : c[0] == c[1] && c[1] == c[2] ? "silence" : "sound", c[0], c[1], c[2],
