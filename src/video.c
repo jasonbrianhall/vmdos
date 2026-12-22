@@ -3422,6 +3422,37 @@ static void video_shot_api_(struct regs *r)
     BX(r) = 0x564D;
 }
 
+/* vmd_kapi.video_modes: the drivers that can set the monitor's mode */
+static const struct vmd_modes *moders[4];
+static int n_moders;
+int video_modes(const struct vmd_modes *m)
+{
+    if (!m || !m->list || !m->set) return -1;
+    for (int i = 0; i < n_moders; i++) if (moders[i] == m) return 0;
+    if (n_moders == 4) return -1;
+    moders[n_moders++] = m;
+    return 0;
+}
+/* INT 2Fh AX=5656h, BL=5: mode SI of the monitor's: CX x DX at DI Hz, SI = 1
+   set now | 2 the monitor's own; AX = how many there are (0: no driver can
+   change it). BL=6: set CX x DX at DI Hz: AX = 1 done. */
+static void video_modes_api(struct regs *r)
+{
+    static struct vmd_mode m[32];
+    int n = 0, at = SI(r), w = CX(r), h = DX(r), hz = DI(r);
+    const struct vmd_modes *d = 0;
+    for (int i = n_moders - 1; i >= 0 && !n; i--) if ((n = (d = moders[i])->list(m, 32)) < 0) n = 0;
+    if (BL(r) == 6) {
+        int ok = n && !d->set(w, h, hz);
+        kprintf("video: %dx%d@%d: %s (%s)\n", w, h, hz, ok ? "set" : "not set", d ? d->name : "no driver");
+        AX(r) = (u16)ok; BX(r) = 0x564D;
+        return;
+    }
+    AX(r) = (u16)n; BX(r) = 0x564D;
+    if (at >= n) return;
+    CX(r) = m[at].w; DX(r) = m[at].h; DI(r) = m[at].hz; SI(r) = m[at].flags;
+}
+
 static void video_refresh_(void);
 /* vmd_kapi.video_screen: a driver module asks which framebuffer vmdos draws
    on, or moves it to another card's. The old one goes black. */
@@ -3631,7 +3662,7 @@ static void video_refresh_(void)
    Ctrl+Shift+Enter. BL=3: why the window's program
    ended: AL = 0 by itself, 1 for the desktop (CX, DX = the click, as BL=2's;
    CX = FFFFh none), 2 closed; AH = 1: it was a prompt that can come back.
-   BL=4: CX, DX = the real screen's size. AX = 1 done, 0 can't; BX = 'VM'. */
+   BL=4: CX, DX = the real screen's size. BL=5, 6: video_modes_api. AX = 1 done, 0 can't; BX = 'VM'. */
 void video_window_api(struct regs *r)
 {
     int on = BL(r) == 1;
@@ -3654,6 +3685,7 @@ void video_window_api(struct regs *r)
         win_ask = 0;
         return;
     }
+    if (BL(r) == 5 || BL(r) == 6) { video_modes_api(r); return; }
     if (BL(r) == 4) { CX(r) = (u16)fb_w; DX(r) = (u16)fb_h; AX(r) = fb && !vga_native; BX(r) = 0x564D; return; }
     int back = on && (BH(r) & 1) && win_kept, full = on && (BH(r) & 2);
     u32 sda = LIN(CX(r), DX(r));

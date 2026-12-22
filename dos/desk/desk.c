@@ -251,6 +251,35 @@ static int is_ext(const char *p, const char *list) { const char *e = ext(p); int
 static int runs(const char *p) { return is_ext(p, "EXE\0COM\0BAT\0"); }
 static int exists(const char *p) { return access(p, 0) == 0; }
 
+/* The monitor's real resolution, where one of vmdos's video drivers can set
+   it (INT 2Fh AX=5656h, BL=5, 6: video.c) */
+#define MAXMON 20
+static struct { int w, h, hz, own; char t[28]; } mon[MAXMON]; static int nmon, mon_now = -1;
+static int mon_w, mon_h, mon_hz;                /* DESK.INI's; 0: as it is */
+static int new_mon = -1, mon_back = -1;         /* one to set; the one before it, till it's kept */
+static u32 keep_t;                              /* when it was set */
+static void mon_list(void)
+{
+    union REGS r; int i, n = 1;
+    nmon = 0; mon_now = -1;
+    for (i = 0; i < n && nmon < MAXMON; i++) {
+        memset(&r, 0, sizeof r); r.x.eax = 0x5656; r.x.ebx = 5; r.x.esi = i; int386(0x2F, &r, &r);
+        if (r.w.bx != 0x564D) return;
+        if (!(n = r.w.ax) || i >= n) return;
+        mon[nmon].w = r.w.cx; mon[nmon].h = r.w.dx; mon[nmon].hz = r.w.di; mon[nmon].own = r.w.si >> 1 & 1;
+        if (r.w.si & 1) mon_now = nmon;
+        sprintf(mon[nmon].t, "%d x %d, %d Hz%s", r.w.cx, r.w.dx, r.w.di, r.w.si & 2 ? " (its own)" : "");
+        nmon++;
+    }
+}
+static int mon_set(int i)                       /* 0: done */
+{
+    union REGS r;
+    memset(&r, 0, sizeof r); r.x.eax = 0x5656; r.x.ebx = 6; r.x.ecx = mon[i].w; r.x.edx = mon[i].h; r.x.edi = mon[i].hz;
+    int386(0x2F, &r, &r);
+    return !(r.w.bx == 0x564D && r.w.ax == 1);
+}
+
 static void load(void)
 {
     char p[96], l[200], *v; FILE *f; struct game *g = 0;
@@ -266,6 +295,7 @@ static void load(void)
             if (!stricmp(l, "color")) set_color = atoi(v); else if (!stricmp(l, "paper")) set_paper = atoi(v);
             else if (!stricmp(l, "clock24")) set_24 = atoi(v); else if (!stricmp(l, "list")) set_list = atoi(v);
             else if (!stricmp(l, "screen")) set_res = MAX(0, MIN(atoi(v), 3));
+            else if (!stricmp(l, "monitor") && sscanf(v, "%dx%d@%d", &mon_w, &mon_h, &mon_hz) != 3) mon_w = 0;
         } else if (!stricmp(l, "name")) cpy(g->name, v, sizeof g->name);
         else if (!stricmp(l, "path")) cpy(g->path, v, sizeof g->path);
         else if (!stricmp(l, "args")) cpy(g->args, v, sizeof g->args);
@@ -282,6 +312,7 @@ static int save(void)
     sprintf(p, "%sDESK.INI", dir);
     if (!(f = fopen(p, "w"))) return -1;
     fprintf(f, "color=%d\npaper=%d\nclock24=%d\nlist=%d\nscreen=%d\n", set_color, set_paper, set_24, set_list, set_res);
+    if (mon_w) fprintf(f, "monitor=%dx%d@%d\n", mon_w, mon_h, mon_hz);
     for (i = 0; i < nG; i++)
         fprintf(f, "\n[game]\nname=%s\npath=%s\nargs=%s\ncd=%s\nspeed=%d\nsb16=%d\npause=%d\nicon=%d\n", G[i].name, G[i].path, G[i].args, G[i].cd, G[i].speed, G[i].sb16, G[i].pause, G[i].icon);
     e = ferror(f);
@@ -426,7 +457,7 @@ static void run_game(int i)
 }
 
 /* ------------------------------------------------------------- windows */
-enum { W_NONE, W_GAMES, W_FILES, W_SETTINGS, W_ABOUT, W_MINES, W_PROPS, W_RUN, W_SHUT, W_MSG, W_ASK };
+enum { W_NONE, W_GAMES, W_FILES, W_SETTINGS, W_ABOUT, W_MINES, W_PROPS, W_RUN, W_SHUT, W_MSG, W_ASK, W_KEEP };
 struct win { int type, x, y, w, h, min, max, ox, oy, ow, oh, sel, scroll; char title[60]; int t_icon; };
 #define MAXW 12
 static struct win Wn[MAXW]; static int nW;      /* bottom to top */
@@ -457,9 +488,9 @@ struct popup { struct item it[40]; int n, x, y, w, big, hot, id; };
 static struct popup P[4]; static int nP;        /* those open, each from the one before */
 static int bar_open = -1, bar_x[6], bar_w[6], bar_y, bar_n; static struct win *bar_win;
 static int ctx;                                 /* what a right click was on */
-enum { M_START = 1, M_SGAMES, M_SPROGS, M_BAR0 = 10, M_CTXGAME = 20, M_CTXFILE, M_CTXDESK, M_CTXTASK };
+enum { M_START = 1, M_SGAMES, M_SPROGS, M_BAR0 = 10, M_CTXGAME = 20, M_CTXFILE, M_CTXDESK, M_CTXTASK, M_MON };
 enum { C_NONE, C_GAMES, C_FILES, C_SETTINGS, C_ABOUT, C_MINES, C_RUN, C_SHUT, C_PROMPT, C_SCAN, C_PLAY, C_PLAYSLOW, C_PLAYWIN, C_PROPS, C_REMOVE, C_ADD, C_SORT, C_ICONS, C_LIST, C_CLOSE, C_REFRESH, C_UP,
-       C_OPEN, C_EDITF, C_ADDF, C_CDF, C_DELF, C_MKDIR, C_MINNEW, C_CASCADE, C_MINALL, C_KEYS, C_REN, C_SPEEDBASE = 200, C_GAME0 = 1000, C_PROG0 = 2000 };
+       C_OPEN, C_EDITF, C_ADDF, C_CDF, C_DELF, C_MKDIR, C_MINNEW, C_CASCADE, C_MINALL, C_KEYS, C_REN, C_MON0 = 100, C_SPEEDBASE = 200, C_GAME0 = 1000, C_PROG0 = 2000 };
 static void add(struct popup *p, const char *t, int cmd, int ic, int sub) { struct item *i; if (p->n < 40) { i = &p->it[p->n++]; memset(i, 0, sizeof *i); i->t = t; i->cmd = cmd; i->icon = ic; i->sub = sub; } }
 static int ih(struct popup *p, int i) { return !p->it[i].t ? 8 : p->big ? 36 : 20; }
 static int poph(struct popup *p) { int h = 6, i; for (i = 0; i < p->n; i++) h += ih(p, i); return h; }
@@ -852,6 +883,7 @@ static void build(struct popup *p, int id)
         if (ctx >= 0 && fdir[0]) add(p, "Rename...", C_REN, -1, 0);
         break;
     case M_CTXDESK: add(p, "Files", C_FILES, I_FOLDER, 0); add(p, "DOS Prompt", C_PROMPT, I_PROMPT, 0); add(p, 0, 0, -1, 0); add(p, "Desktop Settings...", C_SETTINGS, I_SETTINGS, 0); break;
+    case M_MON: for (i = 0; i < nmon && i < (SH - 40) / 20; i++) { add(p, mon[i].t, C_MON0 + i, -1, 0); p->it[i].check = i == mon_now; } break;
     case M_CTXTASK: add(p, "Cascade Windows", C_CASCADE, -1, 0); add(p, "Show Desktop", C_MINALL, -1, 0); break;
     case M_BAR0:
         if (t == W_GAMES) { add(p, "Play", C_PLAY, I_RUN, 0); p->it[0].off = sel < 0; add(p, 0, 0, -1, 0); add(p, "Add Game...", C_ADD, I_GAMES, 0); add(p, "Find Games...", C_SCAN, I_HELP, 0);
@@ -875,12 +907,13 @@ static void command(int c)
     char p[100]; struct win *v = top(); int i;
     dirty = 1;
     if (c >= C_PROG0 && c < C_PROG0 + NPROGS) { if (c - C_PROG0 != 5) in_window(progs[c - C_PROG0].name); else can_window(progs[5].name); run_cmd(c == C_PROG0 + NPROGS - 1 ? 0 : "C:", progs[c - C_PROG0].cmd, c == C_PROG0 + NPROGS - 1 || c == C_PROG0 + NPROGS - 2); return; }
+    if (c >= C_MON0 && c < C_MON0 + nmon) { new_mon = c - C_MON0; return; }
     if (c >= C_GAME0 && c < C_GAME0 + nG) { run_game(c - C_GAME0); return; }
     if (c > C_SPEEDBASE && c < C_SPEEDBASE + 100) { if (ctx >= 0 && ctx < nG) { int s = G[ctx].speed; G[ctx].speed = c - C_SPEEDBASE; run_game(ctx); G[ctx].speed = s; } return; }
     switch (c) {
     case C_GAMES: open_win(W_GAMES, "Games", 480, 360, I_GAMES); break;
     case C_FILES: open_win(W_FILES, "Drives", 500, 370, I_FOLDER); read_dir(); break;
-    case C_SETTINGS: open_win(W_SETTINGS, "Settings", 380, 404, I_SETTINGS); break;
+    case C_SETTINGS: mon_list(); open_win(W_SETTINGS, "Settings", 380, 438, I_SETTINGS); break;
     case C_ABOUT: open_win(W_ABOUT, "About vmdos", 360, 210, I_LOGO); break;
     case C_MINES: if (!mine[0][0] && !m_state) mines_new(); open_win(W_MINES, "Mines", MW * 22 + 24, MH * 22 + 92, I_MINE); break;
     case C_MINNEW: mines_new(); break;
@@ -984,13 +1017,17 @@ static void inside(int x, int y, int w, int h)              /* the current windo
         bold = 1; text(x + 8, y + 140, "Screen size", BLACK); bold = 0;
         { static const char *n[4] = { "Automatic", "640 x 480 (everything larger)", "800 x 600", "1024 x 768 (everything smaller)" };
           for (i = 0; i < 4; i++) if (check(id + 50 + i, x + 8 + (i & 1) * 122, y + 160 + i / 2 * 22, n[i], &set_res, i + 1)) { new_res = 1; save(); } }
-        y += 74;
+        if (nmon) {
+            sprintf(b, "Monitor: %s", mon_now >= 0 ? mon[mon_now].t : "as the firmware set it"); text(x + 8, y + 211, b, BLACK);
+            if (button(id + 60, x + w - 88, y + 206, 80, 23, "Change...", 0)) { menu(0, M_MON, x + w - 88, y + 230, 0); press = 0; }
+        } else gray(x + 8, y + 211, "Monitor: fixed (no video driver that can change it)");
+        y += 108;
         bold = 1; text(x + 8, y + 140, "Clock", BLACK); bold = 0;
         if (check(id + 20, x + 8, y + 160, "24 hours", &set_24, 0)) save();
         bold = 1; text(x + 8, y + 194, "Sound volume", BLACK); bold = 0;
         k = volume(-1);
         if (k < 0) gray(x + 8, y + 214, "Only under vmdos"); else { i = slider(id + 30, x + 16, y + 214, 240, k); if (i != k) volume(i); sprintf(b, "%d%%", i); text(x + 276, y + 218, b, BLACK); }
-        y -= 74;
+        y -= 108;
         if (button(id + 40, x + w - 88, y + h - 28, 80, 23, "Close", 0)) close_win(t);
         break;
     case W_ABOUT: {
@@ -1062,6 +1099,15 @@ static void inside(int x, int y, int w, int h)              /* the current windo
         if (top() == cw && (key == K_DOWN || key == K_UP)) shut_how = (shut_how + (key == K_DOWN ? 1 : 2)) % 3;
         if (button(id + 4, x + w - 180, y + h - 28, 80, 23, "OK", top() == cw)) { if (shut_how == 2) quit = 2; else run_cmd(0, shut_how ? "REBOOT" : "POWEROFF", 0); close_win(t); return; }
         if (button(id + 5, x + w - 90, y + h - 28, 80, 23, "Cancel", 0)) close_win(t);
+        break;
+    case W_KEEP:
+        icon(x + 12, y + 12, I_HELP, 1, 0);
+        sprintf(b, "The monitor is at %s now.", mon_now >= 0 ? mon[mon_now].t : "?"); text(x + 58, y + 12, b, BLACK);
+        sprintf(b, "Keep it? It goes back in %d seconds.", (int)MAX(0, 15 - (int)(ticks() - keep_t) * 10 / 182)); text(x + 58, y + 32, b, BLACK);
+        if (button(id + 1, x + w / 2 - 90, y + h - 28, 80, 23, "Keep", 0)) {
+            mon_back = -1; if (mon_now >= 0) { mon_w = mon[mon_now].w; mon_h = mon[mon_now].h; mon_hz = mon[mon_now].hz; save(); }
+            close_win(t);
+        } else if (button(id + 2, x + w / 2 + 10, y + h - 28, 80, 23, "Go back", 0)) close_win(t);
         break;
     case W_MSG: case W_ASK:
         icon(x + 12, y + 12, t == W_MSG ? I_WARN : I_HELP, 1, 0); wrap(x + 58, y + 12, w - 68, ask_text);
@@ -1237,13 +1283,14 @@ static void fit_windows(void)
         if (v->max) { v->x = v->y = 0; v->w = SW; v->h = SH - TASKH; }
         v->w = MIN(v->w, SW); v->h = MIN(v->h, SH - TASKH);
         v->x = MAX(60 - v->w, MIN(v->x, SW - 40)); v->y = MAX(0, MIN(v->y, SH - TASKH - 24));
+        if (modal(v->type)) { v->x = (SW - v->w) / 2; v->y = (SH - TASKH - v->h) / 2; }
         if (modal(v->type) || v->type == W_SETTINGS) { v->x = MAX(0, MIN(v->x, SW - v->w)); v->y = MIN(v->y, SH - TASKH - v->h); }
     }
 }
 
 int main(int argc, char **argv)
 {
-    union REGS r; int i, last = -1, k; struct dostime_t t; char st[96]; FILE *f; u32 tk = 0; u16 old24s, old24o;
+    union REGS r; int i, last = -1, lsec = -1, k; struct dostime_t t; char st[96]; FILE *f; u32 tk = 0; u16 old24s, old24o;
     if (argc < 2 || stricmp(argv[1], "/B")) { puts("VMDESK: the vmdos desktop. DESK starts it."); return 0; }
     cpy(dir, argv[0], sizeof dir); *(char *)base(dir) = 0;
     r.x.eax = 0x100; r.x.ebx = 256; int386(0x31, &r, &r);
@@ -1252,6 +1299,10 @@ int main(int argc, char **argv)
     window_ended();
     dos_window(0);
     load();
+    if (mon_w) {                                /* the monitor as it was left */
+        mon_list();
+        for (i = 0; i < nmon; i++) if (i != mon_now && mon[i].w == mon_w && mon[i].h == mon_h && mon[i].hz == mon_hz) { if (mon_set(i)) mon_w = 0; break; }
+    }
     if ((k = set_screen()) == -1) { r.x.eax = 3; int386(0x10, &r, &r); puts("VMDESK: the desktop needs a VESA 2.0 card (640x480, 256 colors, linear)"); return 0; }
     if (k) { r.x.eax = 3; int386(0x10, &r, &r); puts("VMDESK: not enough memory"); return 0; }
     LOW[1000] = 0xB0; LOW[1001] = 3; LOW[1002] = 0xCF;    /* an empty drive: "fail", not DOS's question under the picture (mov al, 3; iret) */
@@ -1263,6 +1314,17 @@ int main(int argc, char **argv)
     fit_windows();
     while (!quit) {
         int ev;
+        if (new_mon >= 0 || (mon_back >= 0 && (!(top() && top()->type == W_KEEP) || ticks() < keep_t || ticks() - keep_t > 15 * 182 / 10))) {
+            int back = new_mon < 0, to = back ? mon_back : new_mon, was = mon_now, e;
+            new_mon = mon_back = -1; nP = 0; held = -1;
+            if (top() && top()->type == W_KEEP) close_win(W_KEEP);
+            if (to != was) {
+                for (i = 0; was < 0 && i < nmon; i++) if (mon[i].own) was = i;      /* (as the firmware had it isn't one of them) */
+                e = mon_set(to); mon_list(); new_res = 1;
+                if (e) msg(back ? "The monitor didn't go back. VMMOD, with the driver's name, shows why." : "The monitor couldn't be set to that. It is as it was.");
+                else if (!back) { mon_back = was >= 0 ? was : to; keep_t = ticks(); open_win(W_KEEP, "Resolution", 400, 130, I_HELP); }
+            }
+        }
         if (new_res) {
             int ow = SW, oh = SH; new_res = 0; nP = 0; vol_open = 0; held = -1;
             if (set_screen()) { quit = 2; break; }
@@ -1277,6 +1339,7 @@ int main(int argc, char **argv)
             replay = replay == 1 ? 2 : 3;
         }
         _dos_gettime(&t);
+        if (mon_back >= 0 && t.second != lsec) { lsec = t.second; dirty = 1; }
         if (t.minute != last) { last = t.minute; dirty = 1; }
         if ((*(volatile u8 *)0x417 & 4) && key == K_ESC && !nP) key = K_F10;       /* Ctrl+Esc */
         if (ev == 1 || dirty || (ev == 2 && (down || nP))) { dirty = 0; draw_all(); }

@@ -43,7 +43,8 @@ DOS COMMANDS (in C:\VMDOS, on the PATH)
                           has its speed, CD image and Sound Blaster. In Files,
                           click the address (or F4) and type a path, C:\VMDOS;
                           F2 renames. Settings has the screen size: 640 x 480
-                          makes everything larger. Long names need DOSLFN
+                          makes everything larger; Monitor changes its real
+                          resolution (HSWHDMI, BSWHDMI: an HDMI monitor). Long names need DOSLFN
                           (AUTOEXEC.BAT). It isn't in memory while a game runs.
                           The DOS Prompt opens in a window. Click the desktop, a
                           taskbar button or Start, or minimize it, and it waits

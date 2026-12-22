@@ -404,6 +404,15 @@ then starts, asks why (BL=3) and does that click, and later opens another
 prompt in the same directory, on which vmdos puts the old one's text back. The card's scaler (`scale=gpu`) isn't used while
 the window shows.
 
+A video driver can offer the monitor's real resolutions
+(`vmd_kapi.video_modes`: a list, and setting one, after which it hands vmdos
+the new framebuffer with `video_screen`). INT 2Fh AX=5656h BL=5 lists them,
+BL=6 sets one; DESK's Settings and `VMMOD hswhdmi res 1280x720@60` use it.
+HSWHDMI and BSWHDMI have it, for a monitor on HDMI: the modes are its EDID's
+(`modules/intelres.h`), a framebuffer bigger than the firmware's comes from
+vmdos's memory through the GPU's address table (GGTT). A laptop's panel keeps
+its one mode and shows the new size through its scaler.
+
 `voodoo3` on the kernel command line (the boot menu's last entry, "with Voodoo 3"; off otherwise) makes the PC's video card an emulated
 3dfx Voodoo 3 3000 (16 MB, PCI): 86Box's card (its Voodoo, Banshee and SVGA
 code) running the card's own BIOS, as 86Box does. The BIOS is built into

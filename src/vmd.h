@@ -149,6 +149,22 @@ struct vmd_screen {
     uint8_t bpp, rpos, gpos, bpos;  /* bpp: bits; where each color's lowest bit is */
 };
 
+/* A video driver that sets the monitor's mode (vmd_kapi.video_modes).
+   list(): the modes the monitor on vmdos's screen takes, the monitor's own
+   first: how many (0: none it can set, or the screen is another card's).
+   set(): one of them; vmdos then draws at that size (the driver calls
+   video_screen). 0: done; else the picture is as it was, as far as the
+   driver could. Both from ordinary code, not an interrupt. */
+struct vmd_mode {
+    uint16_t w, h, hz;
+    uint16_t flags;                 /* 1: set now; 2: the monitor's own */
+};
+struct vmd_modes {
+    const char *name;
+    int (*list)(struct vmd_mode *m, int max);
+    int (*set)(int w, int h, int hz);
+};
+
 struct vmd_kapi {
     uint32_t size;                  /* sizeof(struct vmd_kapi) of the kernel: newer fields past it are missing */
     uint32_t abi;                   /* VMD_ABI */
@@ -236,6 +252,10 @@ struct vmd_kapi {
     /* as audio_started, once half a second of sound that isn't silence has gone
        to that output since it started: what arrives can be judged */
     int (*audio_sounding)(void (*fn)(const struct vmd_pci *hda));
+
+    /* a video driver that can change the monitor's resolution (struct
+       vmd_modes); one per driver, the newest asked first */
+    int (*video_modes)(const struct vmd_modes *m);
 };
 
 /* init's return values the kernel and VMMOD know (others: "failed") */

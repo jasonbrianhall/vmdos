@@ -40,6 +40,9 @@
                             fitter GPU-scales cleanly, the panel pipe B); auto
                             forgets the earlier ones
    VMMOD hswhdmi off        HDMI off (the low-power watermarks back)
+   VMMOD hswhdmi res        the monitor's resolutions; res 1280x720[@60]: that
+                            one, and vmdos draws at that size (DESK's Settings
+                            has them too)
    VMMOD hswhdmi regs       the registers it set, as they read now
    VMMOD hswhdmi on maxscale=250   GPU scaling stretches up to 2.5x (200)
                             on pipe A (200: past it the picture shears, so
@@ -142,6 +145,7 @@ typedef uint64_t u64;
 #define  DSP_GAMMA_ENABLE       (1u << 30)
 #define  DSP_FORMAT(v)          (((v) >> 26) & 0xF)
 #define  DSP_PIPE_CSC_ENABLE    (1u << 24)
+#define  DSP_TILED              (1u << 10)
 #define DSPSTRIDE(p)            (0x70188u + 0x1000u * (p))
 #define DSPSURF(p)              (0x7019Cu + 0x1000u * (p))
 #define DSPOFFSET(p)            (0x701A4u + 0x1000u * (p))
@@ -585,8 +589,10 @@ static int read_edid(int pin)
 /* ---------------------------------------------------------------- mode */
 static int sink_has_vic(int vic) { for (int i = 0; i < sink.nvics; i++) if (sink.vics[i] == vic) return 1; return 0; }
 
+static const struct mode *exact;                                    /* resolution(): this very one */
 static int pick_mode(u32 limit, struct mode *out)
 {
+    if (exact) { *out = *exact; return 0; }
     /* what was asked: the preferred timing if it matches, else one it knows */
     if (want_w) {
         if (sink.have_pref && sink.pref.hdisp == want_w && sink.pref.vdisp == want_h && !sink.pref.interlace &&
@@ -612,6 +618,20 @@ static int pick_mode(u32 limit, struct mode *out)
         if ((known[i].vic == 0 || known[i].vic == 1) && known[i].clock <= limit) { *out = known[i]; return 0; }
     return -1;
 }
+
+/* The monitor's modes and a framebuffer for them. Haswell's GTT: 32-bit
+   entries 2 MB into BAR 0 */
+#define GTT_BAR_OFF     (2u << 20)
+#define GTT_PTE         u32
+#define GTT_ENTRY(a)    ((a) | 1u)
+#ifdef HSWHDMI_TEST
+#define INTELRES_TEST
+#endif
+#include "../intelres.h"
+static int mon_port = -1;                                           /* the port with the monitor sink is about */
+static int remode;                                                  /* ... on the pipe the firmware lit for the monitor */
+static u32 pic_cntr;                                                /* the plane's format, before */
+static struct picture pic;                                          /* ... showing this */
 
 /* ---------------------------------------------------------------- WRPLL */
 /* Linux: hsw_ddi_calculate_wrpll and its helpers, as they are */
@@ -752,7 +772,7 @@ static int move_panel(int to);
 static void screens_changed(void);
 static int screen_select(int which);
 static void plane_shown(int p, int on);
-static int adopted;
+static int adopted, lp_keep;            /* lp_keep: the low-power watermarks aren't for what the panel's pipe shows now */
 
 /* ----------------------------------------------------------- the panel */
 /* The pipe whose plane is on (what the firmware lit; vmdos draws there) */
@@ -808,7 +828,7 @@ static void lp_watermarks_off(void)
 }
 static void lp_watermarks_back(void)
 {
-    if (!lp_saved) return;
+    if (!lp_saved || lp_keep) return;
     for (int n = 1; n <= 3; n++) wr(WM_LP(n), saved_lp[n - 1]);
     lp_saved = 0;
 }
@@ -834,6 +854,13 @@ static void hdmi_off(void)
         audio_off(lpipe);
         say("audio off on pipe %c (the firmware's HDMI picture stays)", 'A' + lpipe);
         lit = adopted = 0; lpipe = lport = -1;
+        if (KAPI_HAS(audio_rescan)) K->audio_rescan();
+        return;
+    }
+    if (lpipe >= 0 && lpipe == src_pipe) {                          /* its mode was changed, on the only screen there is */
+        audio_off(lpipe);
+        say("audio off on pipe %c (the only screen: its picture stays)", 'A' + lpipe);
+        lit = 0; lpipe = lport = lpll = -1;
         if (KAPI_HAS(audio_rescan)) K->audio_rescan();
         return;
     }
@@ -884,7 +911,7 @@ static int take_over(int port)
         say("port %c is on: transcoder %c feeds it, %s mode, %ux%u, PIPECONF %08x, plane %08x: taking it over",
             port_name[port], 'A' + t, ((f >> 24) & 7) == 0 ? "HDMI" : ((f >> 24) & 7) == 1 ? "DVI" : "DP",
             (rd(TR(t, HTOTAL)) & 0x1FFF) + 1, (rd(TR(t, VTOTAL)) & 0x1FFF) + 1, rd(PIPECONF(t)), rd(DSPCNTR(t)));
-        if (t == src_pipe) { say("that's the panel's pipe: left alone"); return -1; }
+        if (t == src_pipe && !remode) { say("that's the panel's pipe: left alone"); return -1; }
         audio_off(t);
         wr(DSPCNTR(t), 0); wrp(DSPSURF(t), 0);
         wrp(PIPECONF(t), rd(PIPECONF(t)) & ~PIPECONF_ENABLE);
@@ -909,7 +936,7 @@ static int take_over(int port)
 /* The firmware lit the port itself, in HDMI mode (a laptop with its lid
    closed at boot): its picture is right, only the audio is missing. Keep
    all of it; give the pipe the monitor's ELD and turn its audio on. */
-static int adopt(int port, int t)
+static u32 read_trans(int port, int t, struct mode *mp)              /* the mode transcoder t runs for port: its clock select */
 {
     u32 f = rd(TR(t, DDI_FUNC_CTL));
     struct mode m;
@@ -938,6 +965,13 @@ static int adopt(int port, int t)
     for (u32 i = 0; i < sizeof exact / sizeof exact[0]; i++)
         if (m.clock + 2 >= exact[i] && m.clock <= exact[i] + 2) m.clock = exact[i];
     m.vic = (u8)vic_of(&m);
+    *mp = m;
+    return sel;
+}
+static int adopt(int port, int t)
+{
+    struct mode m;
+    u32 sel = read_trans(port, t, &m);
     say("port %c: the firmware lit it (transcoder %c, HDMI mode, %ux%u@%u, %u kHz, clock select %u): kept as it is",
         port_name[port], 'A' + t, m.hdisp, m.vdisp, refresh(&m), m.clock, sel);
     if (!(sink.hdmi && sink.audio && sink.eld_len)) { say("the monitor has no audio (or isn't HDMI): nothing to add"); return -1; }
@@ -970,14 +1004,22 @@ static int ports_to_try(int *list)
     return n;
 }
 
+static u32 port_limit(int port)                                     /* kHz */
+{
+    u32 limit = 300000;
+    if (cdclk < limit) limit = cdclk;
+    if (vports[port].max_tmds && (u32)vports[port].max_tmds < limit) limit = (u32)vports[port].max_tmds;
+    return limit;
+}
 static int hdmi_on(void)
 {
     if (lit) hdmi_off();
     if (power_well_on()) return -1;
 
-    src_pipe = find_source();
+    int seen = find_source();
+    if (seen >= 0 || !remode) src_pipe = seen;                      /* (remode, after a mode that failed: none is on) */
     if (src_pipe < 0) { say("no plane is on: nothing to show (is this a UEFI boot with the panel lit?)"); return -1; }
-    u32 scntr = rd(DSPCNTR(src_pipe));
+    u32 scntr = remode ? pic_cntr : rd(DSPCNTR(src_pipe));
     int fmt = (int)DSP_FORMAT(scntr);
     int cpp = fmt == 2 ? 1 : (fmt == 5 || fmt == 3 || fmt == 4) ? 2 : fmt == 0xC ? 8 : 4;
     say("the panel: pipe %c, %ux%u, plane format %x (%d bytes a pixel), surface %08x stride %u",
@@ -992,6 +1034,8 @@ static int hdmi_on(void)
         else say("port %c: no monitor answers on DDC pin %d%s", port_name[pt], vports[pt].ddc_pin,
                  rd(DDI_BUF_CTL(pt)) & DDI_BUF_ENABLE ? " (the port is on)" : "");
     }
+    if (port >= 0 || !remode) mon_port = port;
+    if (remode && port < 0) { say("the monitor doesn't answer"); return -1; }
     if (port >= 0 && (rd(DDI_BUF_CTL(port)) & DDI_BUF_ENABLE)) {
         int ft = -1;
         for (int c = 0; c < 3 && ft < 0; c++) {
@@ -999,7 +1043,7 @@ static int hdmi_on(void)
             if ((f & DDI_FUNC_ENABLE) && (int)((f >> 28) & 7) == port) ft = c;
         }
         u32 f = ft >= 0 ? rd(TR(ft, DDI_FUNC_CTL)) : 0;
-        if (ft >= 0 && ((f >> 24) & 7) == 0 && (rd(PIPECONF(ft)) & PIPECONF_ENABLE) && !want_dvi && !want_w)
+        if (ft >= 0 && ((f >> 24) & 7) == 0 && (rd(PIPECONF(ft)) & PIPECONF_ENABLE) && !want_dvi && !want_w && !remode)
             return adopt(port, ft);                                 /* HDMI already: add the sound */
         if (take_over(port)) return -1;
     }
@@ -1008,8 +1052,9 @@ static int hdmi_on(void)
        picture past about 1.5x (GPU scaling), pipe A doesn't at 2x. So the
        HDMI screen gets pipe A, and the panel, whose stretches stay small,
        moves to pipe B (eDP through pipe B: TRANS_DDI_EDP_INPUT_B_ONOFF). */
-    if (pipe_swap && src_pipe == 0 && !pipe_busy(1)) move_panel(1);
-    int p = -1;
+    if (pipe_swap && src_pipe == 0 && !pipe_busy(1) && !remode) move_panel(1);
+    int p = remode ? src_pipe : -1;
+    if (remode) { src_w = full_w = pic.w; src_h = full_h = pic.h; }
     for (int c = 0; c <= 2 && p < 0; c++) if (c != src_pipe && !pipe_busy(c)) p = c;
     if (p < 0) { say("pipes B and C are both in use"); return -1; }
 
@@ -1021,9 +1066,7 @@ static int hdmi_on(void)
         say("its preferred mode: %ux%u@%u (%u kHz)%s", sink.pref.hdisp, sink.pref.vdisp, refresh(&sink.pref),
             sink.pref.clock, sink.pref.interlace ? " interlaced" : "");
 
-    u32 limit = 300000;
-    if (cdclk < limit) limit = cdclk;
-    if (vports[port].max_tmds && (u32)vports[port].max_tmds < limit) limit = (u32)vports[port].max_tmds;
+    u32 limit = port_limit(port);
     struct mode m;
     if (pick_mode(limit, &m)) { say("no mode within %u kHz", limit); return -1; }
     int hdmi = sink.hdmi && !want_dvi;
@@ -1106,9 +1149,12 @@ static int hdmi_on(void)
     /* the plane: the panel's surface, no pipe gamma or CSC (pipe B's are unset) */
     wr(CURCNTR(p), 0);
     wr(DSPCNTR(p), scntr & ~(DSP_GAMMA_ENABLE | DSP_PIPE_CSC_ENABLE));
-    wr(DSPSTRIDE(p), rd(DSPSTRIDE(src_pipe)));
-    wr(DSPOFFSET(p), rd(DSPOFFSET(src_pipe)));
-    wrp(DSPSURF(p), rd(DSPSURF(src_pipe)));
+    if (remode) { wr(DSPSTRIDE(p), pic.pitch); wr(DSPOFFSET(p), 0); wrp(DSPSURF(p), pic.surf); }
+    else {
+        wr(DSPSTRIDE(p), rd(DSPSTRIDE(src_pipe)));
+        wr(DSPOFFSET(p), rd(DSPOFFSET(src_pipe)));
+        wrp(DSPSURF(p), rd(DSPSURF(src_pipe)));
+    }
     cur = m;
     if (sc_on) scale_set();                                         /* GPU scaling on: this pipe too */
     if (show_sel) screen_select(show_sel);                          /* the screen picked stays picked */
@@ -1312,10 +1358,12 @@ static void scale_off(void)
     if (sc_on) say("GPU scaling off");
     sc_on = 0;
 }
+static volatile int busy;               /* the resolution being changed: show() does nothing new meanwhile */
 static int scaler_show(u32 sx, u32 sy, u32 sw, u32 sh, u32 dx, u32 dy, u32 dw, u32 dh)
 {
     if (src_pipe < 0 && (src_pipe = find_source()) < 0) return -1;
     if (sx == dx && sy == dy && sw == dw && sh == dh) { if (sc_on) scale_off(); return 0; }   /* back to normal */
+    if (busy) return -1;                                            /* (asked again when it's done) */
     if (!full_w || sw < 64 || sh < 64 || sw > full_w || sh > full_h || dw < sw || dh < sh ||
         dx + dw > full_w || dy + dh > full_h) return -1;            /* stretching up, inside the screen */
     u32 a[8] = { sx, sy, sw, sh, dx, dy, dw, dh };
@@ -1350,6 +1398,160 @@ static void screens_changed(void)                                   /* the HDMI 
 }
 
 static const struct vmd_scaler scaler = { "hswhdmi (Haswell panel fitter)", scaler_show };
+
+/* ------------------------------------------------- the resolution */
+/* The monitor on the HDMI port in another of its modes, and vmdos drawing at
+   that size. Where the panel is the screen and HDMI its mirror, the panel's
+   pipe shows the new framebuffer through its fitter (a panel has one mode)
+   and the HDMI port is lit again; where the firmware lit the monitor itself
+   (a desktop, the lid closed) its port is shut and lit again on its pipe. */
+static int conf_edp(void)                                           /* the screen is the panel (its pipe on, or off with the lid closed) */
+{
+    u32 e = rd(DDI_FUNC_CTL_EDP), in = DDI_FUNC_EDP_INPUT(e);
+    return src_pipe >= 0 && (e & DDI_FUNC_ENABLE) && (in == 5 ? 1 : in == 6 ? 2 : 0) == src_pipe;
+}
+static void panel_mode(u32 *w, u32 *h, struct mode *m)              /* the panel's own size; its line and, about, its clock */
+{
+    u32 a = conf_edp() ? 0x6F000 - HTOTAL : TR((u32)src_pipe, 0), ht = rd(HTOTAL + a), vt = rd(VTOTAL + a);
+    *w = (ht & 0x1FFF) + 1; *h = (vt & 0x1FFF) + 1;
+    memset(m, 0, sizeof *m);
+    m->hdisp = (u16)*w; m->vdisp = (u16)*h; m->htot = (u16)(((ht >> 16) & 0x1FFF) + 1); m->vtot = (u16)(((vt >> 16) & 0x1FFF) + 1);
+    m->clock = (u32)m->htot * m->vtot / 1000 * 60;
+    if (!m->clock) m->clock = 1;
+}
+static void fit_in(u32 w, u32 h, u32 W, u32 H, u32 *bw, u32 *bh)     /* w x h, its shape kept, in W x H */
+{
+    *bw = W; *bh = H;
+    if (W * h > H * w) *bw = (w * H + h / 2) / h & ~1u; else if (W * h < H * w) *bh = (h * W + w / 2) / w & ~1u;
+}
+static u32 panel_rate(u32 w, u32 h)                                 /* the pixels a second its pipe takes in for w x h, kHz */
+{
+    u32 W, H, bw, bh; struct mode pm;
+    panel_mode(&W, &H, &pm);
+    fit_in(w, h, W, H, &bw, &bh);
+    return w * h > bw * bh ? (u32)((u64)pm.clock * (w * h) / (bw * bh)) : pm.clock;
+}
+static int mode_ok(const struct mode *m)
+{
+    if (mon_port < 0 || m->clock < 25000 || m->clock > port_limit(mon_port) || m->hdisp > 4096) return 0;
+    return !conf_edp() || (m->hdisp <= 2048 && panel_rate(m->hdisp, m->vdisp) <= cdclk);      /* the smaller fitters' widest */
+}
+/* vmdos's screen is this GPU's: home, where its firmware framebuffer is */
+static int screen_ours(struct vmd_screen *s)
+{
+    if (!KAPI_HAS(video_screen) || K->video_screen(s, 0) || s->bpp != 32) return 0;
+    if (on_big(s) || (home.w && s->phys == home.phys)) return 1;
+    u32 lo = K->pci_read(&gpu, 0x18), p = (u32)src_pipe;
+    u64 ap = lo & ~0xFu;
+    if ((lo & 6) == 4) ap |= (u64)K->pci_read(&gpu, 0x1C) << 32;
+    if (src_pipe < 0 || !ap || s->phys < ap || s->phys - ap != rd(DSPSURF(p)) || (rd(DSPCNTR(p)) & DSP_TILED) || rd(DSPSTRIDE(p)) != s->pitch) return 0;
+    home.phys = s->phys; home.w = s->w; home.h = s->h; home.pitch = s->pitch; home.surf = rd(DSPSURF(p));
+    return 1;
+}
+static int dark;                                                    /* a mode change failed and so did the way back: still the monitor's pipe */
+static int res_list(void)
+{
+    struct vmd_screen s;
+    if (src_pipe < 0 || mon_port < 0 || !screen_ours(&s)) return 0;
+    if (!conf_edp() && !dark) {                                     /* the monitor must be the screen, on this port */
+        u32 f = rd(TR(src_pipe, DDI_FUNC_CTL));
+        if (!(f & DDI_FUNC_ENABLE) || (int)((f >> 28) & 7) != mon_port) return 0;
+    }
+    if (!sink.edid_ok) read_edid(vports[mon_port].ddc_pin);         /* it didn't answer the last time */
+    modes_of_sink();
+    return n_modes;
+}
+static int mode_now(struct mode *m)                                 /* what the monitor runs at */
+{
+    if (lit) { *m = cur; return 0; }
+    if (conf_edp()) return -1;
+    read_trans(mon_port, src_pipe, m);
+    return 0;
+}
+static void panel_shows(const struct picture *q)
+{
+    int p = src_pipe;
+    u32 W, H, bw, bh, conf = PIPECONF_EDP, e = rd(DDI_FUNC_CTL_EDP); struct mode pm;
+    panel_mode(&W, &H, &pm);
+    fit_in(q->w, q->h, W, H, &bw, &bh);
+    lp_watermarks_off();
+    lp_keep = 1;
+    if (p == 0 && (rd(IPS_CTL) & IPS_ENABLE)) { wrp(IPS_CTL, 0); mdelay(20); }
+    int was = !!(rd(conf) & PIPECONF_ENABLE);
+    pipe_run(conf, 0);
+    if (p == 0 && DDI_FUNC_EDP_INPUT(e) == 0) wrp(DDI_FUNC_CTL_EDP, (e & ~(7u << 12)) | (4u << 12));   /* its fitter's path */
+    wr(TR(p, PIPESRC), (q->w - 1) << 16 | (q->h - 1));
+    if (q->w == W && q->h == H) { wr(PF_CTL(p), 0); wr(PF_WIN_POS(p), 0); wrp(PF_WIN_SZ(p), 0); }
+    else {
+        wr(PF_CTL(p), PF_ENABLE | PF_FILTER_MED_3x3 | PF_PIPE_SEL(p));
+        wr(PF_WIN_POS(p), (W - bw) / 2 << 16 | (H - bh) / 2); wrp(PF_WIN_SZ(p), bw << 16 | bh);
+    }
+    watermarks(p, &pm, panel_rate(q->w, q->h), 4);
+    wr(DSPSTRIDE(p), q->pitch); wr(DSPOFFSET(p), 0); wrp(DSPSURF(p), q->surf);
+    if (was) pipe_run(conf, 1);
+    full_w = src_w = q->w; full_h = src_h = q->h;
+    say("the panel: %ux%u shown at %ux%u of %ux%u", q->w, q->h, bw, bh, W, H);
+}
+static int res_try(const struct mode *m, const struct picture *q)
+{
+    pic = *q;
+    exact = m;
+    remode = !conf_edp();
+    if (!remode) { hdmi_off(); panel_shows(q); }
+    int e = hdmi_on();
+    if (remode) dark = !(rd(DDI_BUF_CTL(mon_port)) & DDI_BUF_ENABLE);
+    exact = 0; remode = 0;
+    return e;
+}
+static int res_set(int w, int h, int hz)
+{
+    struct vmd_screen was, to;
+    struct picture q, old;
+    struct mode m, om;
+    if (!res_list()) { say("the resolution can't be changed here"); return -1; }
+    const struct mode *f = mode_find((u32)w, (u32)h, (u32)hz);
+    if (!f) { say("%dx%d@%d isn't one of the monitor's modes", w, h, hz); return -1; }
+    m = *f;
+    int had = !dark && !mode_now(&om);
+    if (rd(DSPCNTR(src_pipe)) & DSP_ENABLE) pic_cntr = rd(DSPCNTR(src_pipe));      /* (off: a change failed before; as it was then) */
+    K->video_screen(&was, 0);
+    if (picture_for(m.hdisp, m.vdisp, &q)) return -1;
+    old = home; old.w = was.w; old.h = was.h;
+    if (on_big(&was)) { old.phys = was.phys; old.pitch = was.pitch; old.surf = BIG_GTT; }
+    busy = 1;
+    if (KAPI_HAS(video_scaler)) K->video_scaler(&scaler);           /* the picture unscaled first */
+    if (sc_on) scale_off();
+    to = was;
+    to.phys = q.phys; to.w = q.w; to.h = q.h; to.pitch = q.pitch;
+    int e = K->video_screen(0, &to);
+    if (e) say("vmdos can't draw at %ux%u", q.w, q.h);
+    else if ((e = res_try(&m, &q)) != 0) {
+        say("%ux%u@%u didn't come up: back to what it was", m.hdisp, m.vdisp, refresh(&m));
+        K->video_screen(0, &was);
+        if (had) res_try(&om, &old);
+        else if (conf_edp()) panel_shows(&old);
+    }
+    busy = 0;
+    if (KAPI_HAS(video_scaler)) K->video_scaler(&scaler);           /* vmdos lays its picture out again */
+    screens_changed();
+    if (!e) say("the resolution: %ux%u@%u", m.hdisp, m.vdisp, refresh(&m));
+    return e ? -1 : 0;
+}
+static int res_modes(struct vmd_mode *v, int max)
+{
+    struct vmd_screen s;
+    struct mode now;
+    int n = res_list(), have = n && !mode_now(&now);
+    if (n && K->video_screen(&s, 0)) return 0;
+    for (int i = 0; i < n && i < max; i++) {
+        const struct mode *m = &modes[i];
+        v[i].w = m->hdisp; v[i].h = m->vdisp; v[i].hz = (u16)refresh(m);
+        v[i].flags = (u16)((have && now.hdisp == m->hdisp && now.vdisp == m->vdisp && refresh(&now) == refresh(m) && s.w == m->hdisp && s.h == m->vdisp ? 1 : 0) |
+                           (sink.have_pref && m->hdisp == sink.pref.hdisp && m->vdisp == sink.pref.vdisp && refresh(m) == refresh(&sink.pref) ? 2 : 0));
+    }
+    return n < max ? n : max;
+}
+static const struct vmd_modes moder = { "hswhdmi", res_modes, res_set };
 
 /* ------------------------------------------------- HD Audio quirks */
 /* Haswell's HDMI audio, on vmdos's HD Audio code (vmd_kapi.hda_quirk):
@@ -1452,6 +1654,20 @@ static int control(int op, void *vbuf, unsigned len)
         snprintf(buf, len, "hswhdmi: HDMI off");
         return 0;
     }
+    if (!strncmp(cmd, "res", 3)) {                                  /* "res": the modes; "res 1280x720[@60]" */
+        char *a = cmd + 3, *e;
+        while (*a == ' ' || *a == '=') a++;
+        if (*a) {
+            int w = (int)strtoul(a, &e, 10), h = *e == 'x' ? (int)strtoul(e + 1, &e, 10) : 0, hz = *e == '@' ? (int)strtoul(e + 1, &e, 10) : 0;
+            int r = res_set(w, h, hz);
+            snprintf(buf, len, "hswhdmi: %s (VMMOD hswhdmi shows the steps)", r ? "the resolution isn't changed" : "the resolution is changed");
+            return r ? 1 : 0;
+        }
+        struct vmd_mode v[MAXMODES];
+        int k = res_modes(v, MAXMODES), n = snprintf(buf, len, "hswhdmi: %s", k ? "the monitor's modes (* now):" : "no monitor whose resolution it can change");
+        for (int i = 0; i < k && n < (int)len; i++) n += snprintf(buf + n, len - n, "%s%s%ux%u@%u", i % 5 ? "  " : "\r\n  ", v[i].flags & 1 ? "*" : "", v[i].w, v[i].h, v[i].hz);
+        return 0;
+    }
     if (!strncmp(cmd, "regs", 4)) {
         int p = lpipe < 0 ? 1 : lpipe, port = lport < 0 ? 1 : lport;
         snprintf(buf, len,
@@ -1502,6 +1718,7 @@ static int hsw_init(const struct vmd_kapi *k)
     if (hdmi_on()) say("not lit now; VMMOD hswhdmi on [port=b|c|d] [mode=WxH[@Hz]] [dvi] [noaudio] tries again");
     if (src_pipe < 0) src_pipe = find_source();
     if (KAPI_HAS(video_scaler) && src_pipe >= 0) K->video_scaler(&scaler);   /* scale=gpu: the panel fitter scales */
+    if (KAPI_HAS(video_modes)) K->video_modes(&moder);
     screens_changed();
     return 0;                                                       /* loaded either way: it can try again */
 }
