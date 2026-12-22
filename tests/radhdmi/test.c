@@ -25,7 +25,7 @@ static uint32_t k_pci_read(const struct vmd_pci *d, int off)
 {
     if (d->bus == 1 && !d->dev && d->fn == 0) return off == 0 ? 0x250310DE : off == 8 ? 0x030000A1 : 0;
     if (d->bus != 8 || d->dev || d->fn > 1) return 0xFFFFFFFF;
-    if (d->fn == 0) return off == 0 ? gpu_id : off == 8 ? 0x030000C8 : off == 0x24 ? 0xFCA00000 : 0;
+    if (d->fn == 0) return off == 0 ? gpu_id : off == 8 ? 0x030000C8 : off == 0x24 ? 0xFCA00000 : off == 0x10 ? 0xC : off == 0x14 ? 0x7C : 0;   /* BAR 0 at 7C_00000000h */
     if (no_audio_fn) return 0xFFFFFFFF;
     return off == 0 ? 0x16371002 : off == 8 ? 0x04030000 : off == 0x10 ? 0xFCA88000 : 0;
 }
@@ -39,8 +39,13 @@ static const struct vmd_hda_quirk *quirk_got;
 static int k_quirk(const struct vmd_hda_quirk *q) { quirk_got = q; return 0; }
 static int k_rescan(void) { rescans++; return 3; }
 static volatile uint32_t tk;
+static const struct vmd_scaler *sc;
+static int k_scaler(const struct vmd_scaler *s) { sc = s; return 0; }
+static const struct vmd_screen nv_screen = { 0x4000000000ull, 2560, 1440, 10240, 32, 16, 8, 0 };
+static struct vmd_screen scr;
+static int k_screen(struct vmd_screen *now, const struct vmd_screen *to) { if (now) *now = scr; if (to) scr = *to; return 0; }
 static struct vmd_kapi kapi = { sizeof(struct vmd_kapi), VMD_ABI, k_log, k_logv, 0, 0, k_udelay, &tk,
-    k_pci_read, k_pci_write, k_map_bar, k_pci_d0, 0, 0, 0, 0, 0, k_set_control, k_quirk, k_rescan, 0 };
+    k_pci_read, k_pci_write, k_map_bar, k_pci_d0, 0, 0, 0, 0, 0, k_set_control, k_quirk, k_rescan, k_scaler, k_screen };
 const struct vmd_kapi *K;
 int vmdlib_init(const struct vmd_kapi *k, uint32_t h) { (void)h; K = k; return 0; }
 void vmdlib_exit(void) {}
@@ -107,6 +112,10 @@ static uint32_t ep[8][0x60];            /* the endpoints' registers */
 static uint32_t vidx[2];
 static uint32_t gsp[2][9];              /* generic packet 0 as written */
 static int refuse_be;
+static const struct pref *Y;
+static uint32_t shown[2][16], planes_wr;    /* what each pipe shows: latched at its timing's unlock */
+static int starves, locked[2];
+static void latch(int o);
 
 static int ddc_of(uint32_t r, int *w) { uint32_t s = X->ddc2 - X->ddc1; if (r < X->ddc1 || r >= X->ddc1 + 6 * s) return -1; *w = (r - X->ddc1) % s / 4; return (r - X->ddc1) / s; }
 static int ours(int p, uint32_t pins) { uint32_t m = R(X->ddc1 + p * 16); return (m & pins) == pins && !(m & 0x10000); }
@@ -149,6 +158,13 @@ void test_wr(uint32_t r, uint32_t v)
         if (!vp && r >= X->d[i].gdata && r < X->d[i].gdata + 36 && !(R(X->d[i].gidx) >> 28)) gsp[i][(r - X->d[i].gdata) / 4] = v;
         /* the formatter takes nothing with its clock off */
         if ((r == X->d[i].src || r == X->d[i].pkt || r == X->d[i].pkt2 || r == X->d[i].gdata) && !(R(X->d[i].afmt) & 1)) { CHECK(0, "AFMT write without its clock"); return; }
+    }
+    if (Y) for (int o = 0; o < 2; o++) {
+        uint32_t lk = Y->lock0 + (uint32_t)o * (Y->lock1 - Y->lock0);
+        if (r == lk) { locked[o] = v & 1; R(r) = v & 1 ? 0x101 : 0; if (!(v & 1)) latch(o); return; }
+        if (r == Y->ic0 + (uint32_t)o * (Y->ic1 - Y->ic0)) { uint32_t was = R(r); R(r) = (v & ~0x400u) | ((v & 0x1000) ? 0 : was & 0x400) | (starves && !(v & 0x1000) && (R(Y->mode + (uint32_t)(1 - o) * (Y->mode1 - Y->mode)) & 7) ? 0x400 : 0); return; }
+        uint32_t sh = (uint32_t)o * (Y->scfg1 - Y->scfg), sd = (uint32_t)o * (Y->mode1 - Y->mode);
+        if ((r >= Y->scfg + sh && r <= Y->ret + sh) || (r >= Y->mode + sd && r <= Y->lb + sd)) { planes_wr++; CHECK(locked[0] || locked[1], "pipe register %x written unlocked", r); }
     }
     R(r) = v;
     if ((p = ddc_of(r, &w)) >= 0) {
@@ -207,6 +223,9 @@ static void card(const char *dcn, uint16_t dev)
 {
     X = 0;
     for (unsigned i = 0; i < sizeof refs / sizeof refs[0]; i++) if (!strcmp(refs[i].dcn, dcn)) X = &refs[i];
+    Y = 0;
+    for (unsigned i = 0; i < sizeof prefs / sizeof prefs[0]; i++) if (!strcmp(prefs[i].dcn, dcn)) Y = &prefs[i];
+    scr = nv_screen; sc = 0; moved = sc_on = nsc = npipes = 0;
     memset(reg, 0, sizeof reg); memset(mon, 0, sizeof mon); memset(ep, 0, sizeof ep); memset(gsp, 0, sizeof gsp); memset(frame_us, 0, sizeof frame_us);
     for (int e = 0; e < 8; e++) ep[e][0x56] = e < 4 ? 0x185600F0 : 0x585600F0;
     gpu_id = (uint32_t)dev << 16 | 0x1002;
@@ -214,6 +233,42 @@ static void card(const char *dcn, uint16_t dev)
     for (int p = 0; p < 6; p++) R(X->ddc1 + p * 16) = 0x10000;                  /* pads left on AUX */
     want_port = -1; want_force = 0; nlinks = 0; C = 0; ctl_fn = 0; quirk_got = 0; rescans = 0; nw = 0;
 }
+/* the firmware's picture on OTG o: a crossed path (OPP, mixer 1-o, HUBP 1-o), so that nothing works by equal numbers */
+static uint64_t mc_base;
+static void plane(int o, uint32_t w, uint32_t h, uint32_t pitch, uint64_t off)
+{
+    uint32_t i = 1u - (uint32_t)o, sh = i * (Y->scfg1 - Y->scfg), sd = i * (Y->mode1 - Y->mode), so = (uint32_t)o * (Y->ic1 - Y->ic0);
+    int newer = X->dcn[0] == '3' && X->dcn[2] != '0';
+    R(Y->src0 + so) = i << (newer ? 16 : 8);
+    R((i ? Y->mux1 : Y->mux0)) = (uint32_t)o;
+    R((o ? Y->top1 : Y->top0)) = i; R((o ? Y->top1 : Y->top0) + 4) = 15;
+    mc_base = 0xF400000000ull;
+    R(Y->fbbase) = 0xF400; R(Y->fbtop) = 0xF41F;
+    R(Y->scfg + sh) = 8; R(Y->pitch + sh) = pitch - 1; R(Y->ret + sh) = 0xE40000;
+    R(Y->addr + sh) = (uint32_t)(mc_base + off); R(Y->addrhi + sh) = (uint32_t)((mc_base + off) >> 32);
+    R(Y->vpd + sh) = R(Y->svpd + sh) = h << 16 | w;
+    R(Y->rd + sd) = R(Y->mpcs + sd) = 1080u << 16 | 1920;
+    R(Y->mode + sd) = w == 1920 ? 0 : 0x1001;
+    planes_wr = 0; locked[0] = locked[1] = 0; starves = 0;
+}
+/* what the scaler reads for screen pixel n: 24-bit fraction, its first of two taps */
+static double src_at(uint32_t ratio, uint32_t init, uint32_t n) { return ((double)init + (double)ratio * n) / (1 << 24) - 1.5; }
+static void latch(int o)
+{
+    uint32_t i = 1u - (uint32_t)o, sh = i * (Y->scfg1 - Y->scfg), sd = i * (Y->mode1 - Y->mode);
+    uint32_t vs = R(Y->vps + sh), vd = R(Y->vpd + sh), a = R(Y->rs + sd), b = R(Y->rd + sd);
+    CHECK((R(Y->locksel0 + (uint32_t)o * (Y->lock1 - Y->lock0)) >> 25 & 7) == (uint32_t)o, "lock select");
+    CHECK(vs == R(Y->svps + sh) && vd == R(Y->svpd + sh), "both eyes the same");
+    CHECK((a & 0xFFFF) + (b & 0xFFFF) <= 1920 && (a >> 16) + (b >> 16) <= 1080 && R(Y->mpcs + sd) == (1080u << 16 | 1920), "recout inside the screen");
+    if ((R(Y->mode + sd) & 7) && R(Y->tap2 + sd)) {
+        uint32_t w = b & 0xFFFF, h = b >> 16;
+        double x0 = src_at(R(Y->hr + sd), R(Y->hi + sd), 0), x1 = src_at(R(Y->hr + sd), R(Y->hi + sd), w - 1), y1 = src_at(R(Y->vr + sd), R(Y->vi + sd), h - 1);
+        CHECK(x0 >= 0 && x0 <= .5 && x1 > (vd & 0xFFFF) - 1.0 && x1 < (vd & 0xFFFF) && y1 > (vd >> 16) - 1.0 && y1 < (vd >> 16), "the scaler's span %f..%f, ..%f of %ux%u", x0, x1, y1, vd & 0xFFFF, vd >> 16);
+        CHECK(R(Y->hrc + sd) == R(Y->hr + sd) && R(Y->vib + sd) == R(Y->vi + sd) + R(Y->vr + sd) && R(Y->vibc + sd) == R(Y->vib + sd) && R(Y->taps + sd) == 0x1111 && !R(Y->autocal + sd) && !R(Y->ctl2 + sd), "scaler set-up");
+    }
+    shown[o][0] = vs; shown[o][1] = vd; shown[o][2] = a; shown[o][3] = b; shown[o][4] = R(Y->mode + sd) & 7;
+}
+static void snap(uint32_t *d, int o) { uint32_t i = 1u - (uint32_t)o, sh = i * (Y->scfg1 - Y->scfg), sd = i * (Y->mode1 - Y->mode); memcpy(d, &R(Y->scfg + sh), 0x230); memcpy(d + 0x8C, &R(Y->mode + sd), 0x6C); }
 static int set(const char *s) { static char b[2048]; strcpy(b, s); int r = ctl_fn(VMD_CTL_SET, b, sizeof b); printf("--- %s: %s\n", s, b); return r; }
 static int wrote(uint32_t lo, uint32_t hi) { int n = 0; for (int i = 0; i < nw; i++) n += wlog[i] >= lo && wlog[i] < hi; return n; }
 static void check_avi(int i, int vic)
@@ -231,6 +286,7 @@ static uint32_t k_verb(int nid, uint32_t v, uint32_t p) { if (nverb < 8) { verbs
 int main(void)
 {
     char buf[2048];
+    setvbuf(stdout, 0, _IOLBF, 0);
     /* ---- every display version, an HDMI TV in DVI mode on DIG B, OTG 1 */
     static const struct { const char *dcn; uint16_t dev; } v[] = {
         { "2.1.0", 0x1638 }, { "1.0", 0x15DD }, { "2.0.0", 0x731F }, { "3.0.0", 0x73BF }, { "3.0.0", 0x73DF }, { "3.0.1", 0x163F }, { "3.0.2", 0x73FF },
@@ -307,6 +363,42 @@ int main(void)
     CHECK(vmd_module.init(&kapi) == 0 && !links[0].on && !(ep[1][0x54] >> 31) && !rescans, "refused: undone");
     /* ---- not one it knows (an RX 580) */
     card("2.1.0", 0x67DF); CHECK(vmd_module.init(&kapi) == VMD_ERR_NODEV && !nw, "Polaris: refused, nothing written");
+
+    /* ---- the screen taken over from the NVIDIA card, and scaled; every version */
+    for (unsigned i = 0; i < sizeof v / sizeof v[0]; i++) {
+        static uint32_t was[2][256], is[256];
+        card(v[i].dcn, v[i].dev);
+        monitor(1, "TEST TV", 2, 1, 1); light(1, 1, 1, 2, 1); plane(1, 1920, 1080, 1920, 0x100000);
+        CHECK(vmd_module.init(&kapi) == 0 && sc && !planes_wr, "a scaler, the picture not touched");
+        snap(was[1], 1);
+        CHECK(sc->show(0, 0, 640, 400, 240, 0, 1440, 1080) != 0 && !planes_wr, "vmdos is on the NVIDIA card: not ours to scale");
+        CHECK(set("SCREEN") == 0 && scr.phys == 0x7C00100000ull && scr.w == 1920 && scr.h == 1080 && scr.pitch == 7680 && scr.bpp == 32 && scr.rpos == 16 && !scr.bpos && !planes_wr, "taken: %llx %ux%u", (unsigned long long)scr.phys, scr.w, scr.h);
+        CHECK(set("screen") == 0 && scr.phys == 0x7C00100000ull, "again: there already");
+        CHECK(sc->show(0, 0, 640, 400, 240, 0, 1440, 1080) == 0 && shown[1][0] == 0 && shown[1][1] == (400u << 16 | 640) && shown[1][2] == 240 && shown[1][3] == (1080u << 16 | 1440) && shown[1][4] == 1, "scaled %x %x %x", shown[1][1], shown[1][2], shown[1][3]);
+        if (!i) set("PLANES");
+        CHECK(sc->show(0, 0, 720, 400, 240, 0, 1440, 1080) == 0 && shown[1][1] == (400u << 16 | 720), "another mode");
+        CHECK(sc->show(0, 0, 1920, 1080, 0, 0, 1920, 1080) == 0, "off"); snap(is, 1);
+        CHECK(!memcmp(is, was[1], sizeof is), "every register as it was");
+        starves = 1;
+        CHECK(sc->show(0, 0, 640, 480, 240, 0, 1440, 1080) != 0 && !sc_on, "it runs dry: refused"); snap(is, 1);
+        CHECK(!memcmp(is, was[1], sizeof is), "and undone");
+        starves = 0; frame_us[1] = 0; CHECK(sc->show(0, 0, 640, 480, 240, 0, 1440, 1080) != 0, "the timing stands: refused");
+        CHECK(set("screen off") == 0 && scr.phys == nv_screen.phys && scr.w == 2560, "back on the NVIDIA card");
+    }
+    /* ---- booted on the Radeon, two monitors with the same picture; the firmware scaling 1280x720 up */
+    card("2.1.0", 0x1638); light(0, 0, 0, 3, 0); light(1, 1, 1, 0, 1); plane(0, 1280, 720, 1280, 0); plane(1, 1280, 720, 1280, 0);
+    scr = (struct vmd_screen){ 0x7C00000000ull, 1280, 720, 5120, 32, 16, 8, 0 };
+    vmd_module.init(&kapi);
+    CHECK(set("screen") == 0 && !moved, "there already");
+    CHECK(sc->show(0, 0, 640, 400, 160, 0, 960, 720) == 0 && shown[0][2] == 240 && shown[0][3] == (1080u << 16 | 1440) && shown[1][3] == shown[0][3], "both, through the firmware's scaling: %x %x", shown[0][2], shown[0][3]);
+    /* ---- surfaces it can't use: tiled, 10 bits a color, out of the CPU's reach; nothing lit */
+    for (int k = 0; k < 4; k++) {
+        card("2.1.0", 0x1638); if (k < 3) { light(1, 1, 1, 2, 1); plane(1, 1920, 1080, 1920, k == 2 ? 0x10000000 : 0); }
+        if (k == 0) R(Y->tiling) = 9;
+        if (k == 1) R(Y->scfg) = 10;
+        vmd_module.init(&kapi);
+        CHECK(set("screen") != 0 && scr.phys == nv_screen.phys, "refused (%d)", k);
+    }
 
     printf(fails ? "%d FAILED\n" : "all passed\n", fails);
     return fails != 0;

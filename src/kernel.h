@@ -170,6 +170,7 @@ int has_cpuid(void);                          /* cpu.c: 0 on a 386 or an early 4
 u32 wc_flags(void);                           /* cpu.c: PTE bits for write-combining (PWT with the PAT), else PCD */
 int io_allowed(u16 port);                     /* cpu.c: a port io_allow gave to the guest (video=vbe: the card's) */
 void map_fb(u32 phys, u32 len);               /* write-combining (PAT) when the CPU has it */
+void *map_fb64(u64 phys, u32 len);           /* a framebuffer at any address, write-combining; NULL if it can't be mapped */
 void *map_mmio64(u64 phys, u32 len);          /* any address; NULL if it can't be mapped */
 void usb_start(const char *cmdline);
 void hw_reset(void) __attribute__((noreturn));   /* cpu.c: reset now, nothing flushed */

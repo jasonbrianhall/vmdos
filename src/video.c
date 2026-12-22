@@ -593,18 +593,43 @@ static int unscaled = -1;                       /* scale=none / Ctrl+Shift+F8: t
 /* scale=gpu / Ctrl+Shift+F8 (with a video driver module's scaler): the
    picture drawn at the VGA's own size in the framebuffer's corner, and
    the card stretches it to the box the CPU would have drawn (s_*). */
-static const struct vmd_scaler *gpu_scaler;
+static const struct vmd_scaler *gpu_scaler;     /* the one in use, else the newest */
+static const struct vmd_scaler *scalers[4];     /* a driver module each: more than one card */
+static int n_scalers;
 static int gpu_opt = -1, gpu_now;
 static volatile int logov_on;                   /* (the log overlay, below) */
 static u32 s_x, s_y, s_w, s_h;                  /* the picture's box on the screen (g_* unless the card scales) */
+static void gpu_unscale(void)                   /* back to the CPU's picture */
+{
+    if (gpu_scaler) gpu_scaler->show(0, 0, fb_w, fb_h, 0, 0, fb_w, fb_h);
+}
+/* The card stretches the corner to the box: the scaler in use, else each
+   (only the one whose card has the screen takes it). 1: done */
+static int gpu_scale(u32 w, u32 h, u32 x, u32 y, u32 dw, u32 dh, int in_use)
+{
+    if (in_use) return !gpu_scaler->show(0, 0, w, h, x, y, dw, dh);
+    for (int i = n_scalers - 1; i >= 0; i--)
+        if (!scalers[i]->show(0, 0, w, h, x, y, dw, dh)) { gpu_scaler = scalers[i]; return 1; }
+    return 0;
+}
 int video_scaler(const struct vmd_scaler *sc)
 {
-    if (!sc && gpu_scaler && gpu_now) gpu_scaler->show(0, 0, fb_w, fb_h, 0, 0, fb_w, fb_h);
-    gpu_scaler = sc;
+    rlock_take(&video_lock);
+    if (gpu_now) gpu_unscale();
     gpu_now = 0;
+    if (!sc) n_scalers = 0;
+    else {
+        int i = 0;
+        while (i < n_scalers && scalers[i] != sc) i++;
+        if (i == 4) i = 3;
+        scalers[i] = sc;
+        if (i == n_scalers) n_scalers++;
+    }
+    gpu_scaler = sc;
+    last_layout_mode = -1;                       /* the next frame lays out again */
+    rlock_drop(&video_lock);
     kprintf("video: %s scaler %s%s\n", sc ? sc->name : "the", sc ? "available" : "gone",
             sc && gpu_opt > 0 ? ": GPU scaling on" : sc ? " (scale=gpu or Ctrl+Shift+F8 uses it)" : "");
-    last_layout_mode = -1;                       /* the next frame lays out again */
     return 0;
 }
 /* aspect_fill: aspect=fill, or Ctrl+Shift+F8's widescreen step: the whole screen, no bars */
@@ -962,12 +987,12 @@ static void layout(void)
         for (u32 k = 2; k <= 4 && !gpu_now; k++) {
             u32 sw = (ow * k / 2) & ~1u, sh = (oh * k / 2) & ~1u;
             if (sw > fb_w || sh > fb_h || sw > g_w || sh > g_h) break;
-            if ((sw != g_w || sh != g_h) && !gpu_scaler->show(0, 0, sw, sh, g_x, g_y, g_w, g_h)) {
+            if ((sw != g_w || sh != g_h) && gpu_scale(sw, sh, g_x, g_y, g_w, g_h, was_gpu)) {
                 g_x = g_y = 0; g_w = sw; g_h = sh; gpu_now = 1;
             }
         }
     }
-    if (was_gpu && !gpu_now) gpu_scaler->show(0, 0, fb_w, fb_h, 0, 0, fb_w, fb_h);   /* back to the CPU's picture */
+    if (was_gpu && !gpu_now) gpu_unscale();
     u32 xw = vd_on ? vd_w : vbe_on ? vbe_w : text ? 320 : (u32)gfx_w();
     for (u32 x = 0; x < g_w; x++) xmap[x] = (u16)(x * xw / g_w);
     u32 tw = text_pixels_w();
@@ -2991,7 +3016,9 @@ static void take_shot(void)
 {
     shot_req = 0;
     u32 row = (fb_w * 3 + 3) & ~3u, len = 54 + row * fb_h;
-    if (!shot) shot = phys_try_alloc(len);
+    static u32 room;
+    if (shot && room < len) { phys_release(shot, room); shot = 0; }   /* a bigger screen since (video_screen) */
+    if (!shot && (shot = phys_try_alloc(len)) != 0) room = len;
     if (!shot) { video_osd_("Screenshot: no memory"); return; }   /* not video_osd: video_refresh_late has no video_lock, and must not wait for it */
     memset(shot, 0, 54);
     shot[0] = 'B'; shot[1] = 'M';
@@ -3032,6 +3059,46 @@ static void video_shot_api_(struct regs *r)
 }
 
 static void video_refresh_(void);
+/* vmd_kapi.video_screen: a driver module asks which framebuffer vmdos draws
+   on, or moves it to another card's. The old one goes black. */
+int video_screen(struct vmd_screen *now, const struct vmd_screen *to)
+{
+    static struct { u64 phys; u32 len; u8 *lin; } seen[4];   /* moved to before: mapped already */
+    static int nseen;
+    static u64 phys;                             /* 0: still the boot one */
+    if (!fb || text_fallback || vga_native) return -1;
+    if (now) {
+        now->phys = phys ? phys : boot_fb_phys() ? boot_fb_phys() : (u32)(uintptr_t)fb;
+        now->w = fb_w; now->h = fb_h; now->pitch = fb_pitch;
+        now->bpp = (u8)fb_bpp; now->rpos = rpos; now->gpos = gpos; now->bpos = bpos;
+    }
+    if (!to) return 0;
+    if (to->bpp != 32 || to->w < 640 || to->h < 400 || to->w > 8192 || to->h > 8192 || to->pitch < to->w * 4) return -1;
+    struct vmd_screen was;
+    video_screen(&was, 0);
+    if (was.phys == to->phys && was.w == to->w && was.h == to->h && was.pitch == to->pitch) return 0;
+    u32 len = to->pitch * to->h;
+    if (!nseen) { seen[0].phys = was.phys; seen[0].len = was.pitch * was.h; seen[0].lin = fb; nseen = 1; }
+    u8 *lin = 0;
+    for (int i = 0; i < nseen; i++) if (seen[i].phys == to->phys && seen[i].len >= len) lin = seen[i].lin;
+    if (!lin) {
+        if (nseen == 4 || !(lin = map_fb64(to->phys, len))) return -1;
+        seen[nseen].phys = to->phys; seen[nseen].len = len; seen[nseen++].lin = lin;
+    }
+    rlock_take(&video_lock);
+    while (draw_late && smp_active) __asm__ volatile("pause");   /* the helper is drawing on the old one */
+    draw_late = 0;
+    if (gpu_now) gpu_unscale();
+    gpu_now = 0;
+    clear_fb();
+    phys = to->phys;
+    video_framebuffer((u32)(uintptr_t)lin, to->pitch, to->w, to->h, 32, to->rpos, 8, to->gpos, 8, to->bpos, 8);
+    palette_dirty = 1;                           /* the pixel format may differ */
+    last_layout_mode = -1;
+    full_redraw = 1;
+    rlock_drop(&video_lock);
+    return 0;
+}
 void video_refresh(void) { rlock_take(&video_lock); video_refresh_(); rlock_drop(&video_lock); }
 /* The helper CPU, after video_refresh with video_lock let go: the frame's
    drawing (draw_late), a screenshot asked for meanwhile, then the note

@@ -35,6 +35,10 @@
                             stereo sound without an EDID; auto forgets both
    VMMOD nvhdmi off         sound off, the link as the firmware left it
    VMMOD nvhdmi regs        the registers it uses, as they read now
+   VMMOD nvhdmi planes      the heads' viewports and the core channel
+
+   scale=gpu (Ctrl+Shift+F8's "GPU scaling") uses the card's scaler, on
+   GTX 16, RTX 20 and RTX 30 cards.
 
    Registers and sequences: Linux v6 nouveau, nvkm/engine/disp (gf119.c,
    gk104.c, gm200.c, gv100.c, tu102.c, ga102.c), nvkm/subdev/i2c and bios,
@@ -721,6 +725,283 @@ static int hdmi_on(void)
     return 0;
 }
 
+/* --------------------------------------------------------- GPU scaling */
+/* vmdos draws the picture at the VGA's size in the framebuffer's corner;
+   the head shows just that corner (its input viewport) and its output
+   scaler stretches it to the box (its output viewport). On Volta and later
+   those are methods of the display's core channel, which the firmware ran:
+   it is taken over the first time (Linux: tu102_disp_init,
+   gv100_disp_core_init), with its state as it was, then each change is
+   pushed as Linux's headc37d_view does. Nothing is touched before
+   scale=gpu asks. Before Volta: not done, vmdos scales. */
+#define CORE_CTL                0x6104E0            /* 0: allocated, 1: connected, 4: PUT writable */
+#define CORE_STATUS             0x610630            /* 20:16 the state */
+#define  CORE_IDLE              0x0B
+#define CORE_PUSH_HI            0x610B20
+#define CORE_PUSH_LO            0x610B24            /* address >> 8, 1:0 where: 3 coherent RAM */
+#define CORE_PUSH_VALID         0x610B28
+#define CORE_PUSH_LIMIT         0x610B2C
+#define CORE_PUT                0x680000
+#define CORE_GET                0x680004
+#define ASSEMBLY(m)             (0x680000u + (m))   /* a method's value pushed last */
+#define ARMED(m)                (0x688000u + (m))   /* and the one on the screen */
+#define DISP_OWNER              0x6254E8            /* 0: the firmware's claim, 1: it has it */
+#define EVT_CTRL                0x611860            /* 2:0 supervisors waiting */
+#define SUPER_MAIN              0x6107A8
+#define SUPER_HEAD(h)           (0x6107ACu + 4u * (h))
+#define CORE_EXCEPTION          0x611020            /* then the data, the code */
+#define HEAD_VLINE(h)           (0x616330u + 0x800u * (h))
+/* core channel methods; a head's are 400h apart */
+#define M_UPDATE                0x200
+#define M_INTERLOCK             0x218
+#define M_WINDOW_INTERLOCK      0x21C
+#define HM(h, m)                ((m) + 0x400u * (h))
+#define M_SCALER                0x2014              /* 2:0, 6:4: taps, down and across: 1: two */
+#define M_BOUNDS                0x2030              /* 8: may scale up, 14:12 (Turing on): taps */
+#define M_POINT_IN              0x2048
+#define M_SIZE_IN               0x204C
+#define M_SIZE_OUT              0x2058
+#define M_POINT_OUT             0x205C              /* from the middle, signed */
+static const u16 view_m[] = { M_SCALER, M_BOUNDS, M_POINT_IN, M_SIZE_IN, M_SIZE_OUT, M_POINT_OUT };
+#define NVIEW ((int)(sizeof view_m / sizeof view_m[0]))
+/* a head's other state (Linux: gv100_disp_core_mthd_head) */
+static const u16 head_m[] = {
+    0x2000, 0x2004, 0x2008, 0x200C, 0x2014, 0x2018, 0x201C, 0x2020, 0x2028, 0x202C, 0x2030, 0x2038, 0x203C, 0x2048, 0x204C, 0x2050, 0x2054,
+    0x2058, 0x205C, 0x2060, 0x2064, 0x2068, 0x206C, 0x2070, 0x2074, 0x2078, 0x207C, 0x2080, 0x2088, 0x2090, 0x209C, 0x20A0, 0x20A4, 0x20A8,
+    0x20AC, 0x2180, 0x2184, 0x218C, 0x2194, 0x2198, 0x219C, 0x21A0, 0x21A4, 0x2214, 0x2218 };
+
+static u32 *push;                                   /* the channel's buffer: a page */
+static u32 put;                                     /* bytes */
+static int core_ours, core_failed, sc_on;
+static struct { int head; u32 bx, by, bw, bh, w, h, was[NVIEW]; } schead[4];    /* the heads scaled, as they were */
+static int nsc;
+static u32 full_w, full_h;
+
+static u32 core_state(void) { return rd(CORE_STATUS) >> 16 & 0x1F; }
+static int core_idle(u32 us)
+{
+    for (u32 t = 0; t < us; t += 20) { if (core_state() == CORE_IDLE) return 0; udelay(20); }
+    return -1;
+}
+static void method(u32 m, u32 v)
+{
+    push[put / 4] = 1u << 18 | m;
+    push[put / 4 + 1] = v;
+    put += 8;
+}
+/* What was pushed, done by the channel: 0; the display's supervisors (a
+   mode's clocks, normally the driver's job) told to go on: no mode changes */
+static int core_kick(void)
+{
+    if (put > 4096 - 256) {                         /* go round, for the next time */
+        push[put / 4] = 1u << 29;                   /* jump to 0 */
+        put = 0;
+    }
+    __asm__ volatile("lock; addl $0, 0(%%esp)" ::: "memory", "cc");
+    wr(CORE_PUT, put);
+    int supers = 0;
+    for (u32 t = 0; t < 500000; t += 20) {
+        u32 e = rd(EVT_CTRL) & 7;
+        if (e) {
+            wr(EVT_CTRL, e);
+            for (u32 h = 0; h < 8; h++) wr(SUPER_HEAD(h), 0);
+            wr(SUPER_MAIN, 1u << 31);
+            supers++;
+        }
+        u32 x = rd(CORE_EXCEPTION);
+        if (!bad(x) && x >> 31) {
+            say("GPU scaling: the card refuses method %04x = %08x (reason %u, code %x)", (x & 0xFFF) << 2, rd(CORE_EXCEPTION + 4), x >> 12 & 7, rd(CORE_EXCEPTION + 8));
+            wr(CORE_EXCEPTION, 0x90000000u);
+            return -1;
+        }
+        if (!e && rd(CORE_GET) == put && core_state() == CORE_IDLE) {
+            if (supers && !sc_on) say("GPU scaling: %d supervisor steps", supers);
+            return 0;
+        }
+        udelay(20);
+    }
+    say("GPU scaling: the core channel hangs (state %x, GET %x, PUT %x)", core_state(), rd(CORE_GET), put);
+    core_failed = 1;
+    return -1;
+}
+static void update(void) { method(M_INTERLOCK, 0); method(M_WINDOW_INTERLOCK, 0); method(M_UPDATE, 1); }
+
+static int differs(u32 m, int fix)
+{
+    u32 a = rd(ARMED(m));
+    if (bad(a) || rd(ASSEMBLY(m)) == a) return 0;
+    if (fix) method(m, a);
+    return 1;
+}
+/* The channel's next state the same as the one on the screen; how many
+   methods weren't (fix: pushed) */
+static int sync_state(int fix)
+{
+    int n = 0;
+    u32 heads = rd(F->units) & 0xFF;
+    n += differs(0x208, fix);
+    for (u32 s = 0; s < 8; s++) for (u32 m = 0x300; m < 0x310; m += 4) n += differs(m + 0x20 * s, fix);
+    for (u32 w = 0; w < 8; w++) for (u32 m = 0x1000; m < 0x1014; m += 4) n += differs(m + 0x80 * w, fix);
+    for (u32 h = 0; h < 8; h++)
+        for (unsigned i = 0; (heads >> h & 1) && i < sizeof head_m / sizeof head_m[0]; i++) {
+            n += differs(HM(h, head_m[i]), fix);
+            if (fix && put > 4096 - 512 && core_kick()) return -1;
+        }
+    return n;
+}
+
+static int core_take(void)
+{
+    if (core_ours) return 0;
+    if (core_failed) return -1;
+    u32 st = core_state();
+    core_failed = 1;                                /* one try */
+    if (!push && !(push = K->page_alloc(4096))) { say("GPU scaling: no memory"); return -1; }
+    say("GPU scaling: core channel state %x, control %08x, owner %08x", st, rd(CORE_CTL), rd(DISP_OWNER));
+    if (rd(DISP_OWNER) & 2) {                       /* the firmware lets go */
+        mask(DISP_OWNER, 1, 0);
+        for (int i = 0; i < 10000 && (rd(DISP_OWNER) & 2); i++) udelay(100);
+        if (rd(DISP_OWNER) & 2) { say("GPU scaling: the firmware keeps the display"); return -1; }
+    }
+    uint64_t pa = (uint64_t)(size_t)push;
+    wr(EVT_CTRL, rd(EVT_CTRL) & 7);
+    wr(CORE_PUSH_LO, (u32)(pa >> 8) | 3);
+    wr(CORE_PUSH_HI, 0);
+    wr(CORE_PUSH_VALID, 1);
+    wr(CORE_PUSH_LIMIT, 0x40);
+    mask(CORE_CTL, 0x10, 0x10);
+    wr(CORE_PUT, 0);
+    wr(CORE_CTL, 0x13);
+    if (core_idle(2000000)) { say("GPU scaling: the core channel doesn't start (state %x)", core_state()); return -1; }
+    put = rd(CORE_GET) & 0xFFC;                     /* it goes on from here (0) */
+    if (put) wr(CORE_PUT, put);
+    core_failed = 0;
+    int n = sync_state(1);
+    if (n < 0 || (n && core_kick())) { core_failed = 1; return -1; }
+    int left = sync_state(0);
+    u32 heads = rd(F->units) & 0xFF, off = 0;       /* what an update must not change: the outputs, the timings, the windows' heads */
+    for (u32 s = 0; s < 8; s++) if (differs(0x300 + 0x20 * s, 0)) off = 0x300 + 0x20 * s;
+    for (u32 w = 0; w < 8; w++) if (differs(0x1000 + 0x80 * w, 0)) off = 0x1000 + 0x80 * w;
+    for (u32 h = 0; h < 8; h++)
+        for (u32 m = 0x2064; (heads >> h & 1) && m <= 0x2070; m += 4) if (differs(HM(h, m), 0)) off = HM(h, m);
+    if (off) {
+        say("GPU scaling: method %04x is %08x, not %08x as on the screen: left alone", off, rd(ASSEMBLY(off)), rd(ARMED(off)));
+        core_failed = 1;
+        return -1;
+    }
+    say("GPU scaling: core channel taken (%d methods set as they were, %d still differ)", n, left);
+    core_ours = 1;
+    return 0;
+}
+
+static int head_moves(int h)
+{
+    u32 l = rd(HEAD_VLINE(h)) & 0xFFFF;
+    for (int i = 0; i < 2000; i++) { udelay(10); if ((rd(HEAD_VLINE(h)) & 0xFFFF) != l) return 1; }
+    return 0;
+}
+static int view_set(void)
+{
+    update();
+    return core_kick();
+}
+static int armed(int h, u32 m, u32 v)
+{
+    for (int i = 0; i < 2000; i++) { if (rd(ARMED(HM((u32)h, m))) == v) return 1; udelay(100); }
+    return 0;
+}
+static int scale_off(void)
+{
+    int e = 0;
+    for (int i = 0; i < nsc; i++) for (int k = 0; k < NVIEW; k++) method(HM((u32)schead[i].head, view_m[k]), schead[i].was[k]);
+    if (nsc && !core_failed) e = view_set();
+    if (sc_on) say("GPU scaling off");
+    sc_on = nsc = 0;
+    return e;
+}
+
+/* The heads on, showing vmdos's framebuffer: all of it, one to one or
+   through the firmware's own scaling */
+static int find_heads(const struct vmd_screen *now)
+{
+    u32 on = 0;
+    nsc = 0;
+    for (int s = 0; s < 8; s++) { u32 c = rd(SOR_CTL(s)); if (!bad(c)) on |= c & 0xFF; }
+    on &= rd(F->units);
+    for (int h = 0; h < 8 && nsc < 4; h++) {
+        if (!(on >> h & 1)) continue;
+        u32 in = rd(ARMED(HM((u32)h, M_SIZE_IN))), out = rd(ARMED(HM((u32)h, M_SIZE_OUT))), adj = rd(ARMED(HM((u32)h, M_POINT_OUT)));
+        u32 be = rd(HEAD(h, F->h_blanke)), bs = rd(HEAD(h, F->h_blanks));
+        u32 w = (bs & 0x7FFF) - (be & 0x7FFF), hh = (bs >> 16 & 0x7FFF) - (be >> 16 & 0x7FFF);
+        if ((in & 0x7FFF) != now->w || (in >> 16 & 0x7FFF) != now->h) {
+            say("GPU scaling: head %d shows %ux%u, not vmdos's %ux%u", h, in & 0x7FFF, in >> 16 & 0x7FFF, now->w, now->h);
+            continue;
+        }
+        schead[nsc].head = h; schead[nsc].w = w; schead[nsc].h = hh;
+        u32 bw = out & 0x7FFF, bh = out >> 16 & 0x7FFF;
+        schead[nsc].bw = bw; schead[nsc].bh = bh;
+        schead[nsc].bx = (w - bw) / 2 + (u32)(int)(int16_t)adj;
+        schead[nsc].by = (hh - bh) / 2 + (u32)(int)(int16_t)(adj >> 16);
+        if (bw < now->w || bh < now->h || bw > w || bh > hh) continue;
+        for (int k = 0; k < NVIEW; k++) schead[nsc].was[k] = rd(ARMED(HM((u32)h, view_m[k])));
+        nsc++;
+    }
+    return nsc;
+}
+
+/* Is that framebuffer this card's? In BAR 1, near its start */
+static int our_screen(const struct vmd_screen *s)
+{
+    u32 lo = K->pci_read(&gpu, 0x14);
+    uint64_t bar = lo & ~15u;
+    if ((lo & 6) == 4) bar |= (uint64_t)K->pci_read(&gpu, 0x18) << 32;
+    return bar && s->phys >= bar && s->phys - bar < 256u << 20;
+}
+
+static int scaler_show(u32 sx, u32 sy, u32 sw, u32 sh, u32 dx, u32 dy, u32 dw, u32 dh)
+{
+    struct vmd_screen now;
+    if (sx == dx && sy == dy && sw == dw && sh == dh) { if (sc_on) scale_off(); return 0; }   /* back to normal */
+    if (K->video_screen(&now, 0) || !our_screen(&now)) return -1;
+    if (sw < 64 || sh < 64 || sx + sw > now.w || sy + sh > now.h || dw < sw || dh < sh || dx + dw > now.w || dy + dh > now.h) return -1;
+    if (core_failed) return -1;
+    int was = sc_on;
+    if (!sc_on) {
+        full_w = now.w; full_h = now.h;
+        if (!find_heads(&now) || core_take()) { nsc = 0; return -1; }
+    }
+    u32 in = sh << 16 | sw;
+    for (int i = 0; i < nsc; i++) {
+        u32 h = (u32)schead[i].head;
+        u32 w = (dw * schead[i].bw / full_w) & ~1u, hh = (dh * schead[i].bh / full_h) & ~1u;
+        u32 x = schead[i].bx + dx * schead[i].bw / full_w, y = schead[i].by + dy * schead[i].bh / full_h;
+        int ax = (int)x - (int)((schead[i].w - w) / 2), ay = (int)y - (int)((schead[i].h - hh) / 2);
+        u32 b = schead[i].was[1] | 1u << 8;
+        if (chip >= 0x160) b = (b & ~0x7000u) | 1u << 12;
+        method(HM(h, M_SCALER), 0x11);
+        method(HM(h, M_BOUNDS), b);
+        method(HM(h, M_POINT_IN), sy << 16 | sx);
+        method(HM(h, M_SIZE_IN), in);
+        method(HM(h, M_SIZE_OUT), hh << 16 | w);
+        method(HM(h, M_POINT_OUT), ((u32)ay & 0xFFFF) << 16 | ((u32)ax & 0xFFFF));
+    }
+    int e = view_set();
+    for (int i = 0; i < nsc && !e; i++) {
+        if (!armed(schead[i].head, M_SIZE_IN, in)) { say("GPU scaling: head %d didn't take it", schead[i].head); e = -1; }
+        else if (!head_moves(schead[i].head)) { say("GPU scaling: head %d stopped", schead[i].head); e = -1; }
+    }
+    if (e) {
+        say("GPU scaling: back to vmdos's scaling");
+        scale_off();
+        core_failed = 1;                            /* not again */
+        return -1;
+    }
+    if (!was) say("GPU scaling on: %ux%u -> %ux%u at %u,%u (head %d%s)", sw, sh, dw, dh, dx, dy, schead[0].head, nsc > 1 ? " and others" : "");
+    sc_on = 1;
+    return 0;
+}
+static const struct vmd_scaler scaler = { "nvhdmi (NVIDIA)", scaler_show };
+
 /* ----------------------------------------------------- the commands */
 static int control(int op, void *vbuf, unsigned len)
 {
@@ -736,7 +1017,7 @@ static int control(int op, void *vbuf, unsigned len)
         buf[n < (int)len ? n : (int)len - 1] = 0;
         return 0;
     }
-    if (op == VMD_CTL_SCAN) { snprintf(buf, len, "nvhdmi: nothing to scan (VMMOD nvhdmi on | off | regs)"); return 0; }
+    if (op == VMD_CTL_SCAN) { snprintf(buf, len, "nvhdmi: nothing to scan (VMMOD nvhdmi on | off | regs | planes)"); return 0; }
     char cmd[128];
     strncpy(cmd, buf, sizeof cmd - 1);
     cmd[sizeof cmd - 1] = 0;
@@ -744,6 +1025,18 @@ static int control(int op, void *vbuf, unsigned len)
     if (!strncmp(cmd, "off", 3)) {
         hdmi_off();
         snprintf(buf, len, "nvhdmi: HDMI sound off");
+        return 0;
+    }
+    if (!strncmp(cmd, "planes", 6)) {               /* the heads' viewports, the core channel */
+        if (chip < 0x140) { snprintf(buf, len, "nvhdmi: only for GTX 16, RTX 20 and later"); return 0; }
+        int n = snprintf(buf, len, "core: state %x control %08x push %08x %08x PUT %x GET %x owner %08x events %08x exception %08x",
+                         core_state(), rd(CORE_CTL), rd(CORE_PUSH_HI), rd(CORE_PUSH_LO), rd(CORE_PUT), rd(CORE_GET), rd(DISP_OWNER), rd(EVT_CTRL), rd(CORE_EXCEPTION));
+        for (u32 h = 0; h < 4 && n < (int)len; h++) {
+            if (!(rd(F->units) >> h & 1)) continue;
+            n += snprintf(buf + n, len - n, "\r\nhead %u line %u; armed/next: ", h, rd(HEAD_VLINE(h)) & 0xFFFF);
+            for (int k = 0; k < NVIEW && n < (int)len; k++)
+                n += snprintf(buf + n, len - n, " %04x=%x/%x", view_m[k], rd(ARMED(HM(h, view_m[k]))), rd(ASSEMBLY(HM(h, view_m[k]))));
+        }
         return 0;
     }
     if (!strncmp(cmd, "regs", 4)) {
@@ -816,6 +1109,7 @@ found:
     if (open_card(&best, best_id)) { vmdlib_exit(); return 2; }
     if (KAPI_HAS(set_control)) K->set_control(control);
     if (hdmi_on()) say("no HDMI sound now; VMMOD nvhdmi on [port=N] [force] tries again");
+    if (chip >= 0x140 && chip < 0x180 && KAPI_HAS(video_screen)) K->video_scaler(&scaler);   /* scale=gpu */
     return 0;                                       /* loaded either way: it can try again */
 }
 

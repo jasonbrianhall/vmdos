@@ -10,19 +10,20 @@
 #include <stdint.h>
 #include "vmdlib.h"                     /* its names are libc's; only the declarations */
 
-static uint32_t reg[8 << 18];           /* 8 MiB */
 static int hidden, has_bar = 1, rescans, pci_bad;
 static uint32_t gpu_id = 0x250310DE;    /* RTX 3060 (GA106) */
 static int gone_hdmi_ctrl;              /* HDMI_CTRL doesn't take writes */
 
 static void k_log(const char *f, ...) { va_list ap; va_start(ap, f); vprintf(f, ap); va_end(ap); }
 static void k_logv(const char *f, __builtin_va_list ap) { vprintf(f, ap); }
-static void k_udelay(uint32_t us) { (void)us; }
+static uint32_t reg[8 << 18];
+static uint64_t now_us;
+static void k_udelay(uint32_t us) { now_us += us; }
 static uint32_t k_pci_read(const struct vmd_pci *d, int off)
 {
     if (off > 0xFC) pci_bad++;                                /* CF8h/CFCh can't reach it */
     if (d->bus != 1 || d->dev || d->fn > 1) return 0xFFFFFFFF;
-    if (d->fn == 0) return off == 0 ? gpu_id : off == 8 ? 0x030000A1 : off == 0x10 ? 0xDE000000 : 0;
+    if (d->fn == 0) return off == 0 ? gpu_id : off == 8 ? 0x030000A1 : off == 0x10 ? 0xDE000000 : off == 0x14 ? 0xC : off == 0x18 ? 0x40 : 0;   /* BAR 1 at 40_00000000h */
     if (hidden && !(reg[0x88488 / 4] & (1u << 25))) return 0xFFFFFFFF;
     return off == 0 ? 0x228E10DE : off == 8 ? 0x040300A1 : off == 0x10 ? (has_bar ? 0xDF080000 : 0) : 0;
 }
@@ -32,8 +33,14 @@ static int (*ctl_fn)(int, void *, unsigned);
 static int k_set_control(int (*fn)(int, void *, unsigned)) { ctl_fn = fn; return 0; }
 static int k_rescan(void) { rescans++; return 3; }
 static volatile uint32_t tk;
-static struct vmd_kapi kapi = { sizeof(struct vmd_kapi), VMD_ABI, k_log, k_logv, 0, 0, k_udelay, &tk,
-    k_pci_read, k_pci_write, k_map_bar, 0, 0, 0, 0, 0, 0, k_set_control, 0, k_rescan };
+static const struct vmd_scaler *sc;
+static int k_scaler(const struct vmd_scaler *s) { sc = s; return 0; }
+static struct vmd_screen scr = { 0x4000000000ull, 1920, 1080, 7680, 32, 16, 8, 0 };
+static int k_screen(struct vmd_screen *now, const struct vmd_screen *to) { if (now) *now = scr; return to ? -1 : 0; }
+static uint8_t pagemem[8192] __attribute__ (( aligned(4096) ));
+static void *k_page(uint32_t n) { return n <= 4096 ? pagemem : 0; }
+static struct vmd_kapi kapi = { sizeof(struct vmd_kapi), VMD_ABI, k_log, k_logv, k_page, 0, k_udelay, &tk,
+    k_pci_read, k_pci_write, k_map_bar, 0, 0, 0, 0, 0, 0, k_set_control, 0, k_rescan, k_scaler, k_screen };
 const struct vmd_kapi *K;
 int vmdlib_init(const struct vmd_kapi *k, uint32_t h) { (void)h; K = k; return 0; }
 void vmdlib_exit(void) {}
@@ -103,6 +110,48 @@ static int ddc_on(int p) { return mon[p].present && (!shared_pad[p] ||
 
 static uint8_t codec_eld[8][4][0x60];
 
+/* ---- the core channel (Volta on): what is pushed goes to the assembly
+   state, an update puts that on the screen (armed), after the driver has
+   answered the supervisors if a mode's registers changed or it likes to */
+static struct { int on, wipe, supers, step, dead, hang, stands, updates, other; uint32_t get; } cc;
+static int is_view(uint32_t m) { m &= ~0xC00u; return m == 0x2014 || m == 0x2030 || (m >= 0x2048 && m < 0x2050) || m == 0x2058 || m == 0x205C; }
+static void exception(uint32_t m, uint32_t v, uint32_t code) { R(0x611020) = 0x80002000u | m >> 2; R(0x611024) = v; R(0x611028) = code; }
+static void core_update(void)
+{
+    cc.updates++;
+    for (int h = 0; h < 4; h++) {
+        uint32_t b = 0x682000 + h * 0x400, in = R(b + 0x4C), out = R(b + 0x58), adj = R(b + 0x5C);
+        if (!R(b + 0x64)) continue;
+        int w = (int)(R(b + 0x70) & 0x7FFF) - (int)(R(b + 0x6C) & 0x7FFF), hh = (int)(R(b + 0x70) >> 16) - (int)(R(b + 0x6C) >> 16);
+        int ow = out & 0x7FFF, oh = out >> 16, x = (w - ow) / 2 + (int16_t)adj, y = (hh - oh) / 2 + (int16_t)(adj >> 16);
+        if (x < 0 || y < 0 || x + ow > w || y + oh > hh) { exception(0x2058, out, 1); return; }
+        if ((oh > (int)(in >> 16) || ow > (int)(in & 0x7FFF)) && !(R(b + 0x30) & 0x100)) { exception(0x2030, R(b + 0x30), 2); return; }
+    }
+    for (uint32_t m = 0x208; m < 0x4000; m += 4) {
+        if (R(0x680000 + m) != R(0x688000 + m) && !is_view(m) && m != 0x218 && m != 0x21C) { cc.other++; printf("armed %04x: %08x -> %08x\n", m, R(0x688000 + m), R(0x680000 + m)); }
+        R(0x688000 + m) = R(0x680000 + m);
+    }
+}
+static void core_run(uint32_t put_)
+{
+    if (!cc.on || cc.hang) return;
+    const uint32_t *q = (const uint32_t *)(uintptr_t)((uint64_t)(R(0x610B24) & ~3u) << 8);
+    CHECK((void *)q == (void *)pagemem && (R(0x610B24) & 3) == 3 && !R(0x610B20) && R(0x610B28) == 1, "push buffer address %08x", R(0x610B24));
+    for (int guard = 0; cc.get != put_; guard++) {
+        uint32_t h = q[cc.get / 4];
+        if (guard > 2000) { CHECK(0, "ran past PUT"); return; }
+        if (h >> 29 == 1) { cc.get = h & 0xFFC; continue; }
+        uint32_t n = h >> 18 & 0x3FF, m = h & 0x3FFC;
+        cc.get += 4;
+        CHECK(!(h >> 29) && n, "header %08x at %x", h, cc.get - 4);
+        for (; n; n--, m += 4, cc.get += 4) {
+            CHECK(cc.get < 4096, "past the page");
+            if (m == 0x200) { if (cc.supers) { cc.step = 1; R(0x611860) = 1; } else core_update(); }
+            else R(0x680000 + m) = q[cc.get / 4];
+        }
+    }
+}
+
 uint32_t test_rd(uint32_t r)
 {
     if (r & 3 || r >= sizeof reg) { CHECK(0, "read of %x", r); return 0; }
@@ -113,6 +162,9 @@ uint32_t test_rd(uint32_t r)
         if ((v & 2) && (!ddc_on(p) || mon[p].drive)) v |= 0x20;
         return v;
     }
+    if (r == 0x610630) return cc.on ? (cc.step || cc.hang ? 0xC : 0xB) << 16 : 7 << 16;
+    if (r == 0x680004) return cc.get;
+    if (r >= 0x616330 && r < 0x618330 && (r & 0x7FF) == 0x330) return cc.stands ? 7 : (uint32_t)(now_us / 15) % 1125;
     if (r >= 0x300000 && r < 0x400000 && (R(0x88050) & 1)) return 0xFFFFFFFF;     /* shadowed */
     return R(r);
 }
@@ -121,7 +173,22 @@ void test_wr(uint32_t r, uint32_t v)
     if (r & 3 || r >= sizeof reg) { CHECK(0, "write of %x", r); return; }
     if (nw < 60000) { wlog[nw][0] = r; wlog[nw][1] = v; nw++; }
     if (r == 0x6165C0 && gone_hdmi_ctrl) return;
+    if (r == 0x611860) { R(r) &= ~v; return; }                /* written ones go */
+    if (r == 0x611020) { R(r) = 0; return; }
+    if (r == 0x6107A8 && (v >> 31) && cc.step) {
+        CHECK(!R(0x611860), "supervisor %d let go before its event", cc.step);
+        if (cc.step == 3) { cc.step = 0; core_update(); } else R(0x611860) = 1u << cc.step++;
+        return;
+    }
+    if (r == 0x6254E8) { R(r) = v & 1 ? v : v & ~2u; return; }
+    if (r == 0x6104E0 && v == 0x13) {
+        CHECK(!(R(0x6254E8) & 2), "taken from the firmware first");
+        cc.on = !cc.dead; cc.get = R(0x680000);
+        for (uint32_t m = 0x208; m < 0x4000; m += 4) R(0x680000 + m) = cc.wipe ? 0 : R(0x688000 + m);
+    }
+    CHECK(r < 0x688000 || r >= 0x690000, "write of the armed state %x", r);
     R(r) = v;
+    if (r == 0x680000) core_run(v);
     if (r >= 0xD014 && r < 0xD014 + 0x200 && ((r - 0xD014) & 0x1F) == 0) {
         int p = (r - 0xD014) / 0x20;
         if (ddc_on(p)) slave(&mon[p], v & 1, v >> 1 & 1);
@@ -208,6 +275,8 @@ static void light(int gv, int s, int h, int proto)
     if (gv) {
         R(0x688300 + s * 0x20) = (uint32_t)proto << 8 | 1u << h;
         uint32_t b = 0x68A000 + h * 0x400;
+        R(b + 0x4C) = R(b + 0x58) = 1080u << 16 | 1920; R(b + 0x30) = 0x1014; R(b + 0x14) = 0x11; R(b + 0x04) = 0x40;
+        R(0x689000 + h * 0x100) = h; R(b + 0x78) = 0x123;
         R(b + 0x64) = 1125u << 16 | 2200; R(b + 0x6C) = 40u << 16 | 191; R(b + 0x70) = 1120u << 16 | 2111; R(b + 0x0C) = 148500000;
     } else {
         R(0x640200 + s * 0x20) = (uint32_t)proto << 8 | 1u << h;
@@ -218,6 +287,9 @@ static void light(int gv, int s, int h, int proto)
 static void card(uint32_t boot0, int ifr, int ccbver)
 {
     memset(reg, 0, sizeof reg); memset(codec_eld, 0xEE, sizeof codec_eld); memset(mon, 0, sizeof mon); memset(shared_pad, 0, sizeof shared_pad);
+    memset(&cc, 0, sizeof cc); memset(pagemem, 0, sizeof pagemem); sc = 0; push = 0; put = 0; core_ours = core_failed = sc_on = nsc = 0;
+    scr.phys = 0x4000000000ull; scr.w = 1920; scr.h = 1080;
+    R(0x6254E8) = 3;
     R(0) = boot0; R(0x88050) = 1; R(0x88488) = 1u << 25; R(0x8A15C) = 0x0F;
     R(0x610060) = 0x0F0F; R(0x612004) = 0x0F0F;
     for (int p = 0; p < 16; p++) R(0xD014 + p * 0x20) = 7;
@@ -246,6 +318,7 @@ static void check_avi(uint32_t a, int vic)
 int main(void)
 {
     char buf[2048];
+    setvbuf(stdout, 0, _IOLBF, 0);
 
     /* ---- an RTX 3060: SOR 1 on head 0 feeds macro 0; the firmware lit it with DVI signaling */
     card(0xB76000A1 & 0x1FFFFFFF, 1, 0x41);
@@ -353,6 +426,43 @@ int main(void)
     card(0x1B3000A1, 0, 0x41); CHECK(vmd_module.init(&kapi) == VMD_ERR_NODEV && !nw, "Blackwell: refused, nothing written");
     card(0x0C0000A1, 0, 0x41); CHECK(vmd_module.init(&kapi) == VMD_ERR_NODEV && !nw, "Fermi GF100: refused");
     card(0x176000A1, 0, 0x41); gpu_id = 0x0A168086; CHECK(vmd_module.init(&kapi) == VMD_ERR_NODEV && !nw, "Intel: not ours");
+
+    /* ---- GPU scaling: the channel comes up as the screen is / empty / with supervisors */
+    gpu_id = 0x250310DE;
+#define A(m) R(0x688000 + (m))
+    for (int k = 0; k < 4; k++) {
+        card(0x176000A1, 1, 0x41); monitor(3, "TEST TV", 2, 1, 1); light(1, 1, 0, 1); light(1, 3, 2, 8); R(0x612308) = 2;
+        cc.wipe = k & 1; cc.supers = k >> 1;
+        A(0x4000 - 4) = 0;
+        CHECK(vmd_module.init(&kapi) == 0 && sc && !wrote(0x680000, 0x690000) && !wrote(0x610000, 0x616000), "scaler offered, nothing touched yet");
+        CHECK(sc->show(0, 0, 1920, 1080, 0, 0, 1920, 1080) == 0 && !cc.on, "normal already");
+        CHECK(sc->show(0, 0, 640, 400, 240, 0, 1440, 1080) == 0, "scaled");
+        CHECK(A(0x204C) == (400u << 16 | 640) && A(0x2058) == (1080u << 16 | 1440) && !A(0x205C) && !A(0x2048) && A(0x2030) == 0x1114, "view %08x %08x %08x", A(0x204C), A(0x2058), A(0x2030));
+        CHECK(A(0x284C) == (400u << 16 | 640), "both heads with the picture");
+        CHECK(!cc.other, "nothing else on the screen changed (%d)", cc.other);
+        set("PLANES");
+        for (int i = 0; i < 40; i++) CHECK(sc->show(0, 0, 320 + i * 16, 200 + i * 8, 100, 0, 1440, 1000) == 0, "again and again, round the buffer (%d)", i);
+        CHECK(A(0x2058) == (1000u << 16 | 1440) && A(0x205C) == ((uint32_t)(uint16_t)-40 << 16 | (uint16_t)-140), "off the middle %08x", A(0x205C));
+        CHECK(sc->show(0, 0, 1920, 1080, 0, 0, 1920, 1080) == 0 && A(0x204C) == (1080u << 16 | 1920) && A(0x2058) == (1080u << 16 | 1920) && A(0x2030) == 0x1014 && !A(0x205C) && !cc.other, "as it was");
+        CHECK(sc->show(0, 0, 640, 480, 240, 0, 1440, 1080) == 0 && A(0x204C) == (480u << 16 | 640), "and once more");
+    }
+    /* ---- the firmware's own scaling: 1280x720 shown on 1080 lines */
+    card(0x176000A1, 1, 0x41); light(1, 1, 0, 1); A(0x204C) = 720u << 16 | 1280; scr.w = 1280; scr.h = 720;
+    vmd_module.init(&kapi);
+    CHECK(sc->show(0, 0, 640, 400, 160, 0, 960, 720) == 0 && A(0x2058) == (1080u << 16 | 1440) && !A(0x205C), "through the firmware's scaling %08x", A(0x2058));
+    /* ---- not ours: the screen is on another card; Pascal has no scaler here */
+    card(0x176000A1, 1, 0x41); light(1, 1, 0, 1); scr.phys = 0xD0000000; vmd_module.init(&kapi);
+    CHECK(sc->show(0, 0, 640, 400, 240, 0, 1440, 1080) != 0 && !cc.on && !wrote(0x610000, 0x616000), "another card's screen: nothing touched");
+    card(0x136000A1, 1, 0x40); light(0, 1, 0, 1); vmd_module.init(&kapi); CHECK(!sc, "Pascal: no scaler");
+    /* ---- it goes wrong: no channel, a hang, a method refused, the head stops: said, and not tried again */
+    for (int k = 0; k < 4; k++) {
+        card(0x176000A1, 1, 0x41); light(1, 1, 0, 1); vmd_module.init(&kapi);
+        cc.dead = k == 0; cc.hang = k == 1; cc.stands = k == 3;
+        if (k == 2) cc.wipe = 0, schead[0].was[1] = 0, A(0x206C) = 40u << 16 | 700, A(0x2070) = 1120u << 16 | 2111;   /* a raster the box doesn't fit */
+        CHECK(sc->show(0, 0, 640, 400, 240, 0, 1440, 1080) != 0 && !sc_on, "refused (%d)", k);
+        int n = nw; CHECK(sc->show(0, 0, 640, 400, 240, 0, 1440, 1080) != 0 && (nw == n || k == 2), "not again (%d)", k);
+        CHECK(A(0x204C) == (1080u << 16 | 1920), "the picture as it was (%d) %08x", k, A(0x204C));
+    }
 
     printf(fails ? "%d FAILED\n" : "all passed\n", fails);
     return fails != 0;

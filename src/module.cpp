@@ -152,6 +152,7 @@ int k_set_control(int (*fn)(int, void*, unsigned))
 }   // namespace
 extern "C" int audio_hda_quirk(const vmd_hda_quirk* q);  // audio.cpp
 extern "C" int video_scaler(const vmd_scaler* s);         // video.c
+extern "C" int video_screen(vmd_screen* now, const vmd_screen* to);   // video.c
 extern "C" int audio_rescan(void);                         // sound.c
 namespace {
 
@@ -168,6 +169,7 @@ const vmd_kapi kapi = {
     audio_hda_quirk,
     audio_rescan,
     video_scaler,
+    video_screen,
 };
 
 // ---- linking ----

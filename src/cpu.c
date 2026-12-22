@@ -466,6 +466,16 @@ void map_mmio(u32 phys, u32 len)
     flush_tlb();
 }
 
+/* A framebuffer anywhere (another card's: video_screen): write-combining. 0: can't. */
+void *map_fb64(u64 phys, u32 len)
+{
+    void *p = map_mmio64(phys, len);
+    if (!p) return 0;
+    map_range((u32)(uintptr_t)p & ~0xFFFu, phys & ~0xFFFull, len + ((u32)phys & 0xFFF), 3 | wc_flags());
+    flush_tlb();
+    return p;
+}
+
 /* Let ring 3 (DPMI clients) at these pages, or not. */
 void set_user(u32 lin, u32 len, int user)
 {

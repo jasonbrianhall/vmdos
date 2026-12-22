@@ -141,6 +141,14 @@ struct vmd_scaler {
                 uint32_t dx, uint32_t dy, uint32_t dw, uint32_t dh);
 };
 
+/* The screen vmdos draws on (vmd_kapi.video_screen): a linear framebuffer,
+   32 bits a pixel, 8 a color */
+struct vmd_screen {
+    uint64_t phys;
+    uint32_t w, h, pitch;           /* pitch: bytes */
+    uint8_t bpp, rpos, gpos, bpos;  /* bpp: bits; where each color's lowest bit is */
+};
+
 struct vmd_kapi {
     uint32_t size;                  /* sizeof(struct vmd_kapi) of the kernel: newer fields past it are missing */
     uint32_t abi;                   /* VMD_ABI */
@@ -192,8 +200,17 @@ struct vmd_kapi {
     int (*audio_rescan)(void);
 
     /* a video driver's scaler (struct vmd_scaler): scale=gpu, or
-       Ctrl+Shift+F8's "GPU scaling" step, use it; 0 removes it */
+       Ctrl+Shift+F8's "GPU scaling" step, use it; 0 removes them all.
+       With several (a driver per card) each is asked, newest first, until
+       one's show() does it: it must refuse a screen that isn't its card's
+       (video_screen says which vmdos draws on) */
     int (*video_scaler)(const struct vmd_scaler *s);
+
+    /* the screen vmdos draws on: into *now (0: not wanted); then, with to,
+       onto that one from now on (another card's framebuffer; the old one is
+       left black). 0: done. Call it from init or control; asking alone
+       is fine in a scaler's show() too */
+    int (*video_screen)(struct vmd_screen *now, const struct vmd_screen *to);
 };
 
 /* init's return values the kernel and VMMOD know (others: "failed") */
