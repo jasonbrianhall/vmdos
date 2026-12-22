@@ -955,9 +955,16 @@ static void layout(void)
     int was_gpu = gpu_now;
     gpu_now = 0;
     if (gpu_opt > 0 && gpu_scaler && !unscaled && !logov_on && !(w == fb_w && h == fb_h)) {
+        /* The VGA's size first; a card that won't stretch that far (Haswell's
+           fitter: 2x at most) gets it drawn larger, 1.5x then 2x, whole
+           pixels repeated: still far less than the CPU scaling to the box. */
         u32 ow = w < 400 ? w * 2 : w, oh = h < 300 ? h * 2 : h;
-        if (ow <= fb_w && oh <= fb_h && (ow != g_w || oh != g_h) && !gpu_scaler->show(0, 0, ow, oh, g_x, g_y, g_w, g_h)) {
-            g_x = g_y = 0; g_w = ow; g_h = oh; gpu_now = 1;
+        for (u32 k = 2; k <= 4 && !gpu_now; k++) {
+            u32 sw = (ow * k / 2) & ~1u, sh = (oh * k / 2) & ~1u;
+            if (sw > fb_w || sh > fb_h || sw > g_w || sh > g_h) break;
+            if ((sw != g_w || sh != g_h) && !gpu_scaler->show(0, 0, sw, sh, g_x, g_y, g_w, g_h)) {
+                g_x = g_y = 0; g_w = sw; g_h = sh; gpu_now = 1;
+            }
         }
     }
     if (was_gpu && !gpu_now) gpu_scaler->show(0, 0, fb_w, fb_h, 0, 0, fb_w, fb_h);   /* back to the CPU's picture */

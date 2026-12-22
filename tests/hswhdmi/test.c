@@ -337,6 +337,16 @@ int main(void)
     W(DSPOFFSET(0), 0);
     strcpy(buf, "on auto"); r = ctl_fn(VMD_CTL_SET, buf, sizeof buf);
     CHECK(r == 0 && lit && lpipe == 1 && scaler_got, "lit for scaling: %d", r);
+    /* past 2x on the HDMI pipe (1438/640): refused, nothing touched; drawn
+       at 960x600 it fits both pipes */
+    nw = 0;
+    CHECK(scaler_got->show(0, 0, 640, 400, 171, 0, 1024, 768) != 0 && !sc_on && R(PF_CTL(0)) == 0, "2.25x refused");
+    CHECK(scaler_got->show(0, 0, 960, 600, 171, 0, 1024, 768) != 0 && !sc_on, "960x600: 1.8x on pipe B refused");
+    max_scale_b = 200;
+    CHECK(scaler_got->show(0, 0, 960, 600, 171, 0, 1024, 768) == 0 && sc_on && R(TR(1, PIPESRC)) == (959u << 16 | 599u),
+          "960x600 taken with pipe B allowed 2x: %08x", R(TR(1, PIPESRC)));
+    scaler_got->show(0, 0, 1366, 768, 0, 0, 1366, 768);
+    max_scale = 300; max_scale_b = 300;                              /* the rest: as before */
     nw = 0;
     uint32_t edp0 = R(DDI_FUNC_CTL_EDP), pfb_sz = R(PF_WIN_SZ(1)), pfb_pos = R(PF_WIN_POS(1));
     r = scaler_got->show(0, 0, 640, 400, 171, 0, 1024, 768);         /* the 4:3 box on 1366x768 */

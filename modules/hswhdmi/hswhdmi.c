@@ -38,6 +38,8 @@
                             forgets the earlier ones
    VMMOD hswhdmi off        HDMI off (the low-power watermarks back)
    VMMOD hswhdmi regs       the registers it set, as they read now
+   VMMOD hswhdmi on maxscale=250   GPU scaling stretches up to 2.5x (200)
+                            on pipe A; maxscaleb= on pipes B/C (150)
 
    It also offers vmdos its panel fitter for scaling (vmd_kapi.video_scaler):
    with scale=gpu, or Ctrl+Shift+F8's "GPU scaling" step, vmdos draws the
@@ -224,6 +226,14 @@ static int sc_on;
 static u32 sc_a[8];                     /* what video.c asked: sx sy sw sh dx dy dw dh */
 static u32 full_w, full_h;              /* the framebuffer: the panel pipe's source before scaling */
 static u32 o_pf_ctl, o_pf_pos, o_pf_sz, o_off, o_edp, o_ips;   /* the panel pipe as it was */
+/* The most the fitter stretches, in hundredths: past about 2x the HDMI
+   picture came out of step (2.25x/2.7x broke, 1.92x and 1.4x were fine);
+   vmdos then draws the picture larger. VMMOD hswhdmi maxscale=n */
+static u32 max_scale = 200;
+/* Pipes B and C have a smaller fitter (Ivy Bridge on: 3x3 only): the HDMI
+   mirror on pipe B came out sheared at 1.8x-2.25x, right at 1.4x; pipe A
+   was right at 2x on either screen. VMMOD hswhdmi maxscaleb=n */
+static u32 max_scale_b = 150;
 static struct mode cur;
 static u32 saved_lp[3];
 static int lp_saved;
@@ -1166,6 +1176,20 @@ static int scale_set(void)
     }
     u32 x, y, w, h;
     fit_window(bx, by, bw, bh, &x, &y, &w, &h);
+    u32 hx = 0, hy = 0, hww = 0, hh = 0;
+    int hd = lit && !adopted && lpipe >= 0 && lpipe != p;
+    if (hd) {
+        if (hfit) fit_window(hw_x, hw_y, hw_w, hw_h, &hx, &hy, &hww, &hh);
+        else fit_window(0, 0, cur.hdisp, cur.vdisp, &hx, &hy, &hww, &hh);
+    }
+    u32 lim = p ? max_scale_b : max_scale, limh = lpipe > 0 ? max_scale_b : max_scale;
+    int over_p = w * 100 > sc_a[2] * lim || h * 100 > sc_a[3] * lim;
+    int over_h = hd && (hww * 100 > sc_a[2] * limh || hh * 100 > sc_a[3] * limh);
+    if (over_p || over_h) {
+        say("GPU scaling: %ux%u to %ux%u (pipe %c) is past %u.%02ux: drawn larger, or scaled by vmdos", sc_a[2], sc_a[3],
+            over_h ? hww : w, over_h ? hh : h, 'A' + (over_h ? lpipe : p), (over_h ? limh : lim) / 100, (over_h ? limh : lim) % 100);
+        return 1;                                                   /* refused: nothing touched */
+    }
     if (p == 0 && (o_edp & DDI_FUNC_ENABLE) && DDI_FUNC_EDP_INPUT(o_edp) == 0 &&
         DDI_FUNC_EDP_INPUT(rd(DDI_FUNC_CTL_EDP)) == 0) {
         /* A_ON -> A_ONOFF with the eDP pipe stopped, as Linux sets it only
@@ -1180,12 +1204,7 @@ static int scale_set(void)
     u32 dsl = rd(PIPEDSL(p)) & 0x1FFF, moving = 0;
     for (int i = 0; i < 2000 && !moving; i++) { udelay(10); moving = (rd(PIPEDSL(p)) & 0x1FFF) != dsl; }
     if (!moving) { say("GPU scaling: pipe %c stopped: back to vmdos's scaling", 'A' + p); return -1; }
-    if (lit && !adopted && lpipe >= 0 && lpipe != p) {
-        u32 hx, hy, hww, hh;
-        if (hfit) fit_window(hw_x, hw_y, hw_w, hw_h, &hx, &hy, &hww, &hh);
-        else fit_window(0, 0, cur.hdisp, cur.vdisp, &hx, &hy, &hww, &hh);
-        pipe_window(lpipe, hx, hy, hww, hh);
-    }
+    if (hd) pipe_window(lpipe, hx, hy, hww, hh);
     if (!sc_on) say("GPU scaling on: %ux%u -> %ux%u at %u,%u (pipe %c%s)", sc_a[2], sc_a[3], w, h, x, y, 'A' + p,
                     lit && !adopted ? ", HDMI too" : "");
     sc_on = 1;
@@ -1231,7 +1250,9 @@ static int scaler_show(u32 sx, u32 sy, u32 sw, u32 sh, u32 dx, u32 dy, u32 dw, u
         dx + dw > full_w || dy + dh > full_h) return -1;            /* stretching up, inside the screen */
     u32 a[8] = { sx, sy, sw, sh, dx, dy, dw, dh };
     memcpy(sc_a, a, sizeof a);
-    if (scale_set()) { scale_off(); return -1; }
+    int e = scale_set();
+    if (e == 1) { if (sc_on) scale_off(); return -1; }             /* too far: vmdos draws it larger */
+    if (e) { scale_off(); return -1; }
     return 0;
 }
 static const struct vmd_scaler scaler = { "hswhdmi (Haswell panel fitter)", scaler_show };
@@ -1289,6 +1310,12 @@ static int parse_args(const char *a)
             want_h = (u16)(*e == 'x' || *e == 'X' ? strtoul(e + 1, &e, 10) : 0);
             want_hz = (u16)(*e == '@' ? strtoul(e + 1, &e, 10) : 0);
             if (!want_w || !want_h) want_w = want_h = want_hz = 0;
+        } else if (!strncmp(a, "maxscaleb=", 10)) {
+            u32 v = (u32)strtoul(a + 10, 0, 10);
+            if (v >= 100 && v <= 800) max_scale_b = v;              /* pipes B/C */
+        } else if (!strncmp(a, "maxscale=", 9)) {
+            u32 v = (u32)strtoul(a + 9, 0, 10);
+            if (v >= 100 && v <= 800) max_scale = v;                /* hundredths: 200 = 2x */
         } else if (!strncmp(a, "dvi", 3)) {
             want_dvi = 1;
         } else if (!strncmp(a, "noaudio", 7)) {
