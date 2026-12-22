@@ -855,6 +855,12 @@ void vkbd_real_scancode(u8 sc)
         if (!up && video_window_key()) { took = 1; return; }
         if (up && took) { took = 0; return; }
     }
+    if (hot && k == 0x3B) {                                   /* Ctrl+Shift+F1: DOS in a window: the mouse out of a game, or back (video.c) */
+        int video_window_free(void);
+        static int took;
+        if (!up && video_window_free()) { took = 1; return; }
+        if (up && took) { took = 0; return; }
+    }
     if (hot && k == 0x43) {                                   /* Ctrl+Shift+F9: screenshot (video.c) */
         extern volatile int shot_req;
         if (!up) shot_req = 1;

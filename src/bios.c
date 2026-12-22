@@ -233,6 +233,12 @@ static void keyboard_irq(u8 sc)
 static int int16(struct regs *r)
 {
     u16 w;
+    int video_window_int16(int take, u16 *w);
+    if ((AH(r) & 0xEE) == 0 && video_window_int16(!(AH(r) & 1), &w)) {   /* DOS in a window: EXIT, typed for the user (video.c) */
+        AX(r) = w;
+        set_zf(r, 0);
+        return BIOS_DONEF;
+    }
     switch (AH(r)) {
     case 0x00: case 0x10:
         if (!kbuf_get(&w, 1)) return BIOS_RETRY;

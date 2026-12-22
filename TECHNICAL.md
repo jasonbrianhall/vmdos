@@ -392,9 +392,13 @@ from the next mode set on, draws whatever DOS shows in a framed box over it
 screen); Alt+Enter or Ctrl+Shift+Enter switches to the whole screen and back; BL=0 ends it. In text modes the desktop's arrow is over it
 (`video_window_mouse`) and the title bar drags it, the right and
 bottom edges resize it (the picture is scaled, smoothly between whole sizes); in graphics the mouse is
-the program's unless Ctrl+Shift is held. DESK
+the program's until Ctrl+Shift+F1 or coming back from the whole screen frees
+it; a click in the picture gives it back. DESK
 uses it for its DOS Prompt. What's around the window is a picture: the
-desktop has ended. The card's scaler (`scale=gpu`) isn't used meanwhile.
+desktop has ended. Clicking it, minimizing or closing the window while a
+prompt waits for a command types EXIT to it (`video_window_int16`); DESK
+then starts, asks why (BL=3) and does that click, and later opens another
+prompt in the same directory, on which vmdos puts the old one's text back. The card's scaler (`scale=gpu`) isn't used meanwhile.
 
 `voodoo3` on the kernel command line (the boot menu's last entry, "with Voodoo 3"; off otherwise) makes the PC's video card an emulated
 3dfx Voodoo 3 3000 (16 MB, PCI): 86Box's card (its Voodoo, Banshee and SVGA

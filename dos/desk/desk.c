@@ -361,12 +361,26 @@ static const struct { const char *name, *file, *cmd; int icon; } progs[] = {
 static char wtitle[61];                         /* what's started runs in a window with this title ("": the whole screen) */
 /* vmdos draws DOS in a window over the picture that's on the screen now, from the next mode set on
    (INT 2Fh AX=5656h, video.c); Alt+Enter there is the whole screen and back. title 0: no window */
+static int kept, kept_back;                     /* a DOS prompt put away (minimized, or the desktop clicked): in the taskbar; being brought back */
+static char kept_dir[80];                       /* where it was */
+static int replay, rep_x, rep_y;                /* that click on the desktop, to do now: 1 to press, 2 to let go */
 static void dos_window(const char *title)
 {
+    u32 sda;
     memset(&rm, 0, sizeof rm);
-    rm.eax = 0x5656; rm.ebx = title != 0; rm.es = lowseg;
+    rm.eax = 0x5D06; rmint(0x21); sda = (u32)rm.ds << 16 | (rm.esi & 0xFFFF);
+    memset(&rm, 0, sizeof rm);
+    rm.eax = 0x5656; rm.ebx = title ? 1 | kept_back << 8 : 0; rm.es = lowseg; rm.ecx = sda >> 16; rm.edx = sda & 0xFFFF;
     if (title) strcpy((char *)LOW, title);
     rmint(0x2F);
+}
+static void window_ended(void)                  /* why the last one did (BL=3) */
+{
+    memset(&rm, 0, sizeof rm);
+    rm.eax = 0x5656; rm.ebx = 3; rmint(0x2F);
+    if ((rm.ebx & 0xFFFF) != 0x564D || (rm.eax & 0xFF) != 1) return;
+    if (rm.eax & 0x100 && getcwd(kept_dir, sizeof kept_dir)) kept = 1;
+    if ((rm.ecx & 0xFFFF) != 0xFFFF) { replay = 1; rep_x = rm.ecx & 0xFFFF; rep_y = rm.edx & 0xFFFF; }
 }
 static void in_window(const char *name) { sprintf(wtitle, "%.34s - Alt+Enter: full screen", name); }
 static FILE *batch(void) { char p[96]; FILE *f; sprintf(p, "%sDESKRUN.BAT", dir); if ((f = fopen(p, "w"))) fputs("@ECHO OFF\n", f); return f; }
@@ -761,6 +775,12 @@ static void edit_game(int i) { E = G[i]; to_long(E.path, e_path, sizeof e_path);
 #define MW 12
 #define MH 10
 static u8 mine[MH][MW], seen[MH][MW]; static int m_state, m_left;  /* 0 not started, 1 playing, 2 lost, 3 won; mine: 9 or how many beside */
+static void mines_keep(FILE *f, int put)        /* the game, across a program's run (DESK.WIN) */
+{
+    struct { u8 m[MH][MW], s[MH][MW]; int state, left; } g;
+    if (put) { memcpy(g.m, mine, sizeof mine); memcpy(g.s, seen, sizeof seen); g.state = m_state; g.left = m_left; fwrite(&g, sizeof g, 1, f); }
+    else if (fread(&g, sizeof g, 1, f) == 1) { memcpy(mine, g.m, sizeof mine); memcpy(seen, g.s, sizeof seen); m_state = g.state; m_left = g.left; }
+}
 static void mines_new(void) { memset(mine, 0, sizeof mine); memset(seen, 0, sizeof seen); m_state = 0; m_left = 16; dirty = 1; }
 static void mines_lay(int sx, int sy)
 {
@@ -861,7 +881,10 @@ static void command(int c)
     case C_RUN: focus = 0; caret = 999; sel_all = 0; run_line[0] = 0; open_win(W_RUN, "Run", 400, 150, I_RUN); break;
     case C_REN: if (ctx >= 0 && ctx < nF && fdir[0]) { cpy(new_name, F[ctx].ln, sizeof new_name); focus = 0; caret = 999; sel_all = 1; strcpy(ask_text, "The new name:"); ask_cmd = C_REN; open_win(W_ASK, "Rename", 400, 150, I_EDIT); } break;
     case C_SHUT: shut_how = 0; open_win(W_SHUT, "Shut Down", 340, 190, I_POWER); break;
-    case C_PROMPT: { FILE *f = batch(); if (f) { fputs("C:\nCD \\\nECHO Type EXIT to go back to the desktop.\nC:\\COMMAND.COM /E:1024\n", f); in_window("DOS Prompt"); go(f); } break; }
+    case C_PROMPT: {
+        FILE *f = batch();
+        if (f && kept) { fprintf(f, "%c:\nCD %s\nC:\\COMMAND.COM /E:1024\n", kept_dir[0], kept_dir + 2); kept = 0; kept_back = 1; in_window("DOS Prompt"); go(f); }
+        else if (f) { fputs("C:\nCD \\\nECHO Type EXIT to go back to the desktop.\nC:\\COMMAND.COM /E:1024\n", f); in_window("DOS Prompt"); go(f); } break; }
     case C_SCAN:
         found = scan_dirs = 0;
         for (i = 3; i <= 26; i++) if (drive_ok(i) && !is_cd(i)) { sprintf(p, "%c:", 'A' + i - 1); scan(p, 0); }
@@ -1049,7 +1072,7 @@ static int title_button(int id, int x, int y, int kind)
 static void draw_win(int n)
 {
     int x, y, w, h, act, i, fix, bar = 0, id, nw = nW;
-    cw = &Wn[n]; x = cw->x; y = cw->y; w = cw->w; h = cw->h; act = cw == top(); id = cw->type * 1000 + 900; fix = modal(cw->type) || cw->type == W_SETTINGS || cw->type == W_ABOUT || cw->type == W_MINES;
+    cw = &Wn[n]; x = cw->x; y = cw->y; w = cw->w; h = cw->h; act = cw == top() && !wtitle[0]; id = cw->type * 1000 + 900; fix = modal(cw->type) || cw->type == W_SETTINGS || cw->type == W_ABOUT || cw->type == W_MINES;
     clip(x, y, w, h);
     raised(x, y, w, h);
     for (i = 0; i < w - 6; i += 4) fill(x + 3 + i, y + 3, MIN(4, w - 6 - i), 19, (act ? T_ON : T_OFF) + i * 16 / (w - 6));
@@ -1102,21 +1125,29 @@ static void desktop(void)
 }
 static void taskbar(int free_)
 {
-    int y = SH - TASKH, i, n = 0, x = 74, w, st = nP && P[0].id == M_START; char b[20]; struct dostime_t t;
+    int y = SH - TASKH, i, n = 0, x = 74, w, run, st = nP && P[0].id == M_START; char b[20]; struct dostime_t t;
     clip(0, y, SW, TASKH); on = free_ && my >= y;
     fill(0, y, SW, TASKH, FACE); fill(0, y + 1, SW, 1, WHITE);
     if (st) pressed(2, y + 4, 64, 22); else raised(2, y + 4, 64, 22);
     icon(6 + st, y + 7 + st, I_LOGO, 0, 0); bold = 1; text(27 + st, y + 8 + st, "Start", BLACK); bold = 0;
     if (in(2, y, 66, TASKH) && press) { menu(0, M_START, 2, y + 2, 1); press = 0; held = -1; vol_open = 0; }
     for (i = 0; i < nW; i++) n += !modal(Wn[i].type);
+    run = quit == 0 && wtitle[0]; n += run || kept;              /* run: the picture around the window that's about to open */
     w = n ? MIN(150, (SW - 74 - 112) / n) : 0;
     { int ty; for (ty = 1; ty < W_PROPS; ty++) for (i = 0; i < nW; i++) if (Wn[i].type == ty) {       /* in a fixed order, whichever is on top */
-        int d, a = &Wn[i] == top(), c = push(90000 + ty, x, y + 4, w - 4, 22, &d), nn = nW;
+        int d, a = &Wn[i] == top() && !run, c = push(90000 + ty, x, y + 4, w - 4, 22, &d), nn = nW;
         if (a || d) { pressed(x, y + 4, w - 4, 22); if (a) dither(x + 2, y + 6, w - 8, 18, WHITE, FACE); } else raised(x, y + 4, w - 4, 22);
         icon(x + 4, y + 7, Wn[i].t_icon, 0, 0); bold = a; textf(x + 24, y + 8, w - 34, Wn[i].title, BLACK); bold = 0; x += w;
-        if (c && nn == nW && !(top() && modal(top()->type))) { if (a) { Wn[i].min = 1; dirty = 1; } else raise_win(i); }
+        if (c && nn == nW && !(top() && modal(top()->type))) { if (a && !replay) { Wn[i].min = 1; dirty = 1; } else raise_win(i); }
         break;
     } }
+    if (run || kept) {
+        int d, c = push(90050, x, y + 4, w - 4, 22, &d); char nm[40];
+        cpy(nm, run ? wtitle : "DOS Prompt", sizeof nm); if (strstr(nm, " - ")) *strstr(nm, " - ") = 0;
+        if (run || d) { pressed(x, y + 4, w - 4, 22); if (run) dither(x + 2, y + 6, w - 8, 18, WHITE, FACE); } else raised(x, y + 4, w - 4, 22);
+        icon(x + 4, y + 7, I_PROMPT, 0, 0); bold = run; textf(x + 24, y + 8, w - 34, nm, BLACK); bold = 0; x += w;
+        if (c && !replay && !(top() && modal(top()->type))) command(C_PROMPT);      /* (clicked while it was open: it's away now) */
+    }
     if (rpress && on && mx > x && mx < SW - 104) menu(0, M_CTXTASK, mx, y, 1);
     frame(SW - 102, y + 4, 100, 22, SHADOW, WHITE); icon(SW - 96, y + 7, I_SPEAKER, 0, 0);
     if (in(SW - 98, y + 4, 22, 22) && press) { vol_open = !vol_open; press = 0; dirty = 1; }
@@ -1177,6 +1208,7 @@ int main(int argc, char **argv)
     r.x.eax = 0x100; r.x.ebx = 256; int386(0x31, &r, &r);
     if (r.x.cflag) { puts("VMDESK: no memory below 640 KB"); return 0; }
     lowseg = r.w.ax;
+    window_ended();
     dos_window(0);
     if (vesa_mode(0x103) && vesa_mode(0x101)) { r.x.eax = 3; int386(0x10, &r, &r); puts("VMDESK: the desktop needs a VESA 2.0 card (640x480, 256 colors, linear)"); return 0; }
     scr = malloc((u32)SW * SH); shown = malloc((u32)SW * SH);
@@ -1188,19 +1220,26 @@ int main(int argc, char **argv)
     for (i = 0; i < 256; i++) dac(i, art_pal[i * 3], art_pal[i * 3 + 1], art_pal[i * 3 + 2]);
     load(); desk_colors(); mouse_init();
     sprintf(st, "%sDESK.WIN", dir);             /* the windows as they were when a game was started */
-    if ((f = fopen(st, "rb"))) { if (fread(&nW, sizeof nW, 1, f) != 1 || nW < 0 || nW > MAXW || (int)fread(Wn, sizeof Wn[0], nW, f) != nW || !fread(fdir, sizeof fdir, 1, f)) { nW = 0; fdir[0] = 0; } fclose(f); remove(st); for (i = 0; i < nW; i++) if (Wn[i].type == W_FILES) { int s = Wn[i].sel, c = Wn[i].scroll; read_dir(); if (s < nF) { Wn[i].sel = s; Wn[i].scroll = c; } } while (top() && modal(top()->type)) close_win(top()->type); }
+    if ((f = fopen(st, "rb"))) { if (fread(&nW, sizeof nW, 1, f) != 1 || nW < 0 || nW > MAXW || (int)fread(Wn, sizeof Wn[0], nW, f) != nW || !fread(fdir, sizeof fdir, 1, f)) { nW = 0; fdir[0] = 0; } else { int k; char d[80]; if (fread(&k, sizeof k, 1, f) == 1 && fread(d, sizeof d, 1, f) == 1 && k == 1 && !kept) { kept = 1; memcpy(kept_dir, d, sizeof d); } mines_keep(f, 0); } fclose(f); remove(st); for (i = 0; i < nW; i++) if (Wn[i].type == W_FILES) { int s = Wn[i].sel, c = Wn[i].scroll; read_dir(); if (s < nF) { Wn[i].sel = s; Wn[i].scroll = c; } } while (top() && modal(top()->type)) close_win(top()->type); }
     while (!quit) {
         int ev = input();
         wtitle[0] = 0;                          /* (set by what is started in this round) */
+        if (replay == 1 && down) replay = 0;    /* the button is still down: that's the click */
+        if (replay) {
+            mx = rep_x * SW >> 15; my = rep_y * SH >> 15; dirty = 1;
+            if (replay == 1) { press = down = 1; } else { down = 0; release = 1; }
+            replay = replay == 1 ? 2 : 3;
+        }
         _dos_gettime(&t);
         if (t.minute != last) { last = t.minute; dirty = 1; }
         if ((*(volatile u8 *)0x417 & 4) && key == K_ESC && !nP) key = K_F10;       /* Ctrl+Esc */
         if (ev == 1 || dirty || (ev == 2 && (down || nP))) { dirty = 0; draw_all(); }
         else if ((down && held >= 0) || (nP > 1 && ticks() != tk)) draw_all();  /* a scroll arrow kept down; a submenu's delay */
+        if (replay == 3) replay = 0;
         tk = ticks();
         r.x.eax = 0x1680; int386(0x2F, &r, &r); if (!ev) { r.x.eax = 0; int386(0x28, &r, &r); }
     }
-    if (quit == 1 && (f = fopen(st, "wb"))) { fwrite(&nW, sizeof nW, 1, f); fwrite(Wn, sizeof Wn[0], nW, f); fwrite(fdir, sizeof fdir, 1, f); fclose(f); }
+    if (quit == 1 && (f = fopen(st, "wb"))) { fwrite(&nW, sizeof nW, 1, f); fwrite(Wn, sizeof Wn[0], nW, f); fwrite(fdir, sizeof fdir, 1, f); fwrite(&kept, sizeof kept, 1, f); fwrite(kept_dir, sizeof kept_dir, 1, f); mines_keep(f, 1); fclose(f); }
     if (quit == 1 && wtitle[0]) {               /* what's to be seen around the window: no menu, no pointer */
         nP = 0; bar_open = -1; vol_open = 0; down = press = rpress = release = dbl = key = 0; held = -1; mx = my = -100;
         quit = 0; draw_all(); quit = 1;
