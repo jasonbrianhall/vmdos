@@ -68,6 +68,7 @@ static int vesa_mode(int m)                     /* 0: set */
     r.x.eax = 0x800; r.x.ebx = phys >> 16; r.x.ecx = phys & 0xFFFF; r.x.esi = size >> 16; r.x.edi = size & 0xFFFF;
     int386(0x31, &r, &r);
     if (r.x.cflag) return -1;
+    if (lfb) { union REGS q; q.x.eax = 0x801; q.x.ebx = (u32)lfb >> 16; q.x.ecx = (u32)lfb & 0xFFFF; int386(0x31, &q, &q); }
     lfb = (u8 *)((r.x.ebx & 0xFFFF) << 16 | (r.x.ecx & 0xFFFF));
     memset(&rm, 0, sizeof rm);
     rm.eax = 0x4F02; rm.ebx = 0x4000 | m;
@@ -238,7 +239,7 @@ static int input(void)
 #define MAXG 200
 struct game { char name[40], path[80], args[64], cd[80]; int speed, sb16, pause, icon; };
 static struct game G[MAXG]; static int nG;
-static int set_color, set_paper = 1, set_24 = 1, set_list;
+static int set_color, set_paper = 1, set_24 = 1, set_list, set_res, new_res;     /* set_res: 0 to suit the screen, 1 640x480, 2 800x600, 3 1024x768 */
 static char dir[80];                            /* where this program is, with its last backslash */
 static char status[90];
 
@@ -264,6 +265,7 @@ static void load(void)
         if (!g) {
             if (!stricmp(l, "color")) set_color = atoi(v); else if (!stricmp(l, "paper")) set_paper = atoi(v);
             else if (!stricmp(l, "clock24")) set_24 = atoi(v); else if (!stricmp(l, "list")) set_list = atoi(v);
+            else if (!stricmp(l, "screen")) set_res = MAX(0, MIN(atoi(v), 3));
         } else if (!stricmp(l, "name")) cpy(g->name, v, sizeof g->name);
         else if (!stricmp(l, "path")) cpy(g->path, v, sizeof g->path);
         else if (!stricmp(l, "args")) cpy(g->args, v, sizeof g->args);
@@ -279,7 +281,7 @@ static int save(void)
     char p[96]; FILE *f; int i, e;
     sprintf(p, "%sDESK.INI", dir);
     if (!(f = fopen(p, "w"))) return -1;
-    fprintf(f, "color=%d\npaper=%d\nclock24=%d\nlist=%d\n", set_color, set_paper, set_24, set_list);
+    fprintf(f, "color=%d\npaper=%d\nclock24=%d\nlist=%d\nscreen=%d\n", set_color, set_paper, set_24, set_list, set_res);
     for (i = 0; i < nG; i++)
         fprintf(f, "\n[game]\nname=%s\npath=%s\nargs=%s\ncd=%s\nspeed=%d\nsb16=%d\npause=%d\nicon=%d\n", G[i].name, G[i].path, G[i].args, G[i].cd, G[i].speed, G[i].sb16, G[i].pause, G[i].icon);
     e = ferror(f);
@@ -358,6 +360,7 @@ static const struct { const char *name, *file, *cmd; int icon; } progs[] = {
 #define NPROGS ((int)(sizeof progs / sizeof progs[0]))
 
 /* ------------------------------------------- starting something: the batch */
+static int wfull;                               /* it starts on the whole screen: Ctrl+Shift+Enter puts it in the window */
 static char wtitle[61];                         /* what's started runs in a window with this title ("": the whole screen) */
 /* vmdos draws DOS in a window over the picture that's on the screen now, from the next mode set on
    (INT 2Fh AX=5656h, video.c); Alt+Enter there is the whole screen and back. title 0: no window */
@@ -370,7 +373,7 @@ static void dos_window(const char *title)
     memset(&rm, 0, sizeof rm);
     rm.eax = 0x5D06; rmint(0x21); sda = (u32)rm.ds << 16 | (rm.esi & 0xFFFF);
     memset(&rm, 0, sizeof rm);
-    rm.eax = 0x5656; rm.ebx = title ? 1 | kept_back << 8 : 0; rm.es = lowseg; rm.ecx = sda >> 16; rm.edx = sda & 0xFFFF;
+    rm.eax = 0x5656; rm.ebx = title ? 1 | kept_back << 8 | wfull << 9 : 0; rm.es = lowseg; rm.ecx = sda >> 16; rm.edx = sda & 0xFFFF;
     if (title) strcpy((char *)LOW, title);
     rmint(0x2F);
 }
@@ -383,6 +386,7 @@ static void window_ended(void)                  /* why the last one did (BL=3) *
     if ((rm.ecx & 0xFFFF) != 0xFFFF) { replay = 1; rep_x = rm.ecx & 0xFFFF; rep_y = rm.edx & 0xFFFF; }
 }
 static void in_window(const char *name) { sprintf(wtitle, "%.34s - Alt+Enter: full screen", name); }
+static void can_window(const char *name) { if (!wtitle[0]) { in_window(name); wfull = 1; } }
 static FILE *batch(void) { char p[96]; FILE *f; sprintf(p, "%sDESKRUN.BAT", dir); if ((f = fopen(p, "w"))) fputs("@ECHO OFF\n", f); return f; }
 static void go(FILE *f) { if (fclose(f)) strcpy(status, "The disk is full or can't be written"); else quit = 1; }
 static void run_cmd(const char *d, const char *cmd, int pause)
@@ -400,6 +404,7 @@ static void run_file(const char *p, const char *args, int pause)
     cpy(d, p, sizeof d); b = (char *)base(d);
     if (b - d > 3) b[-1] = 0; else *b = 0;
     sprintf(c, "%s%s %s", is_ext(p, "BAT\0") ? "CALL " : "", base(p), args);
+    can_window(base(p));
     run_cmd(d, c, pause);
 }
 static void run_game(int i)
@@ -416,6 +421,7 @@ static void run_game(int i)
     if (g->pause) fputs("PAUSE\n", f);
     if (g->speed < 100) fputs("VMSPEED 100 >NUL\n", f);
     if (g->sb16) fputs("VMSB PRO >NUL\nSET BLASTER=%DESKSB%\nSET DESKSB=\n", f);
+    can_window(g->name);
     go(f);
 }
 
@@ -868,13 +874,13 @@ static void command(int c)
 {
     char p[100]; struct win *v = top(); int i;
     dirty = 1;
-    if (c >= C_PROG0 && c < C_PROG0 + NPROGS) { if (c - C_PROG0 != 5) in_window(progs[c - C_PROG0].name); run_cmd(c == C_PROG0 + NPROGS - 1 ? 0 : "C:", progs[c - C_PROG0].cmd, c == C_PROG0 + NPROGS - 1 || c == C_PROG0 + NPROGS - 2); return; }
+    if (c >= C_PROG0 && c < C_PROG0 + NPROGS) { if (c - C_PROG0 != 5) in_window(progs[c - C_PROG0].name); else can_window(progs[5].name); run_cmd(c == C_PROG0 + NPROGS - 1 ? 0 : "C:", progs[c - C_PROG0].cmd, c == C_PROG0 + NPROGS - 1 || c == C_PROG0 + NPROGS - 2); return; }
     if (c >= C_GAME0 && c < C_GAME0 + nG) { run_game(c - C_GAME0); return; }
     if (c > C_SPEEDBASE && c < C_SPEEDBASE + 100) { if (ctx >= 0 && ctx < nG) { int s = G[ctx].speed; G[ctx].speed = c - C_SPEEDBASE; run_game(ctx); G[ctx].speed = s; } return; }
     switch (c) {
     case C_GAMES: open_win(W_GAMES, "Games", 480, 360, I_GAMES); break;
     case C_FILES: open_win(W_FILES, "Drives", 500, 370, I_FOLDER); read_dir(); break;
-    case C_SETTINGS: open_win(W_SETTINGS, "Settings", 380, 330, I_SETTINGS); break;
+    case C_SETTINGS: open_win(W_SETTINGS, "Settings", 380, 404, I_SETTINGS); break;
     case C_ABOUT: open_win(W_ABOUT, "About vmdos", 360, 210, I_LOGO); break;
     case C_MINES: if (!mine[0][0] && !m_state) mines_new(); open_win(W_MINES, "Mines", MW * 22 + 24, MH * 22 + 92, I_MINE); break;
     case C_MINNEW: mines_new(); break;
@@ -975,11 +981,16 @@ static void inside(int x, int y, int w, int h)              /* the current windo
         for (i = 0; i < 8; i++) { int px = x + 8 + i % 4 * 88, py = y + 24 + i / 4 * 26; if (check(id + i, px, py, colors[i].n, &set_color, i + 1)) { desk_colors(); save(); } }
         bold = 1; text(x + 8, y + 86, "Background", BLACK); bold = 0;
         { static const char *n[4] = { "Plain", "Shaded", "Grid", "Stars" }; for (i = 0; i < 4; i++) if (check(id + 10 + i, x + 8 + i * 88, y + 106, n[i], &set_paper, i + 1)) { desk_colors(); save(); } }
+        bold = 1; text(x + 8, y + 140, "Screen size", BLACK); bold = 0;
+        { static const char *n[4] = { "Automatic", "640 x 480 (everything larger)", "800 x 600", "1024 x 768 (everything smaller)" };
+          for (i = 0; i < 4; i++) if (check(id + 50 + i, x + 8 + (i & 1) * 122, y + 160 + i / 2 * 22, n[i], &set_res, i + 1)) { new_res = 1; save(); } }
+        y += 74;
         bold = 1; text(x + 8, y + 140, "Clock", BLACK); bold = 0;
         if (check(id + 20, x + 8, y + 160, "24 hours", &set_24, 0)) save();
         bold = 1; text(x + 8, y + 194, "Sound volume", BLACK); bold = 0;
         k = volume(-1);
         if (k < 0) gray(x + 8, y + 214, "Only under vmdos"); else { i = slider(id + 30, x + 16, y + 214, 240, k); if (i != k) volume(i); sprintf(b, "%d%%", i); text(x + 276, y + 218, b, BLACK); }
+        y -= 74;
         if (button(id + 40, x + w - 88, y + h - 28, 80, 23, "Close", 0)) close_win(t);
         break;
     case W_ABOUT: {
@@ -1200,9 +1211,39 @@ static void draw_all(void)                      /* the picture, and what the mou
     present(0, 0, SW, SH);
 }
 
+/* The screen, in the size set (or what suits the real one: the picture is
+   scaled to it, and shrunk its letters lose lines), with the windows on it. */
+static int set_screen(void)
+{
+    static const int mode[4] = { 0, 0x101, 0x103, 0x105 }; int i, m = mode[set_res];
+    if (!m) {
+        memset(&rm, 0, sizeof rm); rm.eax = 0x5656; rm.ebx = 4; rmint(0x2F);
+        m = (rm.ebx & 0xFFFF) == 0x564D && (rm.eax & 0xFFFF) == 1 && ((rm.ecx & 0xFFFF) < 800 || (rm.edx & 0xFFFF) < 600) ? 0x101 : 0x103;
+    }
+    if (vesa_mode(m) && vesa_mode(0x103) && vesa_mode(0x101)) return -1;
+    free(scr); free(shown);
+    scr = malloc((u32)SW * SH); shown = malloc((u32)SW * SH);
+    if (!scr || !shown) return -2;
+    memset(shown, 0xFE, (u32)SW * SH);
+    for (i = 0; i < 256; i++) dac(i, art_pal[i * 3], art_pal[i * 3 + 1], art_pal[i * 3 + 2]);
+    desk_colors();
+    return 0;
+}
+static void fit_windows(void)
+{
+    int i;
+    for (i = 0; i < nW; i++) {
+        struct win *v = &Wn[i];
+        if (v->max) { v->x = v->y = 0; v->w = SW; v->h = SH - TASKH; }
+        v->w = MIN(v->w, SW); v->h = MIN(v->h, SH - TASKH);
+        v->x = MAX(60 - v->w, MIN(v->x, SW - 40)); v->y = MAX(0, MIN(v->y, SH - TASKH - 24));
+        if (modal(v->type) || v->type == W_SETTINGS) { v->x = MAX(0, MIN(v->x, SW - v->w)); v->y = MIN(v->y, SH - TASKH - v->h); }
+    }
+}
+
 int main(int argc, char **argv)
 {
-    union REGS r; int i, last = -1; struct dostime_t t; char st[96]; FILE *f; u32 tk = 0; u16 old24s, old24o;
+    union REGS r; int i, last = -1, k; struct dostime_t t; char st[96]; FILE *f; u32 tk = 0; u16 old24s, old24o;
     if (argc < 2 || stricmp(argv[1], "/B")) { puts("VMDESK: the vmdos desktop. DESK starts it."); return 0; }
     cpy(dir, argv[0], sizeof dir); *(char *)base(dir) = 0;
     r.x.eax = 0x100; r.x.ebx = 256; int386(0x31, &r, &r);
@@ -1210,20 +1251,25 @@ int main(int argc, char **argv)
     lowseg = r.w.ax;
     window_ended();
     dos_window(0);
-    if (vesa_mode(0x103) && vesa_mode(0x101)) { r.x.eax = 3; int386(0x10, &r, &r); puts("VMDESK: the desktop needs a VESA 2.0 card (640x480, 256 colors, linear)"); return 0; }
-    scr = malloc((u32)SW * SH); shown = malloc((u32)SW * SH);
-    if (!scr || !shown) { r.x.eax = 3; int386(0x10, &r, &r); puts("VMDESK: not enough memory"); return 0; }
-    memset(shown, 0xFE, (u32)SW * SH);
+    load();
+    if ((k = set_screen()) == -1) { r.x.eax = 3; int386(0x10, &r, &r); puts("VMDESK: the desktop needs a VESA 2.0 card (640x480, 256 colors, linear)"); return 0; }
+    if (k) { r.x.eax = 3; int386(0x10, &r, &r); puts("VMDESK: not enough memory"); return 0; }
     LOW[1000] = 0xB0; LOW[1001] = 3; LOW[1002] = 0xCF;    /* an empty drive: "fail", not DOS's question under the picture (mov al, 3; iret) */
     r.x.eax = 0x200; r.x.ebx = 0x24; int386(0x31, &r, &r); old24s = r.w.cx; old24o = r.w.dx;
     r.x.eax = 0x201; r.x.ebx = 0x24; r.x.ecx = lowseg; r.x.edx = 1000; int386(0x31, &r, &r);
-    for (i = 0; i < 256; i++) dac(i, art_pal[i * 3], art_pal[i * 3 + 1], art_pal[i * 3 + 2]);
-    load(); desk_colors(); mouse_init();
+    mouse_init();
     sprintf(st, "%sDESK.WIN", dir);             /* the windows as they were when a game was started */
     if ((f = fopen(st, "rb"))) { if (fread(&nW, sizeof nW, 1, f) != 1 || nW < 0 || nW > MAXW || (int)fread(Wn, sizeof Wn[0], nW, f) != nW || !fread(fdir, sizeof fdir, 1, f)) { nW = 0; fdir[0] = 0; } else { int k; char d[80]; if (fread(&k, sizeof k, 1, f) == 1 && fread(d, sizeof d, 1, f) == 1 && k == 1 && !kept) { kept = 1; memcpy(kept_dir, d, sizeof d); } mines_keep(f, 0); } fclose(f); remove(st); for (i = 0; i < nW; i++) if (Wn[i].type == W_FILES) { int s = Wn[i].sel, c = Wn[i].scroll; read_dir(); if (s < nF) { Wn[i].sel = s; Wn[i].scroll = c; } } while (top() && modal(top()->type)) close_win(top()->type); }
+    fit_windows();
     while (!quit) {
-        int ev = input();
-        wtitle[0] = 0;                          /* (set by what is started in this round) */
+        int ev;
+        if (new_res) {
+            int ow = SW, oh = SH; new_res = 0; nP = 0; vol_open = 0; held = -1;
+            if (set_screen()) { quit = 2; break; }
+            mx = mx * SW / ow; my = my * SH / oh; fit_windows(); dirty = 1;
+        }
+        ev = input();
+        wtitle[0] = 0; wfull = 0;                   /* (set by what is started in this round) */
         if (replay == 1 && down) replay = 0;    /* the button is still down: that's the click */
         if (replay) {
             mx = rep_x * SW >> 15; my = rep_y * SH >> 15; dirty = 1;

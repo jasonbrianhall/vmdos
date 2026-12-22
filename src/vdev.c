@@ -849,10 +849,10 @@ void vkbd_real_scancode(u8 sc)
         return;
     }
     if (((alt && !ctrl) || hot) && k == 0x1C) {               /* Alt+Enter or Ctrl+Shift+Enter, DOS in a window: the whole screen and back (video.c) */
-        int video_window_key(void);
+        int video_window_key(int hot);
         static int took;
         if (!up && took) return;                              /* (repeats) */
-        if (!up && video_window_key()) { took = 1; return; }
+        if (!up && video_window_key(hot != 0)) { took = 1; return; }
         if (up && took) { took = 0; return; }
     }
     if (hot && k == 0x3B) {                                   /* Ctrl+Shift+F1: DOS in a window: the mouse out of a game, or back (video.c) */
