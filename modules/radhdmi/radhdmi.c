@@ -21,7 +21,14 @@
      DCN 1.0, 2.0, 2.1      Ryzen 2000G..5000G and their laptops, RX 5000
      DCN 3.0, 3.1.x         RX 6000, Ryzen 6000/7000, Steam Deck
      DCN 3.1.4, 3.2         Ryzen 7040/8040, RX 7000
-   Older cards (DCE: RX 400/500, Vega, R9 ...) have other registers.
+   and the display engine before it, whose encoders and audio are the same
+   ones at other addresses, and whose scaler is another (not yet tried on a
+   real card):
+     DCE 8                  HD 7790, R7 260, R9 290/390; A-series of 2014, Athlon 5350
+     DCE 10, 11             R9 285/380, Fury; A-series of 2015-17
+     DCE 11.2               RX 400/500
+     DCE 12                 RX Vega, Radeon VII
+   Older ones (DCE 6: HD 7000, R9 270/280) have their registers elsewhere.
 
    VMMOD LOAD radhdmi       load it: sound on every HDMI monitor lit
    VMMOD radhdmi            what it found and did
@@ -62,7 +69,7 @@ typedef uint32_t u32;
 #define SEG1(o)                 (0x00C0u + (o))
 #define SEG2(o)                 (0x34C0u + (o))
 
-#define OTG(i, o)               (SEG2(o) + 0x80u * (i))
+#define OTG(i, o)               otg_reg((u32)(i), o)    /* (DCE's CRTC the same way) */
 #define OTG_H_TOTAL             0x1B2A
 #define OTG_H_BLANK             0x1B2B              /* start 14:0, end 30:16 */
 #define OTG_V_TOTAL             0x1B2F
@@ -74,10 +81,10 @@ typedef uint32_t u32;
 #define DCCG_AUDIO_DTO0_PHASE   SEG1(0xAC)
 #define DCCG_AUDIO_DTO0_MODULE  SEG1(0xAD)
 
-#define AZ_INDEX(e)             SEG2(0x386u + 6u * (e))     /* audio endpoint e: a codec pin */
-#define AZ_DATA(e)              SEG2(0x387u + 6u * (e))
-#define AZ_SIZE_RATES           SEG2(0x40B)
-#define AZ_POWER_STATES         SEG2(0x40D)
+#define AZ_INDEX(e)             (D ? D->az + D->azstep * (u32)(e) : SEG2(0x386u + 6u * (u32)(e)))   /* audio endpoint e: a codec pin */
+#define AZ_DATA(e)              (AZ_INDEX(e) + 1)
+#define AZ_SIZE_RATES           (D ? D->azrates : SEG2(0x40B))
+#define AZ_POWER_STATES         (AZ_SIZE_RATES + 2)
 #define  AZI_SPEAKERS           0x25
 #define   SPK_HDMI              (1u << 16)
 #define   SPK_DP                (1u << 17)
@@ -89,7 +96,7 @@ typedef uint32_t u32;
 #define   HP_AUDIO_ENABLED      (1u << 31)          /* the monitor is there */
 #define  AZI_CONFIG_DEFAULT     0x56                /* 31:30 = 1: not connected */
 
-#define DDC(p, r)               (SEG2(0x28D0u) + 4u * (p) + (r))   /* clock bit 0, data bit 8 */
+#define DDC(p, r)               ((D ? D->ddc : SEG2(0x28D0u)) + 4u * (u32)(p) + (r))   /* clock bit 0, data bit 8 */
 #define  DDC_MASK               0                   /* 1: the pin is ours */
 #define   DDC_PULLDOWN          (1u << 4 | 1u << 12)
 #define   DDC_AUX_MODE          (1u << 16)          /* the pad is DisplayPort's AUX */
@@ -124,6 +131,30 @@ static const struct layout dcn30 = {
 static const struct layout dcn32 = {
     0x208B, 0x20B1, 0x2094, 0x2098, 0x2099, 0x209A, 0x209B, 0x209F, 0x209E, 0x20A7, 0x2096, 0x2097, 0x20A8, 0x20B0,
     0x2085, 0x2082, 0x2075, 0x2078, 0x2079, 0x207F, 0x2083, 0x2087, 0x2068, 0x20DF };
+/* DCE 8 has them in another order (from its DIG 0's start); 10 on, dcn1's */
+static const struct layout dce8 = {
+    0x00, 0x50, 0x0C, 0x10, 0x11, 0x12, 0x13, 0x30, 0x16, 0, 0x0E, 0x0F, 0x37, 0,
+    0x4F, 0x4B, 0x17, 0x41, 0x42, 0x48, 0x4D, 0, 0, 0x83 };
+#define AFMT_AVI_INFO0          (L == &dce8 ? 0x21 : 0x2086)    /* DCE: the AVI InfoFrame's own registers, 4 of them */
+#define  AVI_SEND               3u                  /* INFOFRAME_CONTROL0: send it, in every frame */
+
+/* DCE: where the blocks are (dce_*_d.h; DCE 12's in segment 2). A pipe's
+   registers (surface, scaler, CRTC) are pipe[i] further on. */
+struct dce {
+    u8 major, minor, v12, noclock;                  /* noclock: no AFMT_CNTL, the formatter's clock always on */
+    u32 dig; u16 digs[7], pipe[6];
+    u16 az, azstep, azrates, azgate; u32 ddc, fbloc;    /* the audio endpoints, the DDC pins, where video memory is */
+};
+#define DIGS10  { 0, 0x100, 0x200, 0x300, 0x400, 0x500, 0xA00 }
+#define PIPES10 { 0, 0x200, 0x400, 0x2600, 0x2800, 0x2A00 }
+static const struct dce d8   = { 8, 0, 0, 1, 0x1C00, { 0, 0x300, 0x2600, 0x2900, 0x2C00, 0x2F00, 0x3200 }, { 0, 0x300, 0x2600, 0x2900, 0x2C00, 0x2F00 },
+                                 0x1780, 6, 0x17D8, 0x17B9, 0x194C, 0x809 };
+static const struct dce d10  = { 10, 0, 0, 1, 0x4A00 - 0x2068, DIGS10, PIPES10, 0x17A8, 4, 0x182D, 0x17E4, 0x4868, 0x809 };
+static const struct dce d11  = { 11, 0, 0, 0, 0x4A00 - 0x2068, DIGS10, PIPES10, 0x17A8, 4, 0x182D, 0x17E4, 0x4868, 0x809 };
+static const struct dce d112 = { 11, 2, 0, 0, 0x4A00 - 0x2068, DIGS10, PIPES10, 0x17A8, 4, 0x182D, 0x17E4, 0x4868, 0x809 };
+static const struct dce d12  = { 12, 0, 1, 0, SEG2(0x187E) - 0x2068, { 0, 0x100, 0x200, 0x300, 0x400, 0x500, 0x600 }, { 0, 0x200, 0x400, 0x600, 0x800, 0xA00 },
+                                 SEG2(0x480), 6, SEG2(0x505), SEG2(0x4BC), SEG2(0x20E6), SEG2(0x126) };
+
 /* DCN 1 and 2: generic packets in the AFMT */
 #define AFMT_VBI                0x20AB              /* 31:28 the packet's index */
 #define AFMT_VBI1               0x20E7
@@ -135,7 +166,7 @@ static const struct layout dcn32 = {
 #define VPG_STATUS              4
 #define VPG_MEM                 5
 
-struct chip { const char *name; u8 major, minor, digs, ddcs; const struct layout *l; u16 ids[16]; };   /* how many DIGs, DDC ports */
+struct chip { const char *name; u8 major, minor, digs, ddcs; const struct layout *l; u16 ids[24]; const struct dce *d; };   /* how many DIGs, DDC ports; DCE is as DCN 1 where d isn't asked */
 /* Linux: amdgpu_drv.c's table; from Ryzen 7000 and RX 7000 on, by what each id is */
 static const struct chip chips[] = {
     { "Raven/Picasso",       1, 0, 6, 6, &dcn1, { 0x15DD, 0x15D8 } },
@@ -150,6 +181,25 @@ static const struct chip chips[] = {
     { "Raphael/Mendocino",   3, 1, 5, 5, &dcn30, { 0x164E, 0x13C0, 0x1506 } },
     { "Phoenix",             3, 1, 5, 5, &dcn32, { 0x15BF, 0x15C8, 0x1900, 0x1901 } },
     { "Navi 31/32/33",       3, 2, 5, 5, &dcn32, { 0x744C, 0x7448, 0x745E, 0x7470, 0x747E, 0x7480, 0x7483, 0x7489, 0x7499 } },
+    { "Bonaire",             1, 0, 6, 6, &dce8, { 0x6640, 0x6641, 0x6646, 0x6647, 0x6649, 0x6650, 0x6651, 0x6658, 0x665C, 0x665D, 0x665F }, &d8 },
+    { "Hawaii",              1, 0, 6, 6, &dce8, { 0x67A0, 0x67A1, 0x67A2, 0x67A8, 0x67A9, 0x67AA, 0x67B0, 0x67B1, 0x67B8, 0x67B9, 0x67BA, 0x67BE }, &d8 },
+    { "Kaveri",              1, 0, 7, 6, &dce8, { 0x1304, 0x1305, 0x1306, 0x1307, 0x1309, 0x130A, 0x130B, 0x130C, 0x130D, 0x130E, 0x130F, 0x1310,
+                                                  0x1311, 0x1312, 0x1313, 0x1315, 0x1316, 0x1317, 0x1318, 0x131B, 0x131C, 0x131D }, &d8 },
+    { "Kabini",              1, 0, 6, 6, &dce8, { 0x9830, 0x9831, 0x9832, 0x9833, 0x9834, 0x9835, 0x9836, 0x9837, 0x9838, 0x9839, 0x983A, 0x983B,
+                                                  0x983C, 0x983D, 0x983E, 0x983F }, &d8 },
+    { "Mullins",             1, 0, 6, 6, &dce8, { 0x9850, 0x9851, 0x9852, 0x9853, 0x9854, 0x9855, 0x9856, 0x9857, 0x9858, 0x9859, 0x985A, 0x985B,
+                                                  0x985C, 0x985D, 0x985E, 0x985F }, &d8 },
+    { "Tonga",               1, 0, 7, 6, &dcn1, { 0x6920, 0x6921, 0x6928, 0x6929, 0x692B, 0x692F, 0x6930, 0x6938, 0x6939 }, &d10 },
+    { "Fiji",                1, 0, 7, 6, &dcn1, { 0x7300, 0x730F }, &d10 },
+    { "Carrizo",             1, 0, 7, 6, &dcn1, { 0x9870, 0x9874, 0x9875, 0x9876, 0x9877 }, &d11 },
+    { "Stoney",              1, 0, 7, 6, &dcn1, { 0x98E4 }, &d11 },
+    { "Polaris 10/20/30",    1, 0, 6, 6, &dcn1, { 0x67C0, 0x67C1, 0x67C2, 0x67C4, 0x67C7, 0x67C8, 0x67C9, 0x67CA, 0x67CC, 0x67CF, 0x67D0, 0x67DF, 0x6FDF }, &d112 },
+    { "Polaris 11/21",       1, 0, 5, 5, &dcn1, { 0x67E0, 0x67E1, 0x67E3, 0x67E7, 0x67E8, 0x67E9, 0x67EB, 0x67EF, 0x67FF }, &d112 },
+    { "Polaris 12",          1, 0, 5, 5, &dcn1, { 0x6980, 0x6981, 0x6985, 0x6986, 0x6987, 0x6995, 0x6997, 0x699F }, &d112 },
+    { "Vega M",              1, 0, 6, 6, &dcn1, { 0x694C, 0x694E, 0x694F }, &d112 },
+    { "Vega 10",             1, 0, 6, 6, &dcn1, { 0x6860, 0x6861, 0x6862, 0x6863, 0x6864, 0x6867, 0x6868, 0x6869, 0x686A, 0x686B, 0x686C, 0x686D, 0x686E, 0x686F, 0x687F }, &d12 },
+    { "Vega 12",             1, 0, 6, 6, &dcn1, { 0x69A0, 0x69A1, 0x69A2, 0x69A3, 0x69AF }, &d12 },
+    { "Vega 20",             1, 0, 6, 6, &dcn1, { 0x66A0, 0x66A1, 0x66A2, 0x66A3, 0x66A4, 0x66A7, 0x66AF }, &d12 },
 };
 
 /* --------------------------------------------------------------- state */
@@ -158,6 +208,7 @@ static struct vmd_pci gpu;
 static u16 gpu_dev;
 static const struct chip *C;
 static const struct layout *L;
+static const struct dce *D;                         /* 0: DCN */
 
 struct mode { u32 clock; u16 hdisp, htot, vdisp, vtot; u8 vic; };   /* clock: kHz */
 struct sink {
@@ -220,8 +271,29 @@ static inline u32 rd(u32 r) { return ((volatile u32 *)mmio)[r]; }
 static inline void wr(u32 r, u32 v) { ((volatile u32 *)mmio)[r] = v; }
 #endif
 static inline void mask(u32 r, u32 m, u32 v) { wr(r, (rd(r) & ~m) | v); }
-#define DIG(i, r)               (SEG2(L->r) + 0x100u * (u32)(i))
-#define DIGX(i, o)              (SEG2(o) + 0x100u * (u32)(i))
+#define DIG(i, r)               DIGX(i, L->r)
+#define DIGX(i, o)              (D ? D->dig + D->digs[i] + (o) : SEG2(o) + 0x100u * (u32)(i))
+
+/* DCE: register o (as DCE 8 to 11 number it) of pipe i */
+static u32 dreg(u32 i, u32 o)
+{
+    if (D->v12)                                     /* the same registers, a few gaps closed or opened */
+        o = SEG2(0) + o - (o >= 0x1B80 || (o >= 0x1B5C && o <= 0x1B5F) ? 0x14AD : o == 0x1B53 ? 0x14A8 : o == 0x1B73 ? 0x14A7 : 0x14A6);
+    return o + D->pipe[i];
+}
+static u32 otg_reg(u32 i, u32 o)
+{
+    if (!D) return SEG2(o) + 0x80u * i;
+    if (i > 5) i = 5;
+    return dreg(i, o == OTG_H_TOTAL ? 0x1B80 : o == OTG_H_BLANK ? 0x1B81 : o == OTG_V_TOTAL ? 0x1B87 : o == OTG_V_BLANK ? 0x1B8D :
+                   o == OTG_CONTROL ? 0x1B9C : 0x1BA6);     /* the last: the frame counter */
+}
+static const char *engine(void)                     /* "DCN 2.1", "DCE 11.2" */
+{
+    static char b[12];
+    snprintf(b, sizeof b, D ? "DCE %u.%u" : "DCN %u.%u", D ? D->major : C->major, D ? D->minor : C->minor);
+    return b;
+}
 
 static u32 az_rd(int e, u32 i) { wr(AZ_INDEX(e), i); return rd(AZ_DATA(e)); }
 static void az_wr(int e, u32 i, u32 v) { wr(AZ_INDEX(e), i); wr(AZ_DATA(e), v); }
@@ -523,7 +595,7 @@ static int mem_on;
 static u32 fw_mem;
 static void memory_on(void)
 {
-    if (mem_on) return;
+    if (mem_on || D) return;                        /* (DCE: Linux leaves it to the hardware) */
     fw_mem = rd(DIO_MEM_CTRL);
     u32 s = rd(DIO_MEM_STATUS), s1 = L->vpg ? 0 : rd(DIO_MEM_STATUS1);
     wr(DIO_MEM_CTRL, 0);
@@ -577,6 +649,17 @@ static void send_avi(struct link *l)
     u8 sum = 0;
     for (int i = 0; i < 17; i++) sum += f[i];
     f[3] = (u8)(0x100 - sum);
+    if (D) {                                        /* Linux: dce110_stream_encoder_update_hdmi_info_packets */
+        u32 r = DIGX(l->fe, AFMT_AVI_INFO0), w[4];
+        memset(w, 0, sizeof w);
+        for (int i = 3; i < 17; i++) w[(i - 3) / 4] |= (u32)f[i] << (8 * ((i - 3) & 3));
+        w[3] |= (u32)f[1] << 24;                    /* its version */
+        for (u32 i = 0; i < 4; i++) wr(r + i, w[i]);
+        mask(DIG(l->fe, info1), 0x3F, 2);
+        mask(DIG(l->fe, info0), AVI_SEND, AVI_SEND);
+        l->our_avi = 1;
+        return;
+    }
     if (C->major > 1) mask(DIG(l->fe, db), 1u << 12, 1u << 12);      /* no double buffering */
     packet0(l->fe, f, 17);
     if (C->major == 1) {
@@ -594,7 +677,7 @@ static void send_avi(struct link *l)
 static void hdmi_mode(struct link *l)
 {
     int fe = l->fe;
-    mask(DIG(fe, afmt), 1, 1);                      /* the formatter's clock */
+    if (!D || !D->noclock) mask(DIG(fe, afmt), 1, 1);       /* the formatter's clock */
     if (L->amem) mask(DIG(fe, amem), 0x30, 0);      /* its memory not forced off */
     udelay(10);
     /* CTL0 is on in the preamble before every data island (HDMI 1.4b, 5.2.1.1):
@@ -605,7 +688,7 @@ static void hdmi_mode(struct link *l)
         mask(DIG(fe, hdmi), 0x3100001F, 0x19);      /* packets, 24 bits, no scrambling */
         send_avi(l);
         mask(DIG(l->be, be), 7u << 16, (u32)MODE_HDMI << 16);
-    } else if (!(l->fw_gen0 & 2)) {
+    } else if (!(l->fw_gen0 & 2) && !(D && (l->fw_info0 & AVI_SEND))) {
         send_avi(l);                                /* HDMI, but nothing says what the picture is */
     }
     mask(DIG(fe, vbi), 0x1000, 0x31);               /* General Control every frame, null packets; no ACP */
@@ -706,7 +789,7 @@ static void link_off(struct link *l)                /* sound off, HDMI mode as t
     az_wr(l->ep, AZI_HOT_PLUG, az_rd(l->ep, AZI_HOT_PLUG) & ~(HP_AUDIO_ENABLED | HP_CLOCK_ON));
     wr(DIG(fe, info0), l->fw_info0);
     mask(DIG(fe, acrp), 1u << 12, 0);
-    if (l->our_avi) { wr(DIG(fe, gen0), l->fw_gen0); wr(DIG(fe, gen1), l->fw_gen1); wr(DIG(fe, db), l->fw_db & 0x1000); }
+    if (l->our_avi && !D) { wr(DIG(fe, gen0), l->fw_gen0); wr(DIG(fe, gen1), l->fw_gen1); wr(DIG(fe, db), l->fw_db & 0x1000); }
     wr(DIG(fe, vbi), l->fw_vbi);
     wr(DIG(fe, apkt), l->fw_apkt);
     if (l->dvi) {
@@ -909,7 +992,7 @@ static int hdmi_on(void)
         if (!n) audio_clock(l);
         mask(DIG(l->fe, pkt), 1, 1);                /* samples */
         l->on = 1;
-        u32 b = rd(DIG(l->be, be)), a = rd(DIG(l->fe, afmt)), h = az_rd(l->ep, AZI_HOT_PLUG);
+        u32 b = rd(DIG(l->be, be)), a = D && D->noclock ? 1 : rd(DIG(l->fe, afmt)), h = az_rd(l->ep, AZI_HOT_PLUG);
         if ((b >> 16 & 7) != MODE_HDMI || !(a & 1) || !(h & HP_AUDIO_ENABLED) || h == 0xFFFFFFFF) {
             say("DIG %c: the card didn't take it (BE %08x, AFMT %08x, endpoint %08x)", 'A' + l->be, b, a, h);
             link_off(l);
@@ -984,9 +1067,49 @@ static void planes_of(void)
     P = C->major == 1 ? &pr10 : C->major == 2 ? &pr20 : C->minor == 0 ? &pr30 : C->minor == 2 ? &pr32 : L == &dcn32 ? &pr314 : &pr31;
 }
 
+/* DCE: a pipe is one of each: surface (DCP), scaler (SCL), blender (BLND),
+   timing (CRTC). Linux: dce_mem_input.c, dce_transform.c, dce_hwseq.c. */
+#define GRPH_ENABLE             0x1A00
+#define GRPH_CONTROL            0x1A01              /* 1:0 depth (2: 32 bits), 10:8 format, 23:20 (DCE 12: 24:20) tiling */
+#define GRPH_SWAP               0x1A03              /* 5:4 red's channel, 9:8 blue's */
+#define GRPH_ADDR               0x1A04
+#define GRPH_PITCH              0x1A06              /* pixels */
+#define GRPH_ADDR_HIGH          0x1A07
+#define GRPH_OFFSET_X           0x1A09              /* then y */
+#define DSCL_MODE               0x1B42              /* 1:0: 0 bypass, 1 RGB; 4 (DCE 10 on) the scaler on */
+#define DSCL_TAPS               0x1B43
+#define DSCL_CONTROL            0x1B44              /* 0: past the edge, the edge again */
+#define DSCL_BYPASS             0x1B45
+#define DSCL_AUTO               0x1B47
+#define DSCL_H_FILTER           0x1B48              /* 8: bilinear, without the coefficient RAM; then ratio, init */
+#define DSCL_V_FILTER           0x1B4B
+#define DSCL_SHARP              0x1B53
+#define D_VP_START              0x1B5C              /* x << 16 | y; then size, width << 16 | height */
+#define D_VP_SIZE               0x1B5D
+#define D_OVERSCAN              0x1B5E              /* left << 16 | right; then top << 16 | bottom */
+#define BLND_CONTROL            0x1B6D              /* 9:8: 0 this pipe's picture alone */
+#define BLND_LOCK               0x1B73
+
+static void dce_find_pipes(void)
+{
+    npipes = 0;
+    for (u32 i = 0; i < 6; i++) {
+        u32 c = rd(OTG(i, OTG_CONTROL));
+        if (c == 0xFFFFFFFF || !(c & 1) || !(rd(dreg(i, GRPH_ENABLE)) & 1)) continue;
+        if (rd(dreg(i, BLND_CONTROL)) & 0x300) { say("OTG %d: two pictures blended", (int)i); continue; }
+        struct pipe *q = &pipes[npipes++];
+        u32 hb = rd(OTG(i, OTG_H_BLANK)), vb = rd(OTG(i, OTG_V_BLANK));
+        q->otg = q->dpp = q->mpcc = q->opp = (int)i;
+        q->w = (hb & 0x3FFF) - (hb >> 16 & 0x3FFF);
+        q->h = (vb & 0x3FFF) - (vb >> 16 & 0x3FFF);
+        q->surf = (uint64_t)(rd(dreg(i, GRPH_ADDR_HIGH)) & 0xFF) << 32 | (rd(dreg(i, GRPH_ADDR)) & ~0xFFu);
+    }
+}
+
 /* Every OTG on, back to the surface it shows */
 static void find_pipes(void)
 {
+    if (D) { dce_find_pipes(); return; }
     npipes = 0;
     for (int o = 0; o < 6; o++) {
         u32 c = rd(OTG(o, OTG_CONTROL));
@@ -1014,18 +1137,31 @@ static void find_pipes(void)
 /* The framebuffer pipe q shows, as the CPU sees it. 0: s filled */
 static int pipe_screen(const struct pipe *q, struct vmd_screen *s)
 {
-    int d = q->dpp;
-    u32 cfg = rd(HUBP(d, SURF_CONFIG)), til = rd(HUBP(d, SURF_TILING)), sz = rd(HUBP(d, VP_SIZE)), x = rd(HUBPRET(d));
-    u32 base = rd(SEG2(P->fbloc)) & 0xFFFFFF, top = rd(SEG2(P->fbloc) + 1) & 0xFFFFFF;
+    int d = q->dpp, plain, swapped;
+    u32 cfg, til, sz, base, top;
+    if (D) {
+        u32 p = (u32)d, x = rd(dreg(p, GRPH_SWAP)), v = rd(dreg(p, D_VP_SIZE)), f = rd(D->fbloc);
+        cfg = rd(dreg(p, GRPH_CONTROL)); til = cfg >> 20 & (D->v12 ? 31 : 15);
+        sz = v << 16 | v >> 16;                     /* as DCN has it: height, width */
+        base = f & 0xFFFF; top = f >> 16;
+        plain = (cfg & 0x703) == 2 && til <= (D->v12 ? 0u : 1u) && !rd(dreg(p, GRPH_OFFSET_X)) && !rd(dreg(p, GRPH_OFFSET_X + 1));
+        swapped = (x >> 4 & 3) == 2 && (x >> 8 & 3) == 2;
+    } else {
+        u32 x = rd(HUBPRET(d));
+        cfg = rd(HUBP(d, SURF_CONFIG)); til = rd(HUBP(d, SURF_TILING)); sz = rd(HUBP(d, VP_SIZE));
+        base = rd(SEG2(P->fbloc)) & 0xFFFFFF; top = rd(SEG2(P->fbloc) + 1) & 0xFFFFFF;
+        plain = (cfg & 0x7F) == 8 && !(cfg & 0x700) && !(til & 0x1F);
+        swapped = (x >> 22 & 3) == 2 && (x >> 20 & 3) == 3;
+    }
     uint64_t bar = (uint64_t)K->pci_read(&gpu, 0x14) << 32 | (K->pci_read(&gpu, 0x10) & ~15u), mc = (uint64_t)base << 24;
     if ((K->pci_read(&gpu, 0x10) & 6) != 4) bar &= 0xFFFFFFFF;
     memset(s, 0, sizeof *s);
     s->w = sz & 0x3FFF; s->h = sz >> 16 & 0x3FFF;
-    s->pitch = ((rd(SURF_PITCH(d)) & 0x3FFF) + 1) * 4;
+    s->pitch = D ? (rd(dreg((u32)d, GRPH_PITCH)) & 0x7FFF) * 4 : ((rd(SURF_PITCH(d)) & 0x3FFF) + 1) * 4;
     s->bpp = 32;
     s->rpos = 16; s->gpos = 8; s->bpos = 0;
-    if ((x >> 22 & 3) == 2 && (x >> 20 & 3) == 3) { s->rpos = 0; s->bpos = 16; }
-    if ((cfg & 0x7F) != 8 || (cfg & 0x700) || (til & 0x1F)) { say("OTG %d: its picture isn't plain 32-bit color (%08x, tiling %08x)", q->otg, cfg, til); return -1; }
+    if (swapped) { s->rpos = 0; s->bpos = 16; }
+    if (!plain) { say("OTG %d: its picture isn't plain 32-bit color (%08x, tiling %08x)", q->otg, cfg, til); return -1; }
     if (!bar || q->surf < mc || q->surf >= (uint64_t)(top + 1) << 24 || q->surf - mc + s->pitch * s->h > 256u << 20) {
         say("OTG %d: its picture at %x%08x isn't where the CPU reaches (video memory at %x000000, BAR 0 %x%08x)", q->otg,
             (u32)(q->surf >> 32), (u32)q->surf, base, (u32)(bar >> 32), (u32)bar);
@@ -1107,14 +1243,57 @@ static int frames(int o, u32 n)                     /* n frames pass; -1: the ti
 /* Does the output run out of pixels? 1: in the 2 frames after a clear; -1: it stands */
 static int runs_dry(int o)
 {
+    if (D) return frames(o, 2);                     /* (DCE: only whether it runs) */
     mask(OPTC(o, OPTC_GLOBAL), 1u << 12, 1u << 12);
     int e = frames(o, 2);                           /* (one with a change in it doesn't count) */
     mask(OPTC(o, OPTC_GLOBAL), 1u << 12, 0);
     if (e || frames(o, 2)) return -1;
     return rd(OPTC(o, OPTC_GLOBAL)) >> 10 & 1;
 }
+/* DCE's scaler: a pipe's registers scaling changes, as dreg numbers them */
+static const u16 keep_dce[] = { DSCL_MODE, DSCL_TAPS, DSCL_CONTROL, DSCL_BYPASS, DSCL_AUTO, DSCL_H_FILTER, DSCL_H_FILTER + 1, DSCL_H_FILTER + 2,
+                                DSCL_V_FILTER, DSCL_V_FILTER + 1, DSCL_V_FILTER + 2, DSCL_SHARP, D_VP_START, D_VP_SIZE, D_OVERSCAN, D_OVERSCAN + 1 };
+#define NKEEPD ((int)(sizeof keep_dce / sizeof keep_dce[0]))
+typedef char keep_fits[NKEEPD <= NKEEP ? 1 : -1];   /* (in scaled.scl) */
+
+/* Linux: dce_pipe_control_lock: it all changes in one vertical blank */
+static void dce_lock(u32 p, int on)
+{
+    u32 bits = 1u | 1u << 28 | (D->major >= 10 ? 1u << 29 | 1u << 31 : 0);     /* surface, scaler; blender, all together */
+    mask(dreg(p, BLND_LOCK), bits, on ? bits : 0);
+    if (!on && D->major == 11) wr(OTG(p, OTG_H_BLANK), rd(OTG(p, OTG_H_BLANK)));   /* Carrizo: "blnd_crtc_trigger" */
+}
+/* Linux: dce_transform_set_scaler, with two taps each way */
+static void dce_scale(const struct scaled *q, const struct pipe *t, u32 sx, u32 sy, u32 sw, u32 sh, u32 x, u32 y, u32 w, u32 h)
+{
+    u32 p = (u32)q->dpp, hr = (u32)(((uint64_t)sw << 24) / w) & ~31u, vr = (u32)(((uint64_t)sh << 24) / h) & ~31u;
+    dce_lock(p, 1);
+    wr(dreg(p, DSCL_SHARP), 0);
+    wr(dreg(p, D_OVERSCAN), x << 16 | (t->w - x - w));
+    wr(dreg(p, D_OVERSCAN + 1), y << 16 | (t->h - y - h));
+    wr(dreg(p, DSCL_BYPASS), 0);
+    wr(dreg(p, DSCL_TAPS), 1u << 8 | 1);
+    mask(dreg(p, DSCL_MODE), D->major >= 10 ? 0x13 : 3, D->major >= 10 ? 0x11 : 1);
+    wr(dreg(p, DSCL_CONTROL), 1);
+    wr(dreg(p, DSCL_AUTO), 0);
+    wr(dreg(p, DSCL_H_FILTER), 1u << 8);
+    wr(dreg(p, DSCL_V_FILTER), 1u << 8);
+    wr(dreg(p, DSCL_H_FILTER + 1), hr);
+    wr(dreg(p, DSCL_V_FILTER + 1), vr);
+    wr(dreg(p, DSCL_H_FILTER + 2), (hr >> 1) + (3u << 23));         /* (ratio + 2 taps + 1) / 2 */
+    wr(dreg(p, DSCL_V_FILTER + 2), (vr >> 1) + (3u << 23));
+    wr(dreg(p, D_VP_START), sx << 16 | sy);
+    wr(dreg(p, D_VP_SIZE), sw << 16 | sh);
+    dce_lock(p, 0);
+}
 static void pipe_restore(const struct scaled *q)
 {
+    if (D) {
+        dce_lock((u32)q->dpp, 1);
+        for (int i = 0; i < NKEEPD; i++) wr(dreg((u32)q->dpp, keep_dce[i]), q->scl[i]);
+        dce_lock((u32)q->dpp, 0);
+        return;
+    }
     otg_lock(q->otg, 1);
     for (int i = 0; i < NKEEP; i++) wr(DSCL(q->dpp, keep_scl[i]), q->scl[i]);
     for (u32 i = 0; i < 6; i++) wr(HUBP(q->dpp, VP_START) + (i ^ 1), q->vp[i ^ 1]);
@@ -1128,6 +1307,7 @@ static void pipe_scale(const struct scaled *q, const struct pipe *t, u32 sx, u32
     u32 w = (dw * q->bw / full_w) & ~1u, h = (dh * q->bh / full_h) & ~1u;
     u32 hr = (u32)(((uint64_t)sw << 24) / w) & ~31u, vr = (u32)(((uint64_t)sh << 24) / h) & ~31u;
     u32 hi = (hr >> 1) + (3u << 23), vi = (vr >> 1) + (3u << 23);   /* (ratio + 2 taps + 1) / 2 */
+    if (D) { dce_scale(q, t, sx, sy, sw, sh, x, y, w, h); return; }
     otg_lock(q->otg, 1);
     wr(HUBP(d, VP_SIZE), sh << 16 | sw);     wr(HUBP(d, VP_START), sy << 16 | sx);
     wr(HUBP(d, VP_SIZE) + 4, sh << 16 | sw); wr(HUBP(d, VP_START) + 4, sy << 16 | sx);
@@ -1171,6 +1351,14 @@ static void path_log(void)
 {
     static int done;
     if (done++) return;
+    if (D) {
+        for (u32 o = 0; o < 6; o++)
+            printf("radhdmi: path %u: CRTC %08x | surface %08x %08x at %x%08x pitch %u | scaler %08x viewport %08x %08x overscan %08x %08x blend %08x\n", o,
+                   rd(OTG(o, OTG_CONTROL)), rd(dreg(o, GRPH_ENABLE)), rd(dreg(o, GRPH_CONTROL)), rd(dreg(o, GRPH_ADDR_HIGH)), rd(dreg(o, GRPH_ADDR)),
+                   rd(dreg(o, GRPH_PITCH)), rd(dreg(o, DSCL_MODE)), rd(dreg(o, D_VP_START)), rd(dreg(o, D_VP_SIZE)), rd(dreg(o, D_OVERSCAN)),
+                   rd(dreg(o, D_OVERSCAN + 1)), rd(dreg(o, BLND_CONTROL)));
+        return;
+    }
     for (int o = 0; o < C->digs; o++)
         printf("radhdmi: path %d: OTG %08x OPTC %08x mux %08x | mixer %08x %08x %08x %08x lock %08x | HUBP %08x tiling %08x viewport %08x size %08x pitch %08x at %x%08x | DSCL %08x recout %08x %08x auto %08x\n", o,
                rd(OTG(o, OTG_CONTROL)), rd(OPTC(o, OPTC_SOURCE)), rd(P->mux + P->dmux * (u32)o),
@@ -1197,6 +1385,17 @@ static int scaler_show(u32 sx, u32 sy, u32 sw, u32 sh, u32 dx, u32 dy, u32 dw, u
             if ((bad || s.phys != now.phys) && !(npipes == 1 && our_bar(now.phys))) continue;
             struct scaled *q = &scs[nsc];
             q->otg = t->otg; q->dpp = t->dpp; q->mpcc = t->mpcc;
+            if (D) {
+                u32 p = (u32)t->dpp, lr, tb;
+                for (int k = 0; k < NKEEPD; k++) q->scl[k] = rd(dreg(p, keep_dce[k]));
+                lr = rd(dreg(p, D_OVERSCAN)); tb = rd(dreg(p, D_OVERSCAN + 1));
+                q->bx = lr >> 16 & 0x1FFF; q->by = tb >> 16 & 0x1FFF;
+                q->bw = t->w - q->bx - (lr & 0x1FFF); q->bh = t->h - q->by - (tb & 0x1FFF);
+                if (q->bw > t->w || q->bh > t->h) { q->bx = q->by = 0; q->bw = t->w; q->bh = t->h; }
+                if (q->bw < full_w || q->bh < full_h) { say("GPU scaling: OTG %d scales the picture down already", t->otg); continue; }
+                pipes[nsc++] = *t;
+                continue;
+            }
             for (u32 k = 0; k < 3; k++) { q->mix[k] = rd(MPCC(q->mpcc, keep_m[k])); q->bg[k] = rd(MPCC(q->mpcc, M_BG + k)); }
             for (int k = 0; k < NKEEP; k++) q->scl[k] = rd(DSCL(q->dpp, keep_scl[k]));
             for (u32 k = 0; k < 6; k++) q->vp[k] = rd(HUBP(q->dpp, VP_START) + k);
@@ -1220,10 +1419,10 @@ static int scaler_show(u32 sx, u32 sy, u32 sw, u32 sh, u32 dx, u32 dy, u32 dw, u
     for (int i = 0; i < nsc; i++) {                 /* it runs on, and the scaler gets its pixels in time? */
         int o = scs[i].otg, d = 1;
         for (int k = 0; k < 4 && d == 1; k++) d = runs_dry(o);     /* a few frames to settle */
-        u32 m = rd(DSCL(scs[i].dpp, SCL_MODE));
+        u32 m = D ? rd(dreg((u32)scs[i].dpp, DSCL_MODE)) & 3 : rd(DSCL(scs[i].dpp, SCL_MODE));
         if (d == 1 && (dry >> o & 1)) d = 0;
         if (d || (m & 7) != 1) {
-            say("GPU scaling: OTG %d: OPTC %08x, DSCL mode %08x", o, rd(OPTC(o, OPTC_GLOBAL)), m);
+            say("GPU scaling: OTG %d: OPTC %08x, DSCL mode %08x", o, D ? 0 : rd(OPTC(o, OPTC_GLOBAL)), m);
             scale_off();
             path_log();
             no(d < 0 ? "the output stopped" : d ? "the card runs out of pixels" : "the card didn't take it");
@@ -1243,7 +1442,7 @@ static int control(int op, void *vbuf, unsigned len)
     if (op == VMD_CTL_STATUS) {
         int on = 0;
         for (int i = 0; i < nlinks; i++) on += links[i].on;
-        int n = snprintf(buf, len, "radhdmi: Radeon %04x (%s, DCN %u.%u), HDMI sound %s\r\n", gpu_dev, C->name, C->major, C->minor, on ? "on" : "off");
+        int n = snprintf(buf, len, "radhdmi: Radeon %04x (%s, %s), HDMI sound %s\r\n", gpu_dev, C->name, engine(), on ? "on" : "off");
         for (int i = 0; i < nlinks && n + 2 < (int)len; i++) {
             char b[180];
             if (!links[i].on) continue;
@@ -1296,6 +1495,22 @@ static int control(int op, void *vbuf, unsigned len)
                  "radhdmi: color test ON: wrong colors (green, pink) mean the monitor gets the packets; the same again: off" : "radhdmi: color test off");
         return n ? 0 : 1;
     }
+    if (D && !strncmp(cmd, "planes", 6)) {
+        int n = snprintf(buf, len, "FB %08x, BAR 0 %08x %08x", rd(D->fbloc), K->pci_read(&gpu, 0x10), K->pci_read(&gpu, 0x14));
+        if (!sc_on) find_pipes();
+        for (int i = 0; i < npipes && n < (int)len; i++) {
+            u32 p = (u32)pipes[i].dpp;
+            n += snprintf(buf + n, len - n, "\r\nCRTC %u %ux%u: surface %x%08x pitch %u control %08x swap %08x\r\n"
+                          "  viewport %08x %08x overscan %08x %08x lock %08x\r\n"
+                          "  scaler %08x taps %08x auto %08x H %08x %08x %08x V %08x %08x %08x", p, pipes[i].w, pipes[i].h,
+                          (u32)(pipes[i].surf >> 32), (u32)pipes[i].surf, rd(dreg(p, GRPH_PITCH)), rd(dreg(p, GRPH_CONTROL)), rd(dreg(p, GRPH_SWAP)),
+                          rd(dreg(p, D_VP_START)), rd(dreg(p, D_VP_SIZE)), rd(dreg(p, D_OVERSCAN)), rd(dreg(p, D_OVERSCAN + 1)), rd(dreg(p, BLND_LOCK)),
+                          rd(dreg(p, DSCL_MODE)), rd(dreg(p, DSCL_TAPS)), rd(dreg(p, DSCL_AUTO)),
+                          rd(dreg(p, DSCL_H_FILTER)), rd(dreg(p, DSCL_H_FILTER + 1)), rd(dreg(p, DSCL_H_FILTER + 2)),
+                          rd(dreg(p, DSCL_V_FILTER)), rd(dreg(p, DSCL_V_FILTER + 1)), rd(dreg(p, DSCL_V_FILTER + 2)));
+        }
+        return 0;
+    }
     if (!strncmp(cmd, "planes", 6)) {               /* the picture's path */
         int n = snprintf(buf, len, "FB %06x..%06x offset %06x, BAR 0 %08x %08x", rd(SEG2(P->fbloc)), rd(SEG2(P->fbloc) + 1), rd(SEG2(P->fbloc) + 2),
                          K->pci_read(&gpu, 0x10), K->pci_read(&gpu, 0x14));
@@ -1337,10 +1552,10 @@ static int control(int op, void *vbuf, unsigned len)
                           'A' + l->be, f, l->otg, l->m.hdisp, l->m.vdisp, l->m.htot, l->m.vtot, l->hz_seen,
                           rd(DIG(f, fe)), rd(DIG(f, hdmi)), l->fw_hdmi, rd(DIG(f, vbi)), rd(DIG(f, gen0)), rd(DIG(f, gen1)), rd(DIG(f, gc)),
                           rd(DIG(f, info0)), rd(DIG(f, info1)), rd(DIG(f, acrp)), rd(DIG(f, acr) + 4), rd(DIG(f, acr) + 5), rd(DIG(f, apkt)),
-                          rd(DIG(f, afmt)), rd(DIG(f, src)), rd(DIG(f, pkt)), rd(DIG(f, pkt2)), L->amem ? rd(DIG(f, amem)) : 0,
+                          D && D->noclock ? 0 : rd(DIG(f, afmt)), rd(DIG(f, src)), rd(DIG(f, pkt)), rd(DIG(f, pkt2)), L->amem ? rd(DIG(f, amem)) : 0,
                           e, az_rd(e, AZI_HOT_PLUG), az_rd(e, AZI_SPEAKERS), az_rd(e, AZI_DESCRIPTOR0), az_rd(e, AZI_CONFIG_DEFAULT),
                           rd(DIG(f, hdmi) + 1), rd(DIG(f, pkt) - 1), rd(DIG(f, acr) + 6) >> 12, rd(DIG(f, acr) + 7) & 0xFFFFF,
-                          rd(SEG2(0x3C2)));
+                          rd(D ? D->azgate : SEG2(0x3C2)));
         }
         return 0;
     }
@@ -1369,7 +1584,7 @@ static int control(int op, void *vbuf, unsigned len)
 static const struct chip *chip_of(u16 dev)
 {
     for (unsigned i = 0; i < sizeof chips / sizeof chips[0]; i++)
-        for (int k = 0; k < 16 && chips[i].ids[k]; k++) if (chips[i].ids[k] == dev) return &chips[i];
+        for (int k = 0; k < 24 && chips[i].ids[k]; k++) if (chips[i].ids[k] == dev) return &chips[i];
     return 0;
 }
 
@@ -1381,11 +1596,12 @@ static int open_card(const struct vmd_pci *d, u32 id)
     C = chip_of(gpu_dev);
     if (!C) { say("Radeon %04x at %02x:%02x.%x isn't one it knows", gpu_dev, d->bus, d->dev, d->fn); return -1; }
     L = C->l;
+    D = C->d;
     planes_of();
     K->pci_write(&gpu, 0x04, (K->pci_read(&gpu, 0x04) & 0xFFFF) | 0x06);   /* memory, bus master */
     mmio = (volatile u8 *)K->map_bar(&gpu, 5, 256 << 10);
     if (!mmio) { say("%04x at %02x:%02x.%x: can't map its registers", gpu_dev, d->bus, d->dev, d->fn); return -1; }
-    say("Radeon %04x at %02x:%02x.%x: %s, DCN %u.%u", gpu_dev, d->bus, d->dev, d->fn, C->name, C->major, C->minor);
+    say("Radeon %04x at %02x:%02x.%x: %s, %s", gpu_dev, d->bus, d->dev, d->fn, C->name, engine());
     return 0;
 }
 

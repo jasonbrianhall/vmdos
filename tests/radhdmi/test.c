@@ -9,6 +9,7 @@
 #include <stdint.h>
 #include "vmdlib.h"                     /* its names are libc's; only the declarations */
 #include "refs.h"
+#include "refs_dce.h"
 
 static uint32_t reg[(256 << 10) / 4];
 static const struct ref *X;             /* the chip's display version */
@@ -121,6 +122,8 @@ static uint32_t vidx[2];
 static uint32_t gsp[2][9];              /* generic packet 0 as written */
 static int refuse_be;
 static const struct pref *Y;
+static const struct dcepath *Z;         /* a DCE card */
+static uint32_t dshown[6][32];           /* what its pipes show, latched at the unlock */
 static uint32_t shown[2][16], planes_wr;    /* what each pipe shows: latched at its timing's unlock */
 static int starves, locked[2];
 static void latch(int o);
@@ -166,6 +169,13 @@ void test_wr(uint32_t r, uint32_t v)
         if (!vp && r >= X->d[i].gdata && r < X->d[i].gdata + 36 && !(R(X->d[i].gidx) >> 28)) gsp[i][(r - X->d[i].gdata) / 4] = v;
         /* the formatter takes nothing with its clock off */
         if ((r == X->d[i].src || r == X->d[i].pkt || r == X->d[i].pkt2 || r == X->d[i].gdata) && !(R(X->d[i].afmt) & 1)) { CHECK(0, "AFMT write without its clock"); return; }
+    }
+    if (Z) for (int o = 0; o < 6; o++) {
+        const struct dpref *q = &Z->p[o];
+        uint32_t all = Z->dce[0] == '8' ? 0x10000001u : 0xB0000001u;
+        int held = (R(q->lock) & all) == all;
+        if (r == q->lock) { if (held && !(v & all)) for (int k = 0; k < (int)(sizeof *q / 4); k++) dshown[o][k] = R(((const uint32_t *)q)[k]); }
+        else for (int k = 0; k < 25; k++) if (r == ((const uint32_t *)q)[k]) { planes_wr++; CHECK(held, "pipe register %x written unlocked", r); }
     }
     if (Y) for (int o = 0; o < 2; o++) {
         uint32_t lk = Y->lock0 + (uint32_t)o * (Y->lock1 - Y->lock0);
@@ -231,6 +241,9 @@ static void card(const char *dcn, uint16_t dev)
 {
     X = 0;
     for (unsigned i = 0; i < sizeof refs / sizeof refs[0]; i++) if (!strcmp(refs[i].dcn, dcn)) X = &refs[i];
+    for (unsigned i = 0; i < sizeof dcerefs / sizeof dcerefs[0]; i++) if (!X && !strncmp(dcn, "DCE ", 4) && !strcmp(dcerefs[i].dcn, dcn + 4)) X = &dcerefs[i];
+    Z = 0;
+    for (unsigned i = 0; i < sizeof dcepaths / sizeof dcepaths[0]; i++) if (!strncmp(dcn, "DCE ", 4) && !strcmp(dcepaths[i].dce, dcn + 4)) Z = &dcepaths[i];
     Y = 0;
     for (unsigned i = 0; i < sizeof prefs / sizeof prefs[0]; i++) if (!strcmp(prefs[i].dcn, dcn)) Y = &prefs[i];
     mem_on = 0; nuse = 0; memset(&used, 0, sizeof used); scr = nv_screen; sc = 0; moved = sc_on = nsc = npipes = 0;
@@ -289,12 +302,116 @@ static void check_avi(int i, int vic)
     uint8_t s = (uint8_t)(f[0] + f[1] + f[2]); for (int k = 4; k < 18; k++) s += f[k];
     CHECK(!s && f[0] == 0x82 && f[1] == 2 && f[2] == 13 && !f[3] && f[5] == 0x10 && f[6] == 0x28 && f[7] == 8 && f[8] == vic,
           "AVI %02x %02x %02x | %02x %02x %02x %02x %02x sum %02x", f[0], f[1], f[2], f[4], f[5], f[6], f[7], f[8], s);
+    if (Z) return;
     if (!strcmp(X->dcn, "1.0")) CHECK((R(X->d[i].gen0) & 0x3F0003) == 0x20003, "AVI sent %08x", R(X->d[i].gen0));
     else CHECK((R(X->d[i].gen0) & 3) == 3 && (R(X->d[i].gen1) & 0xFFFF) == 2, "AVI sent %08x %08x", R(X->d[i].gen0), R(X->d[i].gen1));
 }
 static uint32_t verbs[8][3]; static int nverb;
 static uint32_t codec_rev; static uint8_t slot[256];
 static uint32_t k_verb(int nid, uint32_t v, uint32_t p) { if (v == 0xF00) return p == 0x0E ? 2 : codec_rev; if (v == 0xF02) return 0x0402; if (v >= 0xF70) return slot[v & 0xFF]; if (v >= 0x770) slot[v & 0xFF] = (uint8_t)p; if (nverb < 8) { verbs[nverb][0] = (uint32_t)nid; verbs[nverb][1] = v; verbs[nverb++][2] = p; } return 0; }
+
+/* ---- DCE: the display engine before DCN */
+static void dce_plane(int o, uint32_t w, uint32_t h, uint64_t off)
+{
+    const struct dpref *q = &Z->p[o];
+    int v12 = !strcmp(Z->dce, "12.0");
+    R(Z->fb) = 0xF41FF400;                                    /* video memory at F4_00000000h */
+    R(q->en) = 1; R(q->ctl) = v12 ? 2 : 1u << 20 | 2; R(q->pitch) = w; R(q->swap) = 0;
+    R(q->addr) = (uint32_t)off; R(q->addrhi) = 0xF4;
+    R(q->vpd) = w << 16 | h; R(q->mode) = w == 1920 ? 0 : 0x11; R(q->taps) = 0x303; R(q->autocal) = 0x10001;
+    planes_wr = 0;
+}
+#define EQ(mine, linux_) CHECK((mine) * 4 == (linux_), #mine " %x, Linux's %x", (unsigned)(mine) * 4, (unsigned)(linux_))
+static void dce_addresses(void)
+{
+    const struct dcepath *z = Z;
+    for (int i = 0; i < C->digs; i++) if (z->dig[i]) { EQ(DIG(i, fe), z->dig[i]); EQ(DIGX(i, AFMT_AVI_INFO0), z->avi[i]); EQ(DIG(i, ctl), z->tmdsctl[i]); }
+    EQ(AZ_INDEX(6), z->ep6); EQ(AZ_SIZE_RATES, z->rates); EQ(AZ_POWER_STATES, z->power); EQ(D->azgate, z->gate); EQ(D->fbloc, z->fb);
+    EQ(DIG(0, pkt) - 8, z->crc); EQ(DIG(0, pkt) - 2, z->crcres); EQ(DIG(0, pkt) - 7, z->ramp0); EQ(DIG(0, pkt) - 12, z->audinfo);
+    for (u32 p = 0; p < 6; p++) {
+        const struct dpref *q = &z->p[p];
+        EQ(dreg(p, GRPH_ENABLE), q->en); EQ(dreg(p, GRPH_CONTROL), q->ctl); EQ(dreg(p, GRPH_SWAP), q->swap); EQ(dreg(p, GRPH_ADDR), q->addr);
+        EQ(dreg(p, GRPH_PITCH), q->pitch); EQ(dreg(p, GRPH_ADDR_HIGH), q->addrhi); EQ(dreg(p, GRPH_OFFSET_X), q->offx);
+        EQ(dreg(p, DSCL_MODE), q->mode); EQ(dreg(p, DSCL_TAPS), q->taps); EQ(dreg(p, DSCL_CONTROL), q->ctl2); EQ(dreg(p, DSCL_BYPASS), q->bypass);
+        EQ(dreg(p, DSCL_AUTO), q->autocal); EQ(dreg(p, DSCL_H_FILTER), q->hf); EQ(dreg(p, DSCL_H_FILTER + 1), q->hr); EQ(dreg(p, DSCL_H_FILTER + 2), q->hi);
+        EQ(dreg(p, DSCL_V_FILTER), q->vf); EQ(dreg(p, DSCL_V_FILTER + 1), q->vr); EQ(dreg(p, DSCL_V_FILTER + 2), q->vi); EQ(dreg(p, DSCL_SHARP), q->sharp);
+        EQ(dreg(p, D_VP_START), q->vps); EQ(dreg(p, D_VP_SIZE), q->vpd); EQ(dreg(p, D_OVERSCAN), q->osl); EQ(dreg(p, D_OVERSCAN + 1), q->ost);
+        EQ(dreg(p, BLND_CONTROL), q->blend); EQ(dreg(p, BLND_LOCK), q->lock);
+        EQ(OTG(p, OTG_H_TOTAL), q->htot); EQ(OTG(p, OTG_H_BLANK), q->hblank); EQ(OTG(p, OTG_V_TOTAL), q->vtot); EQ(OTG(p, OTG_V_BLANK), q->vblank);
+        EQ(OTG(p, OTG_CONTROL), q->crtc); EQ(OTG(p, OTG_FRAME_COUNT), q->frame);
+    }
+}
+static void dce_tests(void)
+{
+    static uint32_t was[(256 << 10) / 4];
+    static const struct { const char *dce; uint16_t dev; } v[] = {
+        { "DCE 8.0", 0x67B1 }, { "DCE 8.0", 0x665C }, { "DCE 8.0", 0x1309 }, { "DCE 8.0", 0x9830 }, { "DCE 8.0", 0x9850 }, { "DCE 10.0", 0x6939 }, { "DCE 10.0", 0x7300 },
+        { "DCE 11.0", 0x9874 }, { "DCE 11.0", 0x98E4 }, { "DCE 11.2", 0x67DF }, { "DCE 11.2", 0x67EF }, { "DCE 11.2", 0x699F }, { "DCE 11.2", 0x694C },
+        { "DCE 12.0", 0x687F }, { "DCE 12.0", 0x69A0 }, { "DCE 12.0", 0x66AF } };
+    for (unsigned i = 0; i < sizeof v / sizeof v[0]; i++) {
+        card(v[i].dce, v[i].dev);
+        const struct dref *d = &X->d[1];
+        const struct dpref *q = &Z->p[1];
+        const struct dcepath *z = Z;
+        monitor(1, "TEST TV", 2, 1, 1); light(1, 1, 1, 2, 1); dce_plane(1, 1920, 1080, 0x100000);
+        R(0x3FFFC) = 1;                                         /* 8 and 10 have no clock bit for the formatter */
+        R(d->info0) = 0x40;
+        CHECK(vmd_module.init(&kapi) == 0 && nlinks == 1 && links[0].on && links[0].port == 1 && links[0].ep == 1, "%s %04x: on", v[i].dce, v[i].dev);
+        CHECK(R(0x3FFFC) == 1 && !wrote(0x3FFFC, 0x40000), "no register it hasn't");
+        if (D->noclock && D->major == 10) CHECK(!wrote(z->dig[1] + 0x7E * 4, z->dig[1] + 0x7F * 4), "DCE 10 has no AFMT_CNTL: not written");
+        dce_addresses();
+        CHECK(links[0].m.hdisp == 1920 && links[0].m.vdisp == 1080 && links[0].m.clock == 148500 && links[0].hz_seen >= 59 && links[0].hz_seen <= 61, "mode");
+        CHECK(R(d->be) == (1u << 28 | 3u << 16 | 0x200) && (R(d->hdmi) & 0x3100001F) == 0x19 && R(z->tmdsctl[1]) == 1, "HDMI mode");
+        uint8_t f[16]; memcpy(f, &R(z->avi[1]), 16);
+        uint8_t s = 0x82 + 13 + 2; for (int k = 0; k < 14; k++) s += f[k];
+        CHECK(!s && f[1] == 0x10 && f[2] == 0x28 && f[3] == 8 && f[4] == 16 && f[15] == 2, "AVI %02x %02x %02x %02x %02x, version %d, sum %02x", f[0], f[1], f[2], f[3], f[4], f[15], s);
+        CHECK((R(d->info0) & 0x73) == 0x73 && (R(d->info1) & 0x3F3F) == 0x202 && !wrote(d->gen0, d->gen0 + 4) && !wrote(d->gen1, d->gen1 + 4), "AVI and audio InfoFrames sent %08x %08x", R(d->info0), R(d->info1));
+        CHECK((R(d->vbi) & 0x1031) == 0x31 && (R(d->ainfo) & 0x80) && !(R(d->gc) & 1) && (R(d->apkt) & 0x1F0030) == 0x30010, "packets");
+        CHECK((R(d->acrp) & 0x80001100) == 0x1000 && R(d->acr48_0) == 148500u << 12 && R(d->acr48_1) == 6144, "ACR");
+        CHECK(R(d->src) == 1 && (R(d->pkt) & 0x04000001) == 0x04000001 && (R(d->pkt2) & 0x1000FF01) == 0x300, "AFMT");
+        CHECK((R(X->dtosrc) & 0x37) == 1 && R(X->phase) == 240000 && R(X->module) == 1485000, "DTO");
+        CHECK(ep[1][0x54] == 0x80000000 && (ep[1][0x25] & 0x3007F) == 0x10001 && ep[1][0x28] == 0x07070701 && !memcmp(&ep[1][0x3E], "TEST TV", 8), "endpoint");
+        CHECK(rescans == 1 && !planes_wr && !wrote(q->htot, q->frame + 4), "the picture and its timing not touched");
+        set("regs");
+        /* what the module has to put back: all but what it is known to leave (ACR values, channel status, clocks) */
+        CHECK(set("off") == 0 && R(d->be) == (1u << 28 | 2u << 16 | 0x200) && !R(d->hdmi) && !R(d->vbi) && R(d->info0) == 0x40 && !R(d->apkt) && !(R(d->pkt) & 1) && !R(z->tmdsctl[1]) && !(ep[1][0x54] >> 31), "off");
+        /* the screen, and scaled */
+        CHECK(sc->show(0, 0, 640, 400, 240, 0, 1440, 1080) != 0 && !planes_wr, "on the NVIDIA card: not ours");
+        CHECK(set("screen") == 0 && scr.phys == 0x7C00100000ull && scr.w == 1920 && scr.h == 1080 && scr.pitch == 7680 && scr.rpos == 16 && !scr.bpos, "taken: %llx %ux%u", (unsigned long long)scr.phys, scr.w, scr.h);
+        memcpy(was, reg, sizeof was); planes_wr = 0;
+        CHECK(sc->show(0, 0, 640, 400, 240, 0, 1440, 1080) == 0 && sc_on, "scaled");
+        { const struct dpref *g = (const struct dpref *)dshown[1];
+          CHECK(!g->vps && g->vpd == (640u << 16 | 400) && g->osl == (240u << 16 | 240) && !g->ost && (g->mode & 3) == 1 && g->taps == 0x101 && g->hf == 0x100 && g->vf == 0x100 && !g->autocal && !g->bypass, "viewport %08x overscan %08x %08x mode %x", g->vpd, g->osl, g->ost, g->mode);
+          CHECK(!!(g->mode & 0x10) == (Z->dce[0] != '8'), "the scaler's enable bit, where there is one");
+          double x0 = src_at(g->hr, g->hi, 0), x1 = src_at(g->hr, g->hi, 1439), y1 = src_at(g->vr, g->vi, 1079);
+          CHECK(x0 >= 0 && x0 <= .5 && x1 > 639 && x1 < 640 && y1 > 399 && y1 < 400, "span %f..%f, ..%f", x0, x1, y1); }
+        set("planes"); CHECK(set("report") == 0, "report");
+        CHECK(sc->show(0, 0, 720, 400, 240, 0, 1440, 1080) == 0 && dshown[1][20] == (720u << 16 | 400), "another mode");
+        CHECK(sc->show(0, 0, 1920, 1080, 0, 0, 1920, 1080) == 0 && !memcmp(was, reg, sizeof was), "off: every register as it was");
+        frame_us[1] = 0; CHECK(sc->show(0, 0, 640, 480, 240, 0, 1440, 1080) != 0 && !memcmp(was, reg, sizeof was), "the timing stands: refused, undone");
+        CHECK(set("screen off") == 0 && scr.phys == nv_screen.phys, "back");
+    }
+    /* ---- HDMI mode with the firmware's own AVI, 4K60 scrambled: both kept. A fused-off sixth DDC port isn't touched (lines()) */
+    card("DCE 11.2", 0x67DF); monitor(1, "4K TV", 2, 1, 1); light(1, 1, 1, 3, 1); R(X->d[1].hdmi) = 0x1F; R(X->d[1].info0) = 3; R(Z->avi[1]) = 0x1234;
+    CHECK(vmd_module.init(&kapi) == 0 && links[0].on && R(X->d[1].hdmi) == 0x1F && R(Z->avi[1]) == 0x1234 && (R(X->d[1].info0) & 0x33) == 0x33, "the firmware's AVI kept");
+    /* ---- a red-blue swapped surface; tiled; 16 bits; blended with another pipe's */
+    for (int k = 0; k < 5; k++) {
+        card("DCE 11.2", 0x67DF); light(1, 1, 1, 2, 1); dce_plane(1, 1920, 1080, 0);
+        if (k == 0) R(Z->p[1].swap) = 2u << 4 | 2u << 8;
+        if (k == 1) R(Z->p[1].ctl) = 4u << 20 | 2;
+        if (k == 2) R(Z->p[1].ctl) = 1u << 20 | 1;
+        if (k == 3) R(Z->p[1].blend) = 0x100;
+        if (k == 4) R(Z->p[1].addrhi) = 0xF5;
+        vmd_module.init(&kapi);
+        if (!k) CHECK(set("screen") == 0 && !scr.rpos && scr.bpos == 16, "swapped");
+        else CHECK(set("screen") != 0 && scr.phys == nv_screen.phys && !planes_wr, "refused (%d)", k);
+    }
+    /* ---- two outputs, the firmware scaling 1280x720 up in a pillarbox on one */
+    card("DCE 12.0", 0x687F); light(0, 0, 0, 3, 0); light(1, 1, 1, 0, 1); dce_plane(0, 1280, 720, 0); dce_plane(1, 1280, 720, 0); R(Z->p[1].osl) = 60u << 16 | 60;
+    scr = (struct vmd_screen){ 0x7C00000000ull, 1280, 720, 5120, 32, 16, 8, 0 };
+    vmd_module.init(&kapi);
+    CHECK(sc->show(0, 0, 640, 400, 160, 0, 960, 720) == 0 && dshown[0][21] == (240u << 16 | 240) && dshown[1][21] == (285u << 16 | 285), "both: %08x %08x", dshown[0][21], dshown[1][21]);
+}
 
 int main(void)
 {
@@ -390,8 +507,8 @@ int main(void)
     /* ---- the card doesn't take it */
     card("2.1.0", 0x1638); refuse_be = 1; monitor(1, "TV", 2, 1, 1); light(1, 1, 1, 2, 1);
     CHECK(vmd_module.init(&kapi) == 0 && !links[0].on && !(ep[1][0x54] >> 31) && !rescans, "refused: undone");
-    /* ---- not one it knows (an RX 580) */
-    card("2.1.0", 0x67DF); CHECK(vmd_module.init(&kapi) == VMD_ERR_NODEV && !nw, "Polaris: refused, nothing written");
+    /* ---- not one it knows (an HD 7970: DCE 6) */
+    card("2.1.0", 0x6798); CHECK(vmd_module.init(&kapi) == VMD_ERR_NODEV && !nw, "Tahiti: refused, nothing written");
 
     /* ---- the screen taken over from the NVIDIA card, and scaled; every version */
     for (unsigned i = 0; i < sizeof v / sizeof v[0]; i++) {
@@ -446,6 +563,7 @@ int main(void)
         CHECK(set("screen") != 0 && scr.phys == nv_screen.phys, "refused (%d)", k);
     }
 
+    dce_tests();
     printf(fails ? "%d FAILED\n" : "all passed\n", fails);
     return fails != 0;
 }
