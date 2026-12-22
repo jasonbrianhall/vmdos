@@ -34,6 +34,7 @@
                             another card's; screen off: back
    VMMOD radhdmi regs       the registers it uses, as they read now
    VMMOD radhdmi planes     the same for the picture's path and its scaler
+   VMMOD radhdmi report     both into the kernel log (DMESG > file)
 
    scale=gpu (Ctrl+Shift+F8's "GPU scaling") uses the card's scaler while
    vmdos is on this card.
@@ -215,6 +216,26 @@ static u32 az_rd(int e, u32 i) { wr(AZ_INDEX(e), i); return rd(AZ_DATA(e)); }
 static void az_wr(int e, u32 i, u32 v) { wr(AZ_INDEX(e), i); wr(AZ_DATA(e), v); }
 
 #define KAPI_HAS(field) (K->size >= offsetof(struct vmd_kapi, field) + sizeof(void *))
+
+/* a refusal: the log, and the note on the screen */
+static void no(const char *why)
+{
+    say("GPU scaling: %s", why);
+    if (KAPI_HAS(scaler_why)) K->scaler_why(why);
+}
+/* text with line ends (regs, planes) to the kernel log */
+static void log_text(char *t)
+{
+    while (*t) {
+        char *e = t;
+        while (*e && *e != '\r' && *e != '\n') e++;
+        char c = *e;
+        *e = 0;
+        if (*t) printf("radhdmi: " "%s\n", t);
+        if (!c) return;
+        t = e + 1;
+    }
+}
 
 /* ----------------------------------------------------------- DDC (I2C) */
 /* Linux: hw_ddc.c's I2C mode and the pins as hw_gpio.c's "fast output": A
@@ -649,14 +670,40 @@ static void link_off(struct link *l)                /* sound off, HDMI mode as t
 
 /* What AMD's codecs want beyond the HD Audio spec (Linux: atihdmi.c): they
    take the channel allocation and slots by verbs of their own instead of
-   InfoFrame bytes. */
+   InfoFrame bytes. And before anything is looked at (nid 0), and again when
+   a pin is played through: vmdos resets the HD Audio controller each time,
+   and an endpoint must say its monitor is there after that too. */
+static void endpoints_check(void)
+{
+    for (int i = 0; i < nlinks; i++) {
+        struct link *l = &links[i];
+        if (!l->on) continue;
+        u32 h = az_rd(l->ep, AZI_HOT_PLUG), s = az_rd(l->ep, AZI_SPEAKERS), p = rd(DIG(l->fe, pkt));
+        if ((h & HP_AUDIO_ENABLED) && (s & SPK_HDMI) && (p & 1) && h != 0xFFFFFFFF) continue;
+        say("DIG %c: the reset took its sound (endpoint %08x %08x, AFMT %08x): on again", 'A' + l->be, h, s, p);
+        endpoint_on(l->ep, &l->s);
+        hdmi_mode(l);
+        wr(DIG(l->fe, src), (u32)l->ep);
+        mask(DIG(l->fe, pkt2), 0xFF00, 0x0300);
+        mask(DIG(l->fe, pkt), 1, 1);
+    }
+}
 static void codec(u32 id, int nid, u32 (*verb)(int nid, u32 verb, u32 payload))
 {
-    if (id >> 16 != 0x1002 || !nid) return;
+    if (id >> 16 != 0x1002) return;
+    endpoints_check();
+    if (!nid) return;
+    int rev3 = (id & 0xFFFF) == 0xAA01 && (verb(0, 0xF00, 0x02) & 0xFF00) >= 0x0300;
     verb(nid, 0x771, 0);                            /* channel allocation: front left, right */
     verb(nid, 0x772, 0);                            /* no downmix information */
-    verb(nid, 0x789, 0);                            /* channels in pairs */
-    verb(nid, 0x777, 0x01);                         /* slots 0, 1: channels 0, 1, on */
+    if (rev3) {                                     /* each channel its own slot, as Linux */
+        verb(nid, 0x789, 1);
+        verb(nid, 0x777, 0x01);                     /* slot 0: channel 0, on */
+        verb(nid, 0x785, 0x11);                     /* slot 1: channel 1, on */
+    } else {
+        verb(nid, 0x789, 0);                        /* channels in pairs */
+        verb(nid, 0x777, 0x01);                     /* slots 0, 1: channels 0, 1, on */
+    }
 }
 static const struct vmd_hda_quirk quirk = { 0, codec };
 
@@ -668,6 +715,7 @@ static void rescan(void)
     K->audio_rescan();
 }
 
+static const char *silent = "";                     /* why there's no sound, in a few words */
 static void hdmi_off(void)
 {
     int n = 0;
@@ -693,24 +741,27 @@ static int hdmi_on(void)
             sinks[p].audio ? "takes sound" : "no sound");
     }
     int n = 0, audio = -1;
+    silent = nlinks ? "" : "no HDMI output is lit (DisplayPort isn't done)";
     for (int i = 0; i < nlinks; i++) {
         struct link *l = &links[i];
         if (find_sink(l)) {
             if (!want_force && l->dvi) {
                 say("DIG %c: no EDID, so HDMI or DVI isn't known: left alone (VMMOD radhdmi on force)", 'A' + l->be);
+                silent = "the monitor's EDID can't be read: try VMMOD RADHDMI ON FORCE";
                 continue;
             }
             say("DIG %c: no EDID: taken for an HDMI monitor with stereo sound%s", 'A' + l->be, want_force ? " (force)" : " (the firmware uses HDMI mode)");
             basic_sink(&l->s);
         } else if (!l->s.hdmi || !l->s.audio) {
             say("DIG %c: \"%s\" takes no HDMI sound", 'A' + l->be, l->s.name);
+            silent = "the monitor's EDID says it takes no sound";
             continue;
         }
-        if (audio < 0 && (audio = audio_function() ? 0 : 1) == 0) break;
+        if (audio < 0 && (audio = audio_function() ? 0 : 1) == 0) { silent = "the card's HD Audio function isn't there"; break; }
         l->hz_seen = (int)measure_hz(l->otg);
         find_clock(l);
         if (!l->hz_seen) say("DIG %c: its frame counter stands: 60 Hz assumed", 'A' + l->be);
-        if ((l->ep = find_endpoint(l->fe)) < 0) { say("DIG %c: no audio endpoint left for it", 'A' + l->be); continue; }
+        if ((l->ep = find_endpoint(l->fe)) < 0) { say("DIG %c: no audio endpoint left for it", 'A' + l->be); silent = "no audio endpoint answers"; continue; }
         endpoint_on(l->ep, &l->s);
         hdmi_mode(l);
         wr(DIG(l->fe, src), (u32)l->ep);
@@ -722,6 +773,7 @@ static int hdmi_on(void)
         if ((b >> 16 & 7) != MODE_HDMI || !(a & 1) || !(h & HP_AUDIO_ENABLED) || h == 0xFFFFFFFF) {
             say("DIG %c: the card didn't take it (BE %08x, AFMT %08x, endpoint %08x)", 'A' + l->be, b, a, h);
             link_off(l);
+            silent = "the card didn't take the settings";
             continue;
         }
         say("DIG %c: HDMI %ux%u@%u, %u kHz, with sound (endpoint %d, HDMI mode %s, AVI %s)", 'A' + l->be, l->m.hdisp, l->m.vdisp,
@@ -900,6 +952,15 @@ static int frames(int o, u32 n)                     /* n frames pass; -1: the ti
     for (u32 t = 0; ((rd(r) - f) & 0xFFFFFF) < n; t++) { if (t > n * 600) return -1; udelay(100); }
     return 0;
 }
+/* Does the output run out of pixels? 1: in the 2 frames after a clear; -1: it stands */
+static int runs_dry(int o)
+{
+    mask(OPTC(o, OPTC_GLOBAL), 1u << 12, 1u << 12);
+    int e = frames(o, 2);                           /* (one with a change in it doesn't count) */
+    mask(OPTC(o, OPTC_GLOBAL), 1u << 12, 0);
+    if (e || frames(o, 2)) return -1;
+    return rd(OPTC(o, OPTC_GLOBAL)) >> 10 & 1;
+}
 static void pipe_restore(const struct scaled *q)
 {
     otg_lock(q->otg, 1);
@@ -966,21 +1027,25 @@ static int scaler_show(u32 sx, u32 sy, u32 sw, u32 sh, u32 dx, u32 dy, u32 dw, u
             if (q->bw < full_w || q->bh < full_h) { say("GPU scaling: OTG %d scales the picture down already", t->otg); continue; }
             pipes[nsc++] = *t;                      /* pipes[i] is scs[i]'s */
         }
-        if (!nsc) return -1;                        /* vmdos is on another card */
+        if (!nsc) {                                 /* vmdos is on another card? */
+            uint64_t bar = (uint64_t)K->pci_read(&gpu, 0x14) << 32 | (K->pci_read(&gpu, 0x10) & ~15u);
+            if (now.phys >= bar && now.phys - bar < 256u << 20) no("no output matches this screen");
+            return -1;
+        }
         npipes = nsc;
     }
-    for (int i = 0; i < nsc; i++) {
-        mask(OPTC(scs[i].otg, OPTC_GLOBAL), 1u << 12, 1u << 12);
-        pipe_scale(&scs[i], &pipes[i], sx, sy, sw, sh, dx, dy, dw, dh);
-    }
+    u32 dry = 0;                                    /* (some say so all the time: not our doing) */
+    if (!was) for (int i = 0; i < nsc; i++) if (runs_dry(scs[i].otg) == 1) dry |= 1u << scs[i].otg;
+    for (int i = 0; i < nsc; i++) pipe_scale(&scs[i], &pipes[i], sx, sy, sw, sh, dx, dy, dw, dh);
     for (int i = 0; i < nsc; i++) {                 /* it runs on, and the scaler gets its pixels in time? */
-        int o = scs[i].otg, dead = frames(o, 2);
-        mask(OPTC(o, OPTC_GLOBAL), 1u << 12, 0);    /* (the change's own frame doesn't count) */
-        dead |= frames(o, 3);
-        u32 u = rd(OPTC(o, OPTC_GLOBAL)), m = rd(DSCL(scs[i].dpp, SCL_MODE));
-        if (dead || (u & 1u << 10) || (m & 7) != 1) {
-            say("GPU scaling: OTG %d %s (%08x, mode %08x): back to vmdos's scaling", o, dead ? "stopped" : (m & 7) != 1 ? "didn't take it" : "ran out of pixels", u, m);
+        int o = scs[i].otg, d = 1;
+        for (int k = 0; k < 4 && d == 1; k++) d = runs_dry(o);     /* a few frames to settle */
+        u32 m = rd(DSCL(scs[i].dpp, SCL_MODE));
+        if (d == 1 && (dry >> o & 1)) d = 0;
+        if (d || (m & 7) != 1) {
+            say("GPU scaling: OTG %d: OPTC %08x, DSCL mode %08x", o, rd(OPTC(o, OPTC_GLOBAL)), m);
             scale_off();
+            no(d < 0 ? "the output stopped" : d ? "the card runs out of pixels" : "the card didn't take it");
             return -1;
         }
     }
@@ -1017,8 +1082,16 @@ static int control(int op, void *vbuf, unsigned len)
     }
     if (!strncmp(cmd, "screen", 6)) {
         int back = strstr(cmd, "off") != 0, e = back ? screen_back() : screen_take();
-        snprintf(buf, len, "radhdmi: %s", e ? "the screen stays where it is (VMMOD radhdmi says why)" :
-                 moved ? "vmdos is on the Radeon's monitor" : "vmdos is on the screen it booted on");
+        int snd = 0;
+        for (int i = 0; i < nlinks; i++) snd |= links[i].on;
+        if (!e && !back && !snd) snd = !hdmi_on();
+        if (!e && KAPI_HAS(audio_use)) {            /* its sound goes along */
+            struct vmd_pci a = { gpu.bus, gpu.dev, 1 };
+            if (back) K->audio_use(0); else if (snd) K->audio_use(&a);
+        }
+        snprintf(buf, len, "radhdmi: %s%s%s", e ? "the screen stays where it is (VMMOD radhdmi says why)" :
+                 back ? "vmdos is on the screen it booted on" : "vmdos is on the Radeon's monitor",
+                 e || back ? "" : snd ? ", its sound too" : "; no HDMI sound: ", e || back || snd ? "" : silent);
         return e ? 1 : 0;
     }
     if (!strncmp(cmd, "planes", 6)) {               /* the picture's path */
@@ -1039,6 +1112,13 @@ static int control(int op, void *vbuf, unsigned len)
         }
         return 0;
     }
+    if (!strncmp(cmd, "report", 6)) {               /* everything into the kernel log: DMESG > file */
+        static char t[2048];
+        strcpy(t, "regs"); control(VMD_CTL_SET, t, sizeof t); log_text(t);
+        strcpy(t, "planes"); control(VMD_CTL_SET, t, sizeof t); log_text(t);
+        snprintf(buf, len, "radhdmi: the registers are in the log now (DMESG > C:\\LOG.TXT keeps it)");
+        return 0;
+    }
     if (!strncmp(cmd, "regs", 4)) {
         int n = snprintf(buf, len, "BE");
         for (int s = 0; s < C->digs && n < (int)len; s++) n += snprintf(buf + n, len - n, " %08x/%x", rd(DIG(s, be)), rd(DIG(s, be) + 1));
@@ -1050,12 +1130,15 @@ static int control(int op, void *vbuf, unsigned len)
                           "  FE %08x HDMI %08x (was %08x) VBI %08x GEN %08x %08x GC %08x\r\n"
                           "  INFO %08x %08x ACR %08x %08x %08x APKT %08x\r\n"
                           "  AFMT %08x SRC %08x PKT %08x %08x MEM %08x\r\n"
-                          "  endpoint %d: hot plug %08x speakers %08x PCM %08x config %08x",
+                          "  endpoint %d: hot plug %08x speakers %08x PCM %08x config %08x\r\n"
+                          "  now: HDMI status %08x, AFMT status %08x, CTS %u N %u, audio gating %08x",
                           'A' + l->be, f, l->otg, l->m.hdisp, l->m.vdisp, l->m.htot, l->m.vtot, l->hz_seen,
                           rd(DIG(f, fe)), rd(DIG(f, hdmi)), l->fw_hdmi, rd(DIG(f, vbi)), rd(DIG(f, gen0)), rd(DIG(f, gen1)), rd(DIG(f, gc)),
                           rd(DIG(f, info0)), rd(DIG(f, info1)), rd(DIG(f, acrp)), rd(DIG(f, acr) + 4), rd(DIG(f, acr) + 5), rd(DIG(f, apkt)),
                           rd(DIG(f, afmt)), rd(DIG(f, src)), rd(DIG(f, pkt)), rd(DIG(f, pkt2)), L->amem ? rd(DIG(f, amem)) : 0,
-                          e, az_rd(e, AZI_HOT_PLUG), az_rd(e, AZI_SPEAKERS), az_rd(e, AZI_DESCRIPTOR0), az_rd(e, AZI_CONFIG_DEFAULT));
+                          e, az_rd(e, AZI_HOT_PLUG), az_rd(e, AZI_SPEAKERS), az_rd(e, AZI_DESCRIPTOR0), az_rd(e, AZI_CONFIG_DEFAULT),
+                          rd(DIG(f, hdmi) + 1), rd(DIG(f, pkt) - 1), rd(DIG(f, acr) + 6) >> 12, rd(DIG(f, acr) + 7) & 0xFFFFF,
+                          rd(SEG2(0x3C2)));
         }
         return 0;
     }
@@ -1072,7 +1155,8 @@ static int control(int op, void *vbuf, unsigned len)
         while (*a && *a != ' ') a++;
     }
     int e = hdmi_on();
-    snprintf(buf, len, "radhdmi: %s (VMMOD radhdmi shows the steps)", e ? "no HDMI sound" : "HDMI sound on");
+    if (e) snprintf(buf, len, "radhdmi: no HDMI sound: %s", silent);
+    else snprintf(buf, len, "radhdmi: HDMI sound on (Ctrl+Shift+F2 picks it)");
     return e ? 1 : 0;
 }
 

@@ -78,7 +78,8 @@ DOS COMMANDS (in C:\VMDOS, on the PATH)
                           same; VMMOD RADHDMI, VMMOD RADHDMI OFF. Both can be
                           loaded, for a machine with one of each
                           VMMOD RADHDMI SCREEN moves vmdos onto the Radeon's
-                          monitor (SCREEN OFF: back); scale=gpu works there
+                          monitor, and the sound (SCREEN OFF: back); scale=gpu
+                          works there
   VMWIFI                Pick a wireless network and join it (any wireless driver):
                           VMWIFI "name" passphrase, /L lists, /S status, /D leaves
   VMSB 16 | PRO         Sound Blaster 16 or Pro (VMSB alone shows which)

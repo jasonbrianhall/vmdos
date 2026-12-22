@@ -37,10 +37,12 @@ static const struct vmd_scaler *sc;
 static int k_scaler(const struct vmd_scaler *s) { sc = s; return 0; }
 static struct vmd_screen scr = { 0x4000000000ull, 1920, 1080, 7680, 32, 16, 8, 0 };
 static int k_screen(struct vmd_screen *now, const struct vmd_screen *to) { if (now) *now = scr; return to ? -1 : 0; }
+static char whys[64];
+static void k_why(const char *s) { snprintf(whys, sizeof whys, "%s", s); if (strlen(s) > 32) { printf("FAIL: too long for the note: %s\n", s); exit(1); } }
 static uint8_t pagemem[8192] __attribute__ (( aligned(4096) ));
 static void *k_page(uint32_t n) { return n <= 4096 ? pagemem : 0; }
 static struct vmd_kapi kapi = { sizeof(struct vmd_kapi), VMD_ABI, k_log, k_logv, k_page, 0, k_udelay, &tk,
-    k_pci_read, k_pci_write, k_map_bar, 0, 0, 0, 0, 0, 0, k_set_control, 0, k_rescan, k_scaler, k_screen };
+    k_pci_read, k_pci_write, k_map_bar, 0, 0, 0, 0, 0, 0, k_set_control, 0, k_rescan, k_scaler, k_screen, k_why, 0 };
 const struct vmd_kapi *K;
 int vmdlib_init(const struct vmd_kapi *k, uint32_t h) { (void)h; K = k; return 0; }
 void vmdlib_exit(void) {}
@@ -440,7 +442,7 @@ int main(void)
         CHECK(A(0x204C) == (400u << 16 | 640) && A(0x2058) == (1080u << 16 | 1440) && !A(0x205C) && !A(0x2048) && A(0x2030) == 0x1114, "view %08x %08x %08x", A(0x204C), A(0x2058), A(0x2030));
         CHECK(A(0x284C) == (400u << 16 | 640), "both heads with the picture");
         CHECK(!cc.other, "nothing else on the screen changed (%d)", cc.other);
-        set("PLANES");
+        set("PLANES"); CHECK(set("REPORT") == 0, "report");
         for (int i = 0; i < 40; i++) CHECK(sc->show(0, 0, 320 + i * 16, 200 + i * 8, 100, 0, 1440, 1000) == 0, "again and again, round the buffer (%d)", i);
         CHECK(A(0x2058) == (1000u << 16 | 1440) && A(0x205C) == ((uint32_t)(uint16_t)-40 << 16 | (uint16_t)-140), "off the middle %08x", A(0x205C));
         CHECK(sc->show(0, 0, 1920, 1080, 0, 0, 1920, 1080) == 0 && A(0x204C) == (1080u << 16 | 1920) && A(0x2058) == (1080u << 16 | 1920) && A(0x2030) == 0x1014 && !A(0x205C) && !cc.other, "as it was");
@@ -459,7 +461,7 @@ int main(void)
         card(0x176000A1, 1, 0x41); light(1, 1, 0, 1); vmd_module.init(&kapi);
         cc.dead = k == 0; cc.hang = k == 1; cc.stands = k == 3;
         if (k == 2) cc.wipe = 0, schead[0].was[1] = 0, A(0x206C) = 40u << 16 | 700, A(0x2070) = 1120u << 16 | 2111;   /* a raster the box doesn't fit */
-        CHECK(sc->show(0, 0, 640, 400, 240, 0, 1440, 1080) != 0 && !sc_on, "refused (%d)", k);
+        whys[0] = 0; CHECK(sc->show(0, 0, 640, 400, 240, 0, 1440, 1080) != 0 && !sc_on && whys[0], "refused (%d)", k);
         int n = nw; CHECK(sc->show(0, 0, 640, 400, 240, 0, 1440, 1080) != 0 && (nw == n || k == 2), "not again (%d)", k);
         CHECK(A(0x204C) == (1080u << 16 | 1920), "the picture as it was (%d) %08x", k, A(0x204C));
     }

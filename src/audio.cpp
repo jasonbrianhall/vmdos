@@ -2032,6 +2032,12 @@ extern "C" int audio_out_count(void) { return audio_output_count(); }
 extern "C" int audio_out_current(void) { return audio_output_current(); }
 extern "C" const char* audio_out_name(int i) { return audio_output_name(i); }
 extern "C" int audio_out_select(int i) { return audio_select(i); }
+// The HDMI/DisplayPort output with a monitor on this controller, -1: none.
+extern "C" int audio_out_hdmi_of(int bus, int dev, int fn) {
+    for (int i = 0; i < nouts; i++)
+        if (outs[i].kind == OUT_HDA_DIGITAL && outs[i].monitor && outs[i].d.bus == bus && outs[i].d.dev == dev && outs[i].d.fn == fn) return i;
+    return -1;
+}
 extern "C" int audio_wanted(int nominal) { return audio_frames_wanted(nominal); }
 extern "C" void audio_put_stereo(const int16_t* lr, int n) { audio_submit_stereo(lr, n); }
 extern "C" int audio_vol(void) { return audio_volume_setting(); }

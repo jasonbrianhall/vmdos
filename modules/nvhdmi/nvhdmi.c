@@ -36,6 +36,7 @@
    VMMOD nvhdmi off         sound off, the link as the firmware left it
    VMMOD nvhdmi regs        the registers it uses, as they read now
    VMMOD nvhdmi planes      the heads' viewports and the core channel
+   VMMOD nvhdmi report      both into the kernel log (DMESG > file)
 
    scale=gpu (Ctrl+Shift+F8's "GPU scaling") uses the card's scaler, on
    GTX 16, RTX 20 and RTX 30 cards.
@@ -178,6 +179,26 @@ static inline void mask(u32 r, u32 m, u32 v) { wr(r, (rd(r) & ~m) | v); }
 static int bad(u32 v) { return v == 0xFFFFFFFF || (v & 0xFFF00000) == 0xBAD00000; }
 
 #define KAPI_HAS(field) (K->size >= offsetof(struct vmd_kapi, field) + sizeof(void *))
+
+/* a refusal: the log, and the note on the screen */
+static void no(const char *why)
+{
+    say("GPU scaling: %s", why);
+    if (KAPI_HAS(scaler_why)) K->scaler_why(why);
+}
+/* text with line ends (regs, planes) to the kernel log */
+static void log_text(char *t)
+{
+    while (*t) {
+        char *e = t;
+        while (*e && *e != '\r' && *e != '\n') e++;
+        char c = *e;
+        *e = 0;
+        if (*t) printf("nvhdmi: " "%s\n", t);
+        if (!c) return;
+        t = e + 1;
+    }
+}
 
 /* --------------------------------------------------- the VBIOS (PROM) */
 static u32 rom_base, rom_size0, rom_uefi;           /* the PCI ROM in PROM; its first image's size; the E0h image */
@@ -964,11 +985,12 @@ static int scaler_show(u32 sx, u32 sy, u32 sw, u32 sh, u32 dx, u32 dy, u32 dw, u
     if (sx == dx && sy == dy && sw == dw && sh == dh) { if (sc_on) scale_off(); return 0; }   /* back to normal */
     if (K->video_screen(&now, 0) || !our_screen(&now)) return -1;
     if (sw < 64 || sh < 64 || sx + sw > now.w || sy + sh > now.h || dw < sw || dh < sh || dx + dw > now.w || dy + dh > now.h) return -1;
-    if (core_failed) return -1;
+    if (core_failed) { no("failed before, see VMMOD NVHDMI"); return -1; }
     int was = sc_on;
     if (!sc_on) {
         full_w = now.w; full_h = now.h;
-        if (!find_heads(&now) || core_take()) { nsc = 0; return -1; }
+        if (!find_heads(&now)) { no("no output matches this screen"); return -1; }
+        if (core_take()) { nsc = 0; no("can't take the display channel"); return -1; }
     }
     u32 in = sh << 16 | sw;
     for (int i = 0; i < nsc; i++) {
@@ -991,7 +1013,7 @@ static int scaler_show(u32 sx, u32 sy, u32 sw, u32 sh, u32 dx, u32 dy, u32 dw, u
         else if (!head_moves(schead[i].head)) { say("GPU scaling: head %d stopped", schead[i].head); e = -1; }
     }
     if (e) {
-        say("GPU scaling: back to vmdos's scaling");
+        no("the card didn't take it");
         scale_off();
         core_failed = 1;                            /* not again */
         return -1;
@@ -1037,6 +1059,13 @@ static int control(int op, void *vbuf, unsigned len)
             for (int k = 0; k < NVIEW && n < (int)len; k++)
                 n += snprintf(buf + n, len - n, " %04x=%x/%x", view_m[k], rd(ARMED(HM(h, view_m[k]))), rd(ASSEMBLY(HM(h, view_m[k]))));
         }
+        return 0;
+    }
+    if (!strncmp(cmd, "report", 6)) {               /* everything into the kernel log: DMESG > file */
+        static char t[2048];
+        strcpy(t, "regs"); control(VMD_CTL_SET, t, sizeof t); log_text(t);
+        strcpy(t, "planes"); control(VMD_CTL_SET, t, sizeof t); log_text(t);
+        snprintf(buf, len, "nvhdmi: the registers are in the log now (DMESG > C:\\LOG.TXT keeps it)");
         return 0;
     }
     if (!strncmp(cmd, "regs", 4)) {

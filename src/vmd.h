@@ -211,6 +211,15 @@ struct vmd_kapi {
        left black). 0: done. Call it from init or control; asking alone
        is fine in a scaler's show() too */
     int (*video_screen)(struct vmd_screen *now, const struct vmd_screen *to);
+
+    /* why a scaler's show() refuses, in a few words: the note on the
+       screen after Ctrl+Shift+F8 says it. Not for a screen that is another
+       card's */
+    void (*scaler_why)(const char *why);
+
+    /* play through the HDMI/DP output of this HD Audio controller (after
+       an audio_rescan asked for before it); 0: back to what played before */
+    void (*audio_use)(const struct vmd_pci *hda);
 };
 
 /* init's return values the kernel and VMMOD know (others: "failed") */

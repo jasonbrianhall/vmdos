@@ -599,6 +599,13 @@ static int n_scalers;
 static int gpu_opt = -1, gpu_now;
 static volatile int logov_on;                   /* (the log overlay, below) */
 static u32 s_x, s_y, s_w, s_h;                  /* the picture's box on the screen (g_* unless the card scales) */
+static char gpu_why[44];                       /* why the last one refused (vmd_kapi.scaler_why) */
+void video_scaler_why(const char *why)
+{
+    u32 i = 0;
+    for (; why && why[i] && i < sizeof gpu_why - 1; i++) gpu_why[i] = why[i];
+    gpu_why[i] = 0;
+}
 static void gpu_unscale(void)                   /* back to the CPU's picture */
 {
     if (gpu_scaler) gpu_scaler->show(0, 0, fb_w, fb_h, 0, 0, fb_w, fb_h);
@@ -979,6 +986,7 @@ static void layout(void)
        with the log overlay (it covers the whole screen). */
     int was_gpu = gpu_now;
     gpu_now = 0;
+    if (gpu_opt > 0) video_scaler_why(logov_on ? "not under the log" : w == fb_w && h == fb_h ? "this mode is the screen's size" : "");
     if (gpu_opt > 0 && gpu_scaler && !unscaled && !logov_on && !(w == fb_w && h == fb_h)) {
         /* The VGA's size first; a card that won't stretch that far (Haswell's
            fitter: 2x at most) gets it drawn larger, 1.5x then 2x, whole
@@ -3183,7 +3191,9 @@ static void video_refresh_(void)
         else aspect_fill = 1, no_scale = 0, smooth_opt = 1, xbrz_opt = 0;
         last_layout_mode = -1;
         layout();
-        const char *m = gpu_opt > 0 ? (gpu_now ? "GPU scaling (the video card's own)" : "GPU scaling: not in this mode") :
+        char no[72];
+        snprintf(no, sizeof no, "No GPU scaling: %s", gpu_why[0] ? gpu_why : "no driver for this screen's card");
+        const char *m = gpu_opt > 0 ? (gpu_now ? "GPU scaling (the video card's own)" : no) :
                         unscaled ? "No scaling (VGA size, black border)" :
                         aspect_fill ? (smooth ? "Widescreen (stretched to fill the screen)" : "Widescreen (stretched, whole pixels)") :
                         !smooth_opt ? "Sharp scaling (whole pixels)" :

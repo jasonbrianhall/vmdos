@@ -37,6 +37,10 @@ static int (*ctl_fn)(int, void *, unsigned);
 static int k_set_control(int (*fn)(int, void *, unsigned)) { ctl_fn = fn; return 0; }
 static const struct vmd_hda_quirk *quirk_got;
 static int k_quirk(const struct vmd_hda_quirk *q) { quirk_got = q; return 0; }
+static char whys[64];
+static void k_why(const char *s) { snprintf(whys, sizeof whys, "%s", s); if (strlen(s) > 32) { printf("FAIL: too long for the note: %s\n", s); exit(1); } }
+static struct vmd_pci used; static int nuse;
+static void k_use(const struct vmd_pci *a) { nuse++; if (a) used = *a; else memset(&used, 0, sizeof used); }
 static int k_rescan(void) { rescans++; return 3; }
 static volatile uint32_t tk;
 static const struct vmd_scaler *sc;
@@ -45,7 +49,7 @@ static const struct vmd_screen nv_screen = { 0x4000000000ull, 2560, 1440, 10240,
 static struct vmd_screen scr;
 static int k_screen(struct vmd_screen *now, const struct vmd_screen *to) { if (now) *now = scr; if (to) scr = *to; return 0; }
 static struct vmd_kapi kapi = { sizeof(struct vmd_kapi), VMD_ABI, k_log, k_logv, 0, 0, k_udelay, &tk,
-    k_pci_read, k_pci_write, k_map_bar, k_pci_d0, 0, 0, 0, 0, 0, k_set_control, k_quirk, k_rescan, k_scaler, k_screen };
+    k_pci_read, k_pci_write, k_map_bar, k_pci_d0, 0, 0, 0, 0, 0, k_set_control, k_quirk, k_rescan, k_scaler, k_screen, k_why, k_use };
 const struct vmd_kapi *K;
 int vmdlib_init(const struct vmd_kapi *k, uint32_t h) { (void)h; K = k; return 0; }
 void vmdlib_exit(void) {}
@@ -225,7 +229,7 @@ static void card(const char *dcn, uint16_t dev)
     for (unsigned i = 0; i < sizeof refs / sizeof refs[0]; i++) if (!strcmp(refs[i].dcn, dcn)) X = &refs[i];
     Y = 0;
     for (unsigned i = 0; i < sizeof prefs / sizeof prefs[0]; i++) if (!strcmp(prefs[i].dcn, dcn)) Y = &prefs[i];
-    scr = nv_screen; sc = 0; moved = sc_on = nsc = npipes = 0;
+    nuse = 0; memset(&used, 0, sizeof used); scr = nv_screen; sc = 0; moved = sc_on = nsc = npipes = 0;
     memset(reg, 0, sizeof reg); memset(mon, 0, sizeof mon); memset(ep, 0, sizeof ep); memset(gsp, 0, sizeof gsp); memset(frame_us, 0, sizeof frame_us);
     for (int e = 0; e < 8; e++) ep[e][0x56] = e < 4 ? 0x185600F0 : 0x585600F0;
     gpu_id = (uint32_t)dev << 16 | 0x1002;
@@ -281,7 +285,8 @@ static void check_avi(int i, int vic)
     else CHECK((R(X->d[i].gen0) & 3) == 3 && (R(X->d[i].gen1) & 0xFFFF) == 2, "AVI sent %08x %08x", R(X->d[i].gen0), R(X->d[i].gen1));
 }
 static uint32_t verbs[8][3]; static int nverb;
-static uint32_t k_verb(int nid, uint32_t v, uint32_t p) { if (nverb < 8) { verbs[nverb][0] = (uint32_t)nid; verbs[nverb][1] = v; verbs[nverb++][2] = p; } return 0; }
+static uint32_t codec_rev;
+static uint32_t k_verb(int nid, uint32_t v, uint32_t p) { if (v == 0xF00) return codec_rev; if (nverb < 8) { verbs[nverb][0] = (uint32_t)nid; verbs[nverb][1] = v; verbs[nverb++][2] = p; } return 0; }
 
 int main(void)
 {
@@ -319,6 +324,11 @@ int main(void)
             nverb = 0; quirk_got->codec(0x10DE009F, 4, k_verb); CHECK(!nverb, "NVIDIA's codec left alone");
             quirk_got->codec(0x1002AA01, 0, k_verb); CHECK(!nverb, "only pins");
             quirk_got->codec(0x1002AA01, 5, k_verb); CHECK(nverb == 4 && verbs[3][0] == 5 && verbs[3][1] == 0x777 && verbs[3][2] == 1, "AMD's verbs");
+            nverb = 0; codec_rev = 0x100700; quirk_got->codec(0x1002AA01, 5, k_verb); codec_rev = 0;
+            CHECK(nverb == 5 && verbs[2][1] == 0x789 && verbs[2][2] == 1 && verbs[3][2] == 1 && verbs[4][1] == 0x785 && verbs[4][2] == 0x11, "a revision 3 codec's");
+            ep[1][0x54] = ep[1][0x25] = 0; R(D->pkt) = 0;         /* a controller reset that takes it all */
+            quirk_got->codec(0x1002AA01, 0, k_verb);
+            CHECK(ep[1][0x54] == 0x80000000 && (ep[1][0x25] & 0x3007F) == 0x10001 && (R(D->pkt) & 0x04000001) == 0x04000001, "on again after a reset");
         }
     }
 
@@ -373,17 +383,18 @@ int main(void)
         snap(was[1], 1);
         CHECK(sc->show(0, 0, 640, 400, 240, 0, 1440, 1080) != 0 && !planes_wr, "vmdos is on the NVIDIA card: not ours to scale");
         CHECK(set("SCREEN") == 0 && scr.phys == 0x7C00100000ull && scr.w == 1920 && scr.h == 1080 && scr.pitch == 7680 && scr.bpp == 32 && scr.rpos == 16 && !scr.bpos && !planes_wr, "taken: %llx %ux%u", (unsigned long long)scr.phys, scr.w, scr.h);
+        CHECK(nuse == 1 && used.bus == 8 && used.fn == 1, "the sound goes with it");
         CHECK(set("screen") == 0 && scr.phys == 0x7C00100000ull, "again: there already");
         CHECK(sc->show(0, 0, 640, 400, 240, 0, 1440, 1080) == 0 && shown[1][0] == 0 && shown[1][1] == (400u << 16 | 640) && shown[1][2] == 240 && shown[1][3] == (1080u << 16 | 1440) && shown[1][4] == 1, "scaled %x %x %x", shown[1][1], shown[1][2], shown[1][3]);
-        if (!i) set("PLANES");
+        if (!i) { set("PLANES"); CHECK(set("REPORT") == 0, "report"); }
         CHECK(sc->show(0, 0, 720, 400, 240, 0, 1440, 1080) == 0 && shown[1][1] == (400u << 16 | 720), "another mode");
         CHECK(sc->show(0, 0, 1920, 1080, 0, 0, 1920, 1080) == 0, "off"); snap(is, 1);
         CHECK(!memcmp(is, was[1], sizeof is), "every register as it was");
-        starves = 1;
-        CHECK(sc->show(0, 0, 640, 480, 240, 0, 1440, 1080) != 0 && !sc_on, "it runs dry: refused"); snap(is, 1);
+        starves = 1; whys[0] = 0;
+        CHECK(sc->show(0, 0, 640, 480, 240, 0, 1440, 1080) != 0 && !sc_on && whys[0], "it runs dry: refused"); snap(is, 1);
         CHECK(!memcmp(is, was[1], sizeof is), "and undone");
         starves = 0; frame_us[1] = 0; CHECK(sc->show(0, 0, 640, 480, 240, 0, 1440, 1080) != 0, "the timing stands: refused");
-        CHECK(set("screen off") == 0 && scr.phys == nv_screen.phys && scr.w == 2560, "back on the NVIDIA card");
+        CHECK(set("screen off") == 0 && scr.phys == nv_screen.phys && scr.w == 2560 && nuse == 3 && !used.bus, "back on the NVIDIA card, and the sound");
     }
     /* ---- booted on the Radeon, two monitors with the same picture; the firmware scaling 1280x720 up */
     card("2.1.0", 0x1638); light(0, 0, 0, 3, 0); light(1, 1, 1, 0, 1); plane(0, 1280, 720, 1280, 0); plane(1, 1280, 720, 1280, 0);

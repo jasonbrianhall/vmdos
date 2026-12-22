@@ -6,6 +6,7 @@
    helper CPU (smp.c); sound_lock keeps the guest's port accesses and the
    render apart. */
 #include "kernel.h"
+#include "vmd.h"
 #include "sb/dsp.h"
 #include "sb/sbout.h"
 #include "sb/opl.h"
@@ -151,6 +152,35 @@ int audio_rescan_now(void);
 static volatile int rescan_req;
 int audio_rescan(void) { rescan_req = 1; return sound_on ? audio_out_count() : 0; }
 
+/* A graphics driver module moved vmdos to its card's monitor: the sound goes
+   with it (vmd_kapi.audio_use), at the next sound tick, after a rescan. */
+int audio_out_hdmi_of(int bus, int dev, int fn);
+static volatile int use_req;                     /* 1: use_pci's, 2: back */
+static struct vmd_pci use_pci;
+void audio_use(const struct vmd_pci *hda)
+{
+    if (hda) use_pci = *hda;
+    __asm__ volatile("" ::: "memory");
+    use_req = hda ? 1 : 2;
+}
+static void use_output(int req)
+{
+    static int before = -1;
+    char msg[64];
+    int cur = audio_out_current(), i = req == 1 ? audio_out_hdmi_of(use_pci.bus, use_pci.dev, use_pci.fn) : before;
+    if (req == 2) before = -1;
+    if (i < 0) {
+        if (req == 1) { kprintf("sound: no HDMI output on %02x:%02x.%x to switch to\n", use_pci.bus, use_pci.dev, use_pci.fn); video_osd("No HDMI sound on this card"); }
+        return;
+    }
+    if (i == cur) return;
+    if (!audio_out_select(i)) { video_osd("The HDMI sound output wouldn't start"); return; }
+    if (req == 1) before = cur;
+    snprintf(msg, sizeof msg, "%d/%d %s", i + 1, audio_out_count(), audio_out_name(i));
+    video_osd(msg);
+    kprintf("sound: output %d of %d: %s (with the screen)\n", i + 1, audio_out_count(), audio_out_name(i));
+}
+
 /* Ctrl+Shift+F3 / F4: volume down / up 10 %, F5: mute on and off (the
    samples are scaled on their way to the card; see audio.cpp). */
 int audio_vol(void);
@@ -206,6 +236,7 @@ void sound_tick(void)
             sound_on |= on;
         }
     }
+    if (use_req) { int q = use_req; use_req = 0; if (sound_on) use_output(q); }
     u32 el = ticks - last;
     if (el < TICKS_PER_RENDER) return;
     if (!rlock_try(&sound_lock)) return;
