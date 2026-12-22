@@ -156,6 +156,7 @@ extern "C" int video_screen(vmd_screen* now, const vmd_screen* to);   // video.c
 extern "C" void video_scaler_why(const char* why);         // video.c
 extern "C" int video_scaler_screens(int n, int (*select)(int));   // video.c
 extern "C" int audio_started(void (*fn)(const vmd_pci* hda));   // audio.cpp
+extern "C" int audio_sounding(void (*fn)(const vmd_pci* hda));  // audio.cpp
 extern "C" void audio_use(const vmd_pci* hda);              // sound.c
 extern "C" int audio_rescan(void);                         // sound.c
 namespace {
@@ -178,6 +179,7 @@ const vmd_kapi kapi = {
     audio_use,
     audio_started,
     video_scaler_screens,
+    audio_sounding,
 };
 
 // ---- linking ----

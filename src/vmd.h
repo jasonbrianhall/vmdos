@@ -232,6 +232,10 @@ struct vmd_kapi {
        scaling then steps: all screens, screen 1 only, ... screen n only.
        n < 2 (or select 0): one step, as before. */
     int (*scaler_screens)(int n, int (*select)(int which));
+
+    /* as audio_started, once half a second of sound that isn't silence has gone
+       to that output since it started: what arrives can be judged */
+    int (*audio_sounding)(void (*fn)(const struct vmd_pci *hda));
 };
 
 /* init's return values the kernel and VMMOD know (others: "failed") */

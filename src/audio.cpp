@@ -655,13 +655,18 @@ static bool hdmi_config_pin(int cad, int n, uint8_t stream_tag, uint16_t fmt) {
     verb(cad, cvt, 0x70D, 0x91);                          // DIGEN | COPY | L
     verb(cad, cvt, 0x705, 0);
     unmute_out(cad, cvt);
-    verb(cad, n, 0x734, 0x00);                            // channel 0 -> slot 0
-    verb(cad, n, 0x734, 0x11);                            // channel 1 -> slot 1
+    // AMD's codecs have verbs of their own for the slots and the InfoFrame
+    // (a driver module's quirk sends them); Linux sends them none of these.
+    bool amd = (param(cad, 0, 0x00) >> 16) == 0x1002;
+    if (!amd) {
+        verb(cad, n, 0x734, 0x00);                        // channel 0 -> slot 0
+        verb(cad, n, 0x734, 0x11);                        // channel 1 -> slot 1
+    }
     if (w.caps & (1 << 2)) unmute_out(cad, n);
     hdmi_free_converter(cad, n, cvt);
     pin_dev_select(cad, n, want_dev);
     verb(cad, n, 0x707, 0x40);                            // pin out enable
-    hdmi_infoframe(cad, n, dp);
+    if (!amd) hdmi_infoframe(cad, n, dp);
     printf("HDA: codec %d pin %d -> converter %d (%s%s%s%s)\n", cad, n, cvt, dp ? "DisplayPort" : "HDMI",
            name[0] ? ", \"" : "", name, name[0] ? "\"" : "");
     // What the codec holds now (for a silent HDMI/DP output)
@@ -1109,6 +1114,25 @@ extern "C" int audio_started(void (*fn)(const vmd_pci* hda)) {
     return 1;
 }
 
+// ... and once real sound goes to it (vmd_kapi.audio_sounding).
+static void (*sounding_fn[4])(const vmd_pci* hda);
+static int loud_left;             // frames of it still to come before they're told; 0: told
+static vmd_pci loud_at;
+extern "C" int audio_sounding(void (*fn)(const vmd_pci* hda)) {
+    for (auto& f : sounding_fn) if (!f || f == fn) { f = fn; return 0; }
+    return 1;
+}
+static void loud_check(const int16_t* d, int k) {
+    int top = 0;
+    for (int i = 0; i < k * 2; i++) { int v = d[i] < 0 ? -d[i] : d[i]; if (v > top) top = v; }
+    if (top < 256) return;
+    loud_left -= k;
+    if (loud_left > 0) return;
+    loud_left = 0;
+    printf("HDA: sound goes to the HDMI/DP output (peak %d of 32767)\n", top);
+    for (auto f : sounding_fn) if (f) f(&loud_at);
+}
+
 // Start playing through controller d: its analog outputs, or (digital) the
 // HDMI/DP pin want_cad/want_pin.
 static bool hda_try(const PciDevice& d, bool digital) {
@@ -1117,6 +1141,7 @@ static bool hda_try(const PciDevice& d, bool digital) {
     const uint8_t tag = 1;
     const uint16_t fmt = 0x0011;                      // 48 kHz, 16-bit, 2 channels
     hda_mode = digital ? HDA_DIGITAL : HDA_ANALOG;
+    loud_left = 0;
     cap_cad = -1; cap_on = false; cap_in = -1; nins = 0;
     cap_dev = d;
     am_nspk = am_nhp = 0; am_state = -1;
@@ -1157,6 +1182,8 @@ static bool hda_try(const PciDevice& d, bool digital) {
                p1 != p0 ? "running" : "not moving", r8(sd + 0x03), r16(0x00));
         vmd_pci at = {(uint8_t)d.bus, (uint8_t)d.dev, (uint8_t)d.fn};
         for (auto f : started_fn) if (f) f(&at);
+        loud_at = at;
+        loud_left = (int)kRate / 2;
     }
     if (!digital) {
         if (!nins) printf("HDA: no microphone input\n");
@@ -2025,7 +2052,10 @@ void audio_submit_stereo(const int16_t* lr, int n) {
         int16_t* d = &ring[write_pos * 2];
         if (gain == 10000) memcpy(d, lr, (size_t)k * 4);
         else for (int i = 0; i < k * 2; i++) d[i] = (int16_t)(lr[i] * gain / 10000);
-        if (driver == AUDIO_HDA) flush_lines(d, (uint32_t)k * 4);
+        if (driver == AUDIO_HDA) {
+            flush_lines(d, (uint32_t)k * 4);
+            if (loud_left > 0) loud_check(d, k);
+        }
         lr += k * 2; n -= k;
         write_pos = (write_pos + k) % RING_FRAMES;
     }

@@ -43,6 +43,8 @@ static struct vmd_pci used; static int nuse;
 static void k_use(const struct vmd_pci *a) { nuse++; if (a) used = *a; else memset(&used, 0, sizeof used); }
 static void (*start_fn)(const struct vmd_pci *);
 static int k_started(void (*f)(const struct vmd_pci *)) { start_fn = f; return 0; }
+static void (*sound_fn)(const struct vmd_pci *);
+static int k_sounding(void (*f)(const struct vmd_pci *)) { sound_fn = f; return 0; }
 static int k_rescan(void) { rescans++; return 3; }
 static volatile uint32_t tk;
 static const struct vmd_scaler *sc;
@@ -51,7 +53,7 @@ static const struct vmd_screen nv_screen = { 0x4000000000ull, 2560, 1440, 10240,
 static struct vmd_screen scr;
 static int k_screen(struct vmd_screen *now, const struct vmd_screen *to) { if (now) *now = scr; if (to) scr = *to; return 0; }
 static struct vmd_kapi kapi = { sizeof(struct vmd_kapi), VMD_ABI, k_log, k_logv, 0, 0, k_udelay, &tk,
-    k_pci_read, k_pci_write, k_map_bar, k_pci_d0, 0, 0, 0, 0, 0, k_set_control, k_quirk, k_rescan, k_scaler, k_screen, k_why, k_use, k_started };
+    k_pci_read, k_pci_write, k_map_bar, k_pci_d0, 0, 0, 0, 0, 0, k_set_control, k_quirk, k_rescan, k_scaler, k_screen, k_why, k_use, k_started, 0, k_sounding };
 const struct vmd_kapi *K;
 int vmdlib_init(const struct vmd_kapi *k, uint32_t h) { (void)h; K = k; return 0; }
 void vmdlib_exit(void) {}
@@ -342,9 +344,10 @@ int main(void)
         card("2.1.0", 0x1638); monitor(1, "4K TV", 2, 1, 1); light(1, 1, 1, 3, 1);
         uint32_t t = X->otg1_h - X->otg0_h;
         R(X->otg0_h + t) = 4399; R(X->vtotal + t) = 2249; R(X->hblank + t) = 384u << 16 | 4224; R(X->vblank + t) = 82u << 16 | 2242;
-        frame_us[1] = 1000000u / (uint32_t)hz; R(X->d[1].hdmi) = 0x1F; R(X->d[1].gen0) = 3;
+        frame_us[1] = 1000000u / (uint32_t)hz; R(X->d[1].hdmi) = 0x1F; R(X->d[1].gen0) = 3; nw = 0;
         CHECK(vmd_module.init(&kapi) == 0 && links[0].on && links[0].m.clock == (hz == 60 ? 594000 : 297000), "4K%d: %u", hz, links[0].m.clock);
         CHECK(R(X->d[1].hdmi) == 0x1F && R(X->d[1].gen0) == 3 && !gsp[1][0], "the firmware's HDMI_CONTROL and AVI kept");
+        CHECK(!wrote(X->d[1].be_en, X->d[1].be_en + 4), "HDMI already: no restart");
         CHECK(R(X->module) == (hz == 60 ? 5940000u : 2970000u), "DTO module %u", R(X->module));
         set("off"); CHECK((R(X->d[1].be) >> 16 & 7) == 3 && R(X->d[1].gen0) == 3, "off: still HDMI");
     }
@@ -418,6 +421,10 @@ int main(void)
     monitor(1, "TV", 2, 1, 1); R(X->d[1].apkt) = 0; CHECK(set("on") == 0 && (R(X->d[1].apkt) & 0x1F0030) == 0x30010, "audio packets a line %08x", R(X->d[1].apkt));
     { struct vmd_pci nv = { 1, 0, 1 }, us = { 8, 0, 1 }; int w = nw; start_fn(&nv); CHECK(nw == w, "another card's stream"); start_fn(&us); CHECK(nw > w && (R(X->d[1].pkt) & 0x800801) == 0x801, "samples on"); }
     ctl_fn(VMD_CTL_STATUS, buf, sizeof buf); CHECK(strstr(buf, "samples: none counted") && !R(X->d[1].pkt - 32), "the sample check, off after"); printf("--- %s\n", buf);
+    { uint32_t fe = R(X->d[1].fe), be = R(X->d[1].be); nw = 0;
+      CHECK(set("on") == 0 && links[0].on && R(X->d[1].be_en) == 1 && R(X->d[1].fe) == fe && (R(X->d[1].be) >> 16 & 7) == 3 && R(X->d[1].be) == be && (R(X->d[1].pkt) & 1) && wrote(X->d[1].be_en, X->d[1].be_en + 4) == 2, "restarted");
+      nw = 0; CHECK(set("on NORESTART") == 0 && !wrote(X->d[1].be_en, X->d[1].be_en + 4), "not when told so");
+      struct vmd_pci us = { 8, 0, 1 }; sound_fn(&us); CHECK(set("on") == 0, "on"); }
     set("off"); CHECK(!R(X->d[1].apkt) && !R(X->d[1].info0), "as it was");
     /* ---- surfaces it can't use: tiled, 10 bits a color, out of the CPU's reach; nothing lit */
     for (int k = 0; k < 4; k++) {

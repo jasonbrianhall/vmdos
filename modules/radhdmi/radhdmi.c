@@ -29,6 +29,10 @@
                             again: with the EDID from DDC port N (1..);
                             force: stereo sound without an EDID; auto
                             forgets both
+   VMMOD radhdmi on norestart
+                            without turning the port off and on: a port the
+                            firmware lit in DVI mode is restarted in HDMI
+                            mode (black for a moment), which sound needs
    VMMOD radhdmi off        sound off, the link as the firmware left it
    VMMOD radhdmi screen     vmdos onto this card's monitor, when it booted on
                             another card's; screen off: back
@@ -171,7 +175,7 @@ static struct link links[6];
 static int nlinks;
 static struct sink sinks[DDC_PORTS];                /* what answers on each DDC port */
 
-static int want_port = -1, want_force;
+static int want_port = -1, want_force, want_restart = 1;
 
 /* the log, for VMMOD radhdmi (and the kernel log) */
 static char logbuf[1800];
@@ -768,9 +772,43 @@ static void started(const struct vmd_pci *a)        /* vmdos plays through an HD
         block_log(l);
     }
 }
+static void sounding(const struct vmd_pci *a)       /* and what vmdos sends isn't silence */
+{
+    if (a->bus != gpu.bus || a->dev != gpu.dev) return;
+    for (int i = 0; i < nlinks; i++) {
+        struct link *l = &links[i];
+        if (!l->on) continue;
+        u32 c[3];
+        char b[180];
+        sample_crc(l, c);
+        say("DIG %c: samples at the port: %s (%08x %08x %08x)", 'A' + l->be, !((c[0] | c[1] | c[2]) & 1) ? "none counted" :
+            c[0] == c[1] && c[1] == c[2] ? "silence" : "sound", c[0], c[1], c[2]);
+        live(l, b, sizeof b);
+        say("DIG %c: %s", 'A' + l->be, b);
+    }
+}
 static const struct vmd_hda_quirk quirk = { 0, codec };
 
 /* ------------------------------------------------------------- on, off */
+/* The port off and on again (the picture is black meanwhile): Linux sets
+   HDMI or DVI mode only on a port that's off (dcn10_link_encoder_setup, then
+   the transmitter on), and a monitor looks again at what it gets */
+static void port_restart(const struct link *l)
+{
+    u32 en = DIG(l->be, be) + 1, was = rd(en);
+    mask(DIG(l->fe, pkt), 1, 0);
+    wr(en, was & ~1u);
+    mdelay(20);
+    mask(DIG(l->be, be), 7u << 16, (u32)MODE_HDMI << 16);           /* the mode, now that it's off */
+    if (L != &dcn32) mask(DIG(l->fe, fe), 1u << 10, 1u << 10);      /* DIG_START: its FIFO empty (gone from DCN 3.1.4 on) */
+    mdelay(300);                                    /* long enough for a monitor to see it go */
+    wr(en, was | 1);
+    udelay(100);
+    if (L != &dcn32) mask(DIG(l->fe, fe), 1u << 10, 0);
+    mdelay(50);
+    mask(DIG(l->fe, pkt), 1, 1);
+    say("DIG %c: restarted in HDMI mode (enable %08x -> %08x, BE %08x, FE %08x)", 'A' + l->be, was, rd(en), rd(DIG(l->be, be)), rd(DIG(l->fe, fe)));
+}
 static void rescan(void)
 {
     if (!KAPI_HAS(audio_rescan)) { say("sound: this vmdos can't be told to look again for the HDMI output"); return; }
@@ -839,6 +877,7 @@ static int hdmi_on(void)
             silent = "the card didn't take the settings";
             continue;
         }
+        if (want_restart && l->dvi) port_restart(l);
         say("DIG %c: HDMI %ux%u@%u, %u kHz, with sound (endpoint %d, HDMI mode %s, AVI %s)", 'A' + l->be, l->m.hdisp, l->m.vdisp,
             refresh(&l->m), l->m.clock, l->ep, l->dvi ? "turned on" : "was on", l->our_avi ? "ours" : "the firmware's");
         n++;
@@ -1262,6 +1301,8 @@ static int control(int op, void *vbuf, unsigned len)
         if (!strncmp(a, "port=", 5)) {
             want_port = isdigit(a[5]) ? (int)strtoul(a + 5, 0, 10) - 1 : -1;
             if (want_port >= C->ddcs) want_port = -1;
+        } else if (!strncmp(a, "norestart", 9)) {
+            want_restart = 0;
         } else if (!strncmp(a, "force", 5)) {
             want_force = 1;
         } else if (!strncmp(a, "auto", 4)) {
@@ -1270,6 +1311,7 @@ static int control(int op, void *vbuf, unsigned len)
         while (*a && *a != ' ') a++;
     }
     int e = hdmi_on();
+    want_restart = 1;                               /* (norestart: this once) */
     if (e) snprintf(buf, len, "radhdmi: no HDMI sound: %s", silent);
     else snprintf(buf, len, "radhdmi: HDMI sound on (Ctrl+Shift+F2 picks it)");
     return e ? 1 : 0;
@@ -1321,6 +1363,7 @@ found:
     if (KAPI_HAS(set_control)) K->set_control(control);
     if (KAPI_HAS(hda_quirk)) K->hda_quirk(&quirk);
     if (KAPI_HAS(audio_started)) K->audio_started(started);
+    if (KAPI_HAS(audio_sounding)) K->audio_sounding(sounding);
     if (hdmi_on()) say("no HDMI sound now; VMMOD radhdmi on [port=N] [force] tries again");
     if (KAPI_HAS(video_screen)) K->video_scaler(&scaler);   /* scale=gpu, when vmdos is on this card */
     return 0;                                       /* loaded either way: it can try again */
