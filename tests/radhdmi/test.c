@@ -313,6 +313,8 @@ int main(void)
         CHECK(R(D->be) == (1u << 28 | 3u << 16 | 0x200), "BE %08x", R(D->be));
         CHECK((R(D->hdmi) & 0x3100001F) == 0x19, "HDMI_CONTROL %08x", R(D->hdmi));
         check_avi(1, 16);
+        uint32_t cb = 0; for (unsigned q = 0; q < sizeof crefs / sizeof crefs[0]; q++) if (!strcmp(crefs[q].dcn, X->dcn)) cb = crefs[q].c1;
+        CHECK(cb && R(cb) == 1, "CTL0 %x %08x", cb, R(cb));
         CHECK((R(D->vbi) & 0x1031) == 0x31 && (R(D->info0) & 0x30) == 0x30 && (R(D->info1) & 0x3F00) == 0x200 && (R(D->ainfo) & 0x80) && !(R(D->gc) & 1), "packets");
         CHECK((R(D->apkt) & 0x30) == 0x10 && (R(D->acrp) & 0x80001100) == 0x1000 && R(D->acr48_0) == 148500u << 12 && R(D->acr48_1) == 6144, "ACR %08x %08x", R(D->acr48_0), R(D->acr48_1));
         CHECK((R(D->afmt) & 1) && R(D->src) == 1 && (R(D->pkt) & 0x04000001) == 0x04000001 && (R(D->pkt2) & 0x1000FF01) == 0x300, "AFMT %08x %08x %08x", R(D->src), R(D->pkt), R(D->pkt2));
@@ -322,7 +324,8 @@ int main(void)
         CHECK(rescans == 1 && !asleep && !others, "one rescan, audio woken, the NVIDIA card left alone");
         CHECK(!wrote(X->otg0_h & ~0xFFFu, X->frame + 0x600), "timing not touched");
         for (int p = 0; p < 6; p++) CHECK(R(X->ddc1 + p * 16) == 0x10000 && !R(X->ddc1 + p * 16 + 8), "DDC pins put back");
-        CHECK(set("OFF") == 0 && R(D->be) == (1u << 28 | 2u << 16 | 0x200) && R(D->hdmi) == 0x01000006 && !(R(D->gen0) & 3) && !(R(D->pkt) & 1) && !(ep[1][0x54] & 0x80000000) && rescans == 2, "off");
+        CHECK(set("COLORTEST") == 0 && (gsp[1][1] >> 8 & 0xFF) == 0x50, "color test %08x", gsp[1][1]); CHECK(set("colortest") == 0, "off"); check_avi(1, 16);
+        CHECK(set("OFF") == 0 && !R(cb) && R(D->be) == (1u << 28 | 2u << 16 | 0x200) && R(D->hdmi) == 0x01000006 && !(R(D->gen0) & 3) && !(R(D->pkt) & 1) && !(ep[1][0x54] & 0x80000000) && rescans == 2, "off");
         CHECK(set("on") == 0 && links[0].on && (R(D->be) >> 16 & 7) == 3, "on again");
         if (!i) {
             ctl_fn(VMD_CTL_STATUS, buf, sizeof buf); printf("--- status:\n%s\n", buf);

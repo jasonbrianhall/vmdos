@@ -38,6 +38,8 @@
                             another card's; screen off: back
    VMMOD radhdmi regs       the registers it uses, as they read now
    VMMOD radhdmi planes     the same for the picture's path and its scaler
+   VMMOD radhdmi colortest  wrong colors on purpose, on and off: a monitor that
+                            shows them gets the packets, sound's among them
    VMMOD radhdmi report     both into the kernel log (DMESG > file)
 
    scale=gpu (Ctrl+Shift+F8's "GPU scaling") uses the card's scaler while
@@ -108,16 +110,17 @@ struct layout {
     u16 src, pkt, pkt2, cs0, cs1, cs2, ainfo;       /* AFMT: the audio formatter */
     u16 amem;                                       /* its memory's power, 0: none */
     u16 vpg;                                        /* DCN 3: the packet generator; 0: packets in the AFMT */
+    u16 ctl;                                        /* TMDS_CTL_BITS, the back end's: bit 0 CTL0 */
 };
 static const struct layout dcn1 = {
     0x2068, 0x20AF, 0x2071, 0x2075, 0x2076, 0x2077, 0x2078, 0x2095, 0x207B, 0x2088, 0x2073, 0x2074, 0x2096, 0x20E6,
-    0x20AD, 0x20AA, 0x207C, 0x20A0, 0x20A1, 0x20A7, 0x20AC, 0, 0 };
+    0x20AD, 0x20AA, 0x207C, 0x20A0, 0x20A1, 0x20A7, 0x20AC, 0, 0, 0x20DA };
 static const struct layout dcn30 = {
     0x208B, 0x20B0, 0x2093, 0x2097, 0x2098, 0x2099, 0x209A, 0x209E, 0x209D, 0x20A6, 0x2095, 0x2096, 0x20A7, 0x20AF,
-    0x2085, 0x2082, 0x2075, 0x2078, 0x2079, 0x207F, 0x2083, 0x2087, 0x2068 };
+    0x2085, 0x2082, 0x2075, 0x2078, 0x2079, 0x207F, 0x2083, 0x2087, 0x2068, 0x20DE };
 static const struct layout dcn32 = {
     0x208B, 0x20B1, 0x2094, 0x2098, 0x2099, 0x209A, 0x209B, 0x209F, 0x209E, 0x20A7, 0x2096, 0x2097, 0x20A8, 0x20B0,
-    0x2085, 0x2082, 0x2075, 0x2078, 0x2079, 0x207F, 0x2083, 0x2087, 0x2068 };
+    0x2085, 0x2082, 0x2075, 0x2078, 0x2079, 0x207F, 0x2083, 0x2087, 0x2068, 0x20DF };
 /* DCN 1 and 2: generic packets in the AFMT */
 #define AFMT_VBI                0x20AB              /* 31:28 the packet's index */
 #define AFMT_VBI1               0x20E7
@@ -169,7 +172,7 @@ struct link {                                       /* a DIG lit with TMDS */
     struct sink s;
     int ep, on;                                     /* audio endpoint; sound on, by us */
     int our_avi;
-    u32 fw_be, fw_hdmi, fw_gen0, fw_gen1, fw_vbi, fw_db, fw_apkt, fw_acrp, fw_info0;    /* as the firmware left them */
+    u32 fw_be, fw_hdmi, fw_gen0, fw_gen1, fw_vbi, fw_db, fw_apkt, fw_acrp, fw_info0, fw_ctl;    /* as the firmware left them */
 };
 static struct link links[6];
 static int nlinks;
@@ -476,7 +479,7 @@ static void find_links(void)
         if (mode != MODE_HDMI && mode != MODE_DVI) continue;
         l->dvi = mode == MODE_DVI;
         l->fw_be = be; l->fw_hdmi = rd(DIG(fe, hdmi)); l->fw_vbi = rd(DIG(fe, vbi)); l->fw_db = rd(DIG(fe, db));
-        l->fw_apkt = rd(DIG(fe, apkt)); l->fw_acrp = rd(DIG(fe, acrp)); l->fw_info0 = rd(DIG(fe, info0));
+        l->fw_apkt = rd(DIG(fe, apkt)); l->fw_acrp = rd(DIG(fe, acrp)); l->fw_info0 = rd(DIG(fe, info0)); l->fw_ctl = rd(DIG(b, ctl));
         l->fw_gen0 = rd(DIG(fe, gen0)); l->fw_gen1 = rd(DIG(fe, gen1));
         nlinks++;
     }
@@ -534,12 +537,13 @@ static void packet0(int fe, const u8 *f, int n)
     }
 }
 
+static int colortest;                               /* tell the monitor the colors are YCbCr: wrong ones, if it gets the packets */
 static void send_avi(struct link *l)
 {
     u8 f[17];                                       /* type, version, length, checksum, 13 bytes */
     memset(f, 0, sizeof f);
     f[0] = 0x82; f[1] = 2; f[2] = 13;
-    f[4] = 0x10;                                    /* RGB, active format present */
+    f[4] = colortest ? 0x50 : 0x10;                 /* RGB, active format present */
     int wide = l->m.hdisp * 9 == l->m.vdisp * 16 ? 2 : l->m.hdisp * 3 == l->m.vdisp * 4 || l->m.vic == 2 || l->m.vic == 17 ? 1 : 0;
     f[5] = (u8)(wide << 4 | 8);
     f[6] = l->s.qs ? 2 << 2 : 0;                    /* full range, where the monitor can be told */
@@ -567,6 +571,10 @@ static void hdmi_mode(struct link *l)
     mask(DIG(fe, afmt), 1, 1);                      /* the formatter's clock */
     if (L->amem) mask(DIG(fe, amem), 0x30, 0);      /* its memory not forced off */
     udelay(10);
+    /* CTL0 is on in the preamble before every data island (HDMI 1.4b, 5.2.1.1):
+       without it a monitor shows the picture and never sees a packet, sound
+       included. Linux sets it at start-up ("a legacy setting", enc2_hw_init) */
+    mask(DIG(l->be, ctl), 1, 1);
     if (l->dvi) {
         mask(DIG(fe, hdmi), 0x3100001F, 0x19);      /* packets, 24 bits, no scrambling */
         send_avi(l);
@@ -678,6 +686,7 @@ static void link_off(struct link *l)                /* sound off, HDMI mode as t
     if (l->dvi) {
         mask(DIG(l->be, be), 7u << 16, l->fw_be & 7u << 16);
         wr(DIG(fe, hdmi), l->fw_hdmi);
+        wr(DIG(l->be, ctl), l->fw_ctl);
     }
     l->on = l->our_avi = 0;
 }
@@ -725,9 +734,9 @@ static void codec(u32 id, int nid, u32 (*verb)(int nid, u32 verb, u32 payload))
 static int live(const struct link *l, char *b, unsigned len)
 {
     int f = l->fe;
-    return snprintf(b, len, "CTS %u N %u (%u kHz), AFMT %08x, HDMI %08x, BE %08x, packets %08x (was %08x), ACR %08x (was %08x)",
+    return snprintf(b, len, "CTS %u N %u (%u kHz), AFMT %08x, HDMI %08x, BE %08x, packets %08x (was %08x), ACR %08x, CTL %08x (was %08x)",
                     rd(DIG(f, acr) + 6) >> 12, rd(DIG(f, acr) + 7) & 0xFFFFF, l->m.clock, rd(DIG(f, pkt) - 1), rd(DIG(f, hdmi) + 1),
-                    rd(DIG(l->be, be)), rd(DIG(f, apkt)), l->fw_apkt, rd(DIG(f, acrp)), l->fw_acrp);
+                    rd(DIG(l->be, be)), rd(DIG(f, apkt)), l->fw_apkt, rd(DIG(f, acrp)), rd(DIG(l->be, ctl)), l->fw_ctl);
 }
 /* Do the samples carry sound? The formatter's CRC over 480 of them, three
    times: all the same is silence (or nothing), different is sound */
@@ -1247,6 +1256,15 @@ static int control(int op, void *vbuf, unsigned len)
                  back ? "vmdos is on the screen it booted on" : "vmdos is on the Radeon's monitor",
                  e || back ? "" : snd ? ", its sound too" : "; no HDMI sound: ", e || back || snd ? "" : silent);
         return e ? 1 : 0;
+    }
+    if (!strncmp(cmd, "colortest", 9)) {            /* does the monitor get our packets? */
+        int n = 0;
+        colortest = !colortest;
+        for (int i = 0; i < nlinks; i++) if (links[i].on && links[i].our_avi) { send_avi(&links[i]); n++; }
+        if (!n) colortest = 0;
+        snprintf(buf, len, !n ? "radhdmi: no InfoFrame of ours is being sent" : colortest ?
+                 "radhdmi: color test ON: wrong colors (green, pink) mean the monitor gets the packets; the same again: off" : "radhdmi: color test off");
+        return n ? 0 : 1;
     }
     if (!strncmp(cmd, "planes", 6)) {               /* the picture's path */
         int n = snprintf(buf, len, "FB %06x..%06x offset %06x, BAR 0 %08x %08x", rd(SEG2(P->fbloc)), rd(SEG2(P->fbloc) + 1), rd(SEG2(P->fbloc) + 2),
