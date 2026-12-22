@@ -190,6 +190,8 @@ static int input(void)
     press = rpress = release = dbl = wheel = key = 0;
     r.x.eax = 0x0B; int386(0x33, &r, &r);           /* motion: the same whatever screen the driver thinks it is on */
     mx += (short)r.w.cx; my += (short)r.w.dx;
+    r.x.eax = 0x5656; r.x.ebx = 2; int386(0x2F, &r, &r);            /* a virtual machine's pointer: just where it is */
+    if (r.w.bx == 0x564D && r.w.ax == 1) { mx = (u32)r.w.cx * SW >> 15; my = (u32)r.w.dx * SH >> 15; }
     mx = MAX(0, MIN(mx, SW - 1)); my = MAX(0, MIN(my, SH - 1));
     r.x.eax = 3; int386(0x33, &r, &r);
     b = r.w.bx & 3; wheel = (signed char)r.h.bh;

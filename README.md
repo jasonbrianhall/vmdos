@@ -165,7 +165,7 @@ more options are in [TECHNICAL.md → Build and run](TECHNICAL.md#build-and-run)
 | `Ctrl+Shift+F6` | Media console: change CDs, floppies and disks while a program runs |
 | `Ctrl+Shift+Del` | Restart DOS in half a second without resetting the PC (drives stay); twice: the whole PC. Also `reboot` in the media console, `REBOOT /S` in DOS |
 | `Ctrl+Shift+F8` | Cycle scaling: sharp, smooth, xBRZ, widescreen, none (and GPU, with a video driver module) |
-| `Alt+Enter` | In DESK's DOS Prompt window: the whole screen, and back |
+| `Alt+Enter` or `Ctrl+Shift+Enter` | In DESK's DOS Prompt window: the whole screen, and back |
 | `Ctrl+Shift+F9` | Screenshot (save it afterwards with `VMSHOT`) |
 | `Ctrl+Shift+F10` | Show vmdos's log over the game (`Ctrl+Shift+S` saves it) |
 | `Ctrl+Shift+F11` / `F12` | Slower / faster CPU, for speed-sensitive games |

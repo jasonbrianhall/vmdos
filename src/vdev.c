@@ -848,7 +848,7 @@ void vkbd_real_scancode(u8 sc)
         if (!up) smooth_toggle_req = 1;
         return;
     }
-    if (alt && !ctrl && k == 0x1C) {                          /* Alt+Enter, DOS in a window: the whole screen and back (video.c) */
+    if (((alt && !ctrl) || hot) && k == 0x1C) {               /* Alt+Enter or Ctrl+Shift+Enter, DOS in a window: the whole screen and back (video.c) */
         int video_window_key(void);
         static int took;
         if (!up && took) return;                              /* (repeats) */

@@ -389,7 +389,10 @@ DOS can be in a window: INT 2Fh AX=5656h (`video_window_api` in
 `src/video.c`), BL=1, ES:DI = a title, keeps the screen as it is then and,
 from the next mode set on, draws whatever DOS shows in a framed box over it
 (whole multiples of the VGA's size; a mode that doesn't fit gets the whole
-screen); Alt+Enter switches to the whole screen and back; BL=0 ends it. DESK
+screen); Alt+Enter or Ctrl+Shift+Enter switches to the whole screen and back; BL=0 ends it. In text modes the desktop's arrow is over it
+(`video_window_mouse`) and the title bar drags it, the right and
+bottom edges resize it (the picture is scaled, smoothly between whole sizes); in graphics the mouse is
+the program's unless Ctrl+Shift is held. DESK
 uses it for its DOS Prompt. What's around the window is a picture: the
 desktop has ended. The card's scaler (`scale=gpu`) isn't used meanwhile.
 

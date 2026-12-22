@@ -45,9 +45,12 @@ DOS COMMANDS (in C:\VMDOS, on the PATH)
                           F2 renames. Long names need DOSLFN (AUTOEXEC.BAT). It isn't in
                           memory while a game runs. The DOS Prompt opens in a
                           window (the desktop waits behind it; EXIT closes it),
-                          Alt+Enter gives it the whole screen and back; a right
-                          click on a game has Play in a Window. To start with it, take the REM
-                          off its line at the end of C:\AUTOEXEC.BAT
+                          Alt+Enter (or Ctrl+Shift+Enter) gives it the whole
+                          screen and back. Drag it by its title, and its right or bottom
+                          edge to resize it; while a program
+                          shows graphics, hold Ctrl+Shift for these. A right click
+                          on a game has Play in a Window. To start with the
+                          desktop, take the REM off its line at the end of C:\AUTOEXEC.BAT
                           (uses DOS/32 Advanced DOS Extender technology)
   VMSHOT [file]         Save the last Ctrl+Shift+F9 screenshot as a BMP
                           (default VMSHOT.BMP)
