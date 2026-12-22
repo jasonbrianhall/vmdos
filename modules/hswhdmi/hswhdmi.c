@@ -32,9 +32,12 @@
    VMMOD LOAD hswhdmi       load it: it lights the first HDMI port with a
                             monitor, in the monitor's preferred mode
    VMMOD hswhdmi            what it found, did and the steps' log
-   VMMOD hswhdmi on [port=b|c|d] [mode=1280x720[@60]] [dvi] [noaudio] [auto]
+   VMMOD hswhdmi on [port=b|c|d] [mode=1280x720[@60]] [dvi] [noaudio] [noswap] [auto]
                             (again) with these: another port or mode, DVI
-                            mode (no InfoFrames, no sound), no sound; auto
+                            mode (no InfoFrames, no sound), no sound; noswap:
+                            HDMI on pipe B, the panel left on pipe A (by
+                            default the HDMI screen gets pipe A, whose
+                            fitter GPU-scales cleanly, the panel pipe B); auto
                             forgets the earlier ones
    VMMOD hswhdmi off        HDMI off (the low-power watermarks back)
    VMMOD hswhdmi regs       the registers it set, as they read now
@@ -215,6 +218,7 @@ static struct sink sink;
 
 /* what was asked (load line, "on") */
 static int want_port = -1, want_dvi, want_noaudio;
+static int pipe_swap = 1;              /* HDMI on pipe A, the panel moved to pipe B (noswap: as the firmware had it) */
 static u16 want_w, want_h, want_hz;
 
 /* what is lit */
@@ -740,6 +744,7 @@ static void audio_off(int p)
 }
 
 static int scale_set(void);
+static int move_panel(int to);
 static int adopted;
 
 /* ----------------------------------------------------------- the panel */
@@ -990,8 +995,13 @@ static int hdmi_on(void)
         if (take_over(port)) return -1;
     }
 
+    /* Pipe A has the bigger panel fitter: pipes B and C (3x3) shear the
+       picture past about 1.5x (GPU scaling), pipe A doesn't at 2x. So the
+       HDMI screen gets pipe A, and the panel, whose stretches stay small,
+       moves to pipe B (eDP through pipe B: TRANS_DDI_EDP_INPUT_B_ONOFF). */
+    if (pipe_swap && src_pipe == 0 && !pipe_busy(1)) move_panel(1);
     int p = -1;
-    for (int c = 1; c <= 2 && p < 0; c++) if (c != src_pipe && !pipe_busy(c)) p = c;
+    for (int c = 0; c <= 2 && p < 0; c++) if (c != src_pipe && !pipe_busy(c)) p = c;
     if (p < 0) { say("pipes B and C are both in use"); return -1; }
 
     if (port < 0) { say("no HDMI monitor found%s", n ? "" : " (no HDMI port in the VBT)"); return -1; }
@@ -1118,8 +1128,10 @@ static int hdmi_on(void)
 static u32 conf_of(int p)
 {
     u32 e = rd(DDI_FUNC_CTL_EDP);
-    if (p == 0 && (e & DDI_FUNC_ENABLE) && (rd(PIPECONF_EDP) & PIPECONF_ENABLE) &&
-        (DDI_FUNC_EDP_INPUT(e) == 0 || DDI_FUNC_EDP_INPUT(e) == 4)) return PIPECONF_EDP;
+    if ((e & DDI_FUNC_ENABLE) && (rd(PIPECONF_EDP) & PIPECONF_ENABLE)) {
+        int in = DDI_FUNC_EDP_INPUT(e);
+        if ((in == 5 ? 1 : in == 6 ? 2 : 0) == p) return PIPECONF_EDP;
+    }
     return PIPECONF(p);
 }
 /* A pipe stopped (0) or started (1) around a change of its source size or
@@ -1139,6 +1151,44 @@ static void pipe_run(u32 conf, int on)
     }
 }
 static void edp_pipe(int on) { pipe_run(PIPECONF_EDP, on); }
+
+/* The panel (eDP, on pipe A as the firmware set it) moved to pipe `to`:
+   that pipe set up as pipe A is (source size, fitter, plane, watermarks),
+   then the eDP transcoder switched to it with its pipe stopped, and pipe A's
+   plane and fitter turned off: pipe A is free for the HDMI screen. */
+static int move_panel(int to)
+{
+    u32 e = rd(DDI_FUNC_CTL_EDP);
+    if (!(e & DDI_FUNC_ENABLE) || (DDI_FUNC_EDP_INPUT(e) != 0 && DDI_FUNC_EDP_INPUT(e) != 4)) return -1;
+    if (sc_on) return -1;                                           /* not while scaled */
+    wr(TR(to, PIPESRC), rd(TR(0, PIPESRC)));
+    u32 pf = rd(PF_CTL(0));
+    if (pf & PF_ENABLE) {
+        wr(PF_CTL(to), (pf & ~(3u << 29)) | PF_PIPE_SEL(to));
+        wr(PF_WIN_POS(to), rd(PF_WIN_POS(0)));
+        wrp(PF_WIN_SZ(to), rd(PF_WIN_SZ(0)));
+    } else {
+        wr(PF_CTL(to), 0); wr(PF_WIN_POS(to), 0); wrp(PF_WIN_SZ(to), 0);
+    }
+    wr(WM0_PIPE(to), rd(WM0_PIPE(0)));
+    wr(PIPE_WM_LINETIME(to), rd(PIPE_WM_LINETIME(0)));
+    wr(CURCNTR(to), 0);
+    wr(DSPCNTR(to), rd(DSPCNTR(0)) & ~(DSP_GAMMA_ENABLE | DSP_PIPE_CSC_ENABLE));   /* pipe B's LUT and CSC are unset */
+    wr(DSPSTRIDE(to), rd(DSPSTRIDE(0)));
+    wr(DSPOFFSET(to), rd(DSPOFFSET(0)));
+    if (rd(IPS_CTL) & IPS_ENABLE) { wrp(IPS_CTL, 0); mdelay(20); } /* IPS: pipe A's, eDP only */
+    int was = !!(rd(PIPECONF_EDP) & PIPECONF_ENABLE);
+    edp_pipe(0);
+    wrp(DSPSURF(to), rd(DSPSURF(0)));
+    wrp(DDI_FUNC_CTL_EDP, (e & ~(7u << 12)) | ((u32)(4 + to) << 12));   /* B_ONOFF (C_ONOFF) */
+    if (was) edp_pipe(1);
+    wr(DSPCNTR(0), 0); wrp(DSPSURF(0), 0);                          /* pipe A: free */
+    wr(PF_CTL(0), 0); wr(PF_WIN_POS(0), 0); wrp(PF_WIN_SZ(0), 0);
+    wr(WM0_PIPE(0), 0);
+    src_pipe = to;
+    say("the panel moved to pipe %c (pipe A's fitter for the HDMI screen)", 'A' + to);
+    return 0;
+}
 static void fit_window(u32 bx, u32 by, u32 bw, u32 bh, u32 *x, u32 *y, u32 *w, u32 *h)
 {
     /* the box (framebuffer pixels) in an output whose whole-framebuffer window is bx,by,bw,bh */
@@ -1327,10 +1377,12 @@ static int parse_args(const char *a)
             if (v >= 100 && v <= 800) max_scale = v;                /* hundredths: 200 = 2x */
         } else if (!strncmp(a, "dvi", 3)) {
             want_dvi = 1;
+        } else if (!strncmp(a, "noswap", 6)) {
+            pipe_swap = 0;
         } else if (!strncmp(a, "noaudio", 7)) {
             want_noaudio = 1;
         } else if (!strncmp(a, "auto", 4)) {
-            want_port = -1; want_w = want_h = want_hz = 0; want_dvi = want_noaudio = 0;
+            want_port = -1; want_w = want_h = want_hz = 0; want_dvi = want_noaudio = 0; pipe_swap = 1;
         }
         while (*a && *a != ' ') a++;
     }

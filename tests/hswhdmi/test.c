@@ -169,6 +169,7 @@ int main(void)
 
     /* ---- the whole on sequence */
     make_edid(); make_vbt(); make_chip();
+    pipe_swap = 0;                                                   /* the cases below: HDMI on pipe B (noswap) */
     int e = vmd_module.init(&kapi);
     CHECK(e == 0, "init %d", e);
     CHECK(lit == 1 && lport == 1 && lpipe == 1, "lit %d port %d pipe %d", lit, lport, lpipe);
@@ -256,29 +257,29 @@ int main(void)
     CHECK(R(WM_LP(1)) == (WM_LP_EN | 0x1234) && R(WM_LP(3)) == (WM_LP_EN | 0x3456), "LP watermarks back");
     CHECK(R(PORT_CLK_SEL(1)) == PORT_CLK_SEL_NONE && R(TRANS_CLK_SEL(1)) == 0 && R(AUD_PIN_ELD_CP_VLD) == 0, "clocks/audio off");
     /* again, another mode */
-    strcpy(buf, "on mode=1280x720"); int r = ctl_fn(VMD_CTL_SET, buf, sizeof buf);
+    strcpy(buf, "on mode=1280x720 noswap"); int r = ctl_fn(VMD_CTL_SET, buf, sizeof buf);
     CHECK(r == 0 && lit && cur.hdisp == 1280 && cur.clock == 74250 && cur.vic == 4, "720p: %d %u %u", r, cur.hdisp, cur.clock);
     CHECK((R(0x65100) & AUD_PIXCLK_MASK) == (7u << 16), "AUD_CFG 74.25");
     /* DVI */
-    strcpy(buf, "on auto dvi"); ctl_fn(VMD_CTL_SET, buf, sizeof buf);
+    strcpy(buf, "on auto noswap dvi"); ctl_fn(VMD_CTL_SET, buf, sizeof buf);
     CHECK(lit && (R(0x61400) & (7u << 24)) == DDI_FUNC_MODE_DVI && !(R(0x61200) & DIP_EN_AVI) && !(R(AUD_PIN_ELD_CP_VLD) & AUDIO_ELD_VALID(1)),
           "DVI mode %08x dip %08x", R(0x61400), R(0x61200));
     /* no monitor */
     monitor_pin = 9;
-    strcpy(buf, "on auto"); r = ctl_fn(VMD_CTL_SET, buf, sizeof buf);
+    strcpy(buf, "on auto noswap"); r = ctl_fn(VMD_CTL_SET, buf, sizeof buf);
     CHECK(r != 0 && !lit, "no monitor: %d", r);
     printf("--- %s\n", buf);
 
     /* the panel the same size as the mode: no panel fitter */
     monitor_pin = 5; make_chip(); W(TR(0, PIPESRC), (1919u << 16) | 1079u);
-    strcpy(buf, "on auto"); ctl_fn(VMD_CTL_SET, buf, sizeof buf);
+    strcpy(buf, "on auto noswap"); ctl_fn(VMD_CTL_SET, buf, sizeof buf);
     CHECK(lit && R(0x68880) == 0, "no pfit at 1080p panel");
 
     /* the firmware left port B on (as on a real HD 4400 laptop): first with
        nothing feeding it, then fed by transcoder B in DVI mode from WRPLL2 */
     lit = 0; lport = lpipe = lpll = -1; lp_saved = 0;                /* a fresh boot */
     make_chip(); W(DDI_BUF_CTL(1), DDI_BUF_ENABLE | DDI_BUF_PORT_REVERSAL);
-    strcpy(buf, "on auto"); r = ctl_fn(VMD_CTL_SET, buf, sizeof buf);
+    strcpy(buf, "on auto noswap"); r = ctl_fn(VMD_CTL_SET, buf, sizeof buf);
     CHECK(r == 0 && lit && lport == 1 && lpipe == 1, "port left on, nothing behind: %d lit %d", r, lit);
     CHECK(R(DDI_BUF_CTL(1)) & DDI_BUF_ENABLE, "lit again");
     lit = 0; lport = lpipe = lpll = -1; lp_saved = 0;
@@ -286,7 +287,7 @@ int main(void)
     W(DDI_BUF_CTL(1), DDI_BUF_ENABLE); W(PORT_CLK_SEL(1), PORT_CLK_SEL_WRPLL(1)); W(WRPLL_CTL(1), WRPLL_ENABLE | 0x123);
     W(0x61400, DDI_FUNC_ENABLE | (1u << 28) | DDI_FUNC_MODE_DVI); W(0x71008, PIPECONF_ENABLE); W(0x71180, DSP_ENABLE);
     W(TRANS_CLK_SEL(1), TRANS_CLK_SEL_PORT(1)); W(0x61000, 1023u | 1343u << 16); W(0x6100C, 767u | 805u << 16);
-    strcpy(buf, "on auto"); r = ctl_fn(VMD_CTL_SET, buf, sizeof buf);
+    strcpy(buf, "on auto noswap"); r = ctl_fn(VMD_CTL_SET, buf, sizeof buf);
     CHECK(r == 0 && lit && lport == 1 && lpipe == 1, "firmware's pipe B taken over: %d lit %d pipe %d", r, lit, lpipe);
     CHECK(!(R(WRPLL_CTL(1)) & WRPLL_ENABLE) && (R(WRPLL_CTL(0)) & WRPLL_ENABLE), "its WRPLL2 off, ours WRPLL1 on");
     CHECK((R(0x61400) & (7u << 24)) == DDI_FUNC_MODE_HDMI && R(AUD_PIN_ELD_CP_VLD) == (AUDIO_OUTPUT_ENABLE(1) | AUDIO_ELD_VALID(1)),
@@ -308,7 +309,7 @@ int main(void)
     uint32_t fw_pll = WRPLL_ENABLE | WRPLL_REF_LCPLL | 20u | 6u << 8 | 33u << 16;
     W(WRPLL_CTL(0), fw_pll);
     nw = 0;
-    strcpy(buf, "on auto"); r = ctl_fn(VMD_CTL_SET, buf, sizeof buf);
+    strcpy(buf, "on auto noswap"); r = ctl_fn(VMD_CTL_SET, buf, sizeof buf);
     CHECK(r == 0 && lit && adopted && lpipe == 0 && lport == 1, "adopted: %d lit %d adopted %d pipe %d", r, lit, adopted, lpipe);
     CHECK(cur.clock == 148500 && cur.hdisp == 1920 && cur.vic == 16, "its mode %u %u vic %u", cur.clock, cur.hdisp, cur.vic);
     CHECK(R(AUD_PIN_ELD_CP_VLD) == (AUDIO_OUTPUT_ENABLE(0) | AUDIO_ELD_VALID(0)), "audio on pipe A %08x", R(AUD_PIN_ELD_CP_VLD));
@@ -335,7 +336,7 @@ int main(void)
     make_chip();
     W(DDI_FUNC_CTL_EDP, DDI_FUNC_ENABLE | (2u << 24));             /* eDP: input A_ON */
     W(DSPOFFSET(0), 0);
-    strcpy(buf, "on auto"); r = ctl_fn(VMD_CTL_SET, buf, sizeof buf);
+    strcpy(buf, "on auto noswap"); r = ctl_fn(VMD_CTL_SET, buf, sizeof buf);
     CHECK(r == 0 && lit && lpipe == 1 && scaler_got, "lit for scaling: %d", r);
     /* past 2x on the HDMI pipe (1438/640): refused, nothing touched; drawn
        at 960x600 it fits both pipes */
@@ -388,7 +389,7 @@ int main(void)
     CHECK(scaler_got->show(0, 0, 1366, 768, 0, 0, 1024, 768) != 0, "shrinking refused");
     /* HDMI turned on again while scaled: still scaled */
     scaler_got->show(0, 0, 640, 400, 171, 0, 1024, 768);
-    strcpy(buf, "on auto"); ctl_fn(VMD_CTL_SET, buf, sizeof buf);
+    strcpy(buf, "on auto noswap"); ctl_fn(VMD_CTL_SET, buf, sizeof buf);
     CHECK(sc_on && R(TR(1, PIPESRC)) == (639u << 16 | 399u) && src_w == 1366, "re-lit while scaled");
     scaler_got->show(0, 0, 1366, 768, 0, 0, 1366, 768);
 
@@ -409,7 +410,7 @@ int main(void)
     W(0x60000, 1919u | 2199u << 16); W(0x6000C, 1079u | 1124u << 16);
     W(DDI_BUF_CTL(1), DDI_BUF_ENABLE); W(PORT_CLK_SEL(1), PORT_CLK_SEL_WRPLL(0)); W(WRPLL_CTL(0), fw_pll);
     W(PF_CTL(0), PF_ENABLE | PF_FILTER_MED_3x3); W(PF_WIN_POS(0), 0); W(PF_WIN_SZ(0), 1920u << 16 | 1080u);
-    strcpy(buf, "on auto"); ctl_fn(VMD_CTL_SET, buf, sizeof buf);
+    strcpy(buf, "on auto noswap"); ctl_fn(VMD_CTL_SET, buf, sizeof buf);
     CHECK(adopted, "adopted");
     CHECK(scaler_got->show(0, 0, 640, 400, 171, 0, 1024, 768) != 0, "lid closed: 2.25x on pipe A refused by default (drawn larger)");
     CHECK(scaler_got->show(0, 0, 960, 600, 171, 0, 1024, 768) == 0 && sc_on, "lid closed: 960x600 (1.5x/1.8x) taken");
@@ -431,6 +432,41 @@ int main(void)
     }
     scaler_got->show(0, 0, 1366, 768, 0, 0, 1366, 768);
     CHECK(R(PF_WIN_SZ(0)) == (1920u << 16 | 1080u) && R(PF_CTL(0)) == (PF_ENABLE | PF_FILTER_MED_3x3), "the firmware's fitter back");
+
+    /* the default: lid open, the panel on eDP from pipe A; lighting HDMI
+       moves the panel to pipe B and gives the HDMI screen pipe A, whose
+       fitter scales cleanly; GPU scaling then uses pipe A for HDMI */
+    lit = 0; adopted = 0; lport = lpipe = lpll = -1; lp_saved = 0; sc_on = 0; src_pipe = -1; full_w = 0;
+    max_scale = 200; max_scale_b = 200;
+    make_chip();
+    W(DDI_FUNC_CTL_EDP, DDI_FUNC_ENABLE | (2u << 24));             /* eDP: input A_ON */
+    W(IPS_CTL, IPS_ENABLE);
+    W(WM0_PIPE(0), 0x00100808); W(PIPE_WM_LINETIME(0), 0x30);
+    strcpy(buf, "on auto"); r = ctl_fn(VMD_CTL_SET, buf, sizeof buf);    /* auto: swap back on */
+    CHECK(r == 0 && lit && lpipe == 0 && src_pipe == 1, "swapped: HDMI pipe %d, panel pipe %d", lpipe, src_pipe);
+    CHECK(DDI_FUNC_EDP_INPUT(R(DDI_FUNC_CTL_EDP)) == 5 && (R(PIPECONF_EDP) & PIPECONF_ENABLE), "eDP from pipe B: %08x", R(DDI_FUNC_CTL_EDP));
+    CHECK(R(DSPSURF(1)) == 0x00800000 && R(DSPSTRIDE(1)) == 5504 && R(TR(1, PIPESRC)) == (1365u << 16 | 767u) &&
+          !(R(DSPCNTR(1)) & DSP_GAMMA_ENABLE) && (R(DSPCNTR(1)) & DSP_ENABLE), "the panel's picture on pipe B");
+    CHECK(R(WM0_PIPE(1)) == 0x00100808 && !(R(IPS_CTL) & IPS_ENABLE), "pipe B's watermarks, IPS off");
+    CHECK(R(TR(0, DDI_FUNC_CTL)) == (DDI_FUNC_ENABLE | (1u << 28) | DDI_FUNC_MODE_HDMI | DDI_FUNC_PVSYNC | DDI_FUNC_PHSYNC) &&
+          (R(PIPECONF(0)) & PIPECONF_ENABLE) && R(TRANS_CLK_SEL(0)) == (2u << 29), "HDMI on transcoder A");
+    CHECK(R(DSPSURF(0)) == 0x00800000 && R(PF_CTL(0)) == (PF_ENABLE | PF_FILTER_MED_3x3), "pipe A: the HDMI screen, fitted");
+    CHECK(R(AUD_PIN_ELD_CP_VLD) == (AUDIO_OUTPUT_ENABLE(0) | AUDIO_ELD_VALID(0)), "audio on pipe A");
+    /* GPU scaling: Doom at 960x600 (640x400 is 2.25x on the HDMI screen) */
+    CHECK(scaler_got->show(0, 0, 640, 400, 171, 0, 1024, 768) != 0, "640x400: past 2x on HDMI (pipe A)");
+    r = scaler_got->show(0, 0, 960, 600, 171, 0, 1024, 768);
+    CHECK(r == 0 && sc_on && R(TR(0, PIPESRC)) == (959u << 16 | 599u) && R(TR(1, PIPESRC)) == (959u << 16 | 599u),
+          "960x600 on both: %d %08x %08x", r, R(TR(0, PIPESRC)), R(TR(1, PIPESRC)));
+    CHECK((R(PF_CTL(1)) & PF_ENABLE) && R(PF_WIN_SZ(1)) == (1024u << 16 | 768u) && (R(PF_CTL(1)) >> 29 & 3) == 1, "panel fitted on pipe B");
+    CHECK(DDI_FUNC_EDP_INPUT(R(DDI_FUNC_CTL_EDP)) == 5 && (R(PIPECONF_EDP) & PIPECONF_ENABLE), "eDP still from pipe B");
+    scaler_got->show(0, 0, 1366, 768, 0, 0, 1366, 768);
+    CHECK(!sc_on && R(TR(1, PIPESRC)) == (1365u << 16 | 767u) && R(PF_CTL(1)) == 0 && R(TR(0, PIPESRC)) == (1365u << 16 | 767u),
+          "back: %08x %08x", R(TR(1, PIPESRC)), R(PF_CTL(1)));
+    /* off and on again: the panel stays on pipe B, HDMI back on pipe A */
+    strcpy(buf, "off"); ctl_fn(VMD_CTL_SET, buf, sizeof buf);
+    CHECK(!lit && (R(DSPCNTR(1)) & DSP_ENABLE) && DDI_FUNC_EDP_INPUT(R(DDI_FUNC_CTL_EDP)) == 5, "off: the panel on pipe B");
+    strcpy(buf, "on"); r = ctl_fn(VMD_CTL_SET, buf, sizeof buf);
+    CHECK(r == 0 && lit && lpipe == 0 && src_pipe == 1, "on again: HDMI pipe %d, panel %d", lpipe, src_pipe);
 
     printf(fails ? "%d FAILED\n" : "all passed\n", fails);
     return fails != 0;
