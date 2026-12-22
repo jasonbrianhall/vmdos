@@ -233,8 +233,9 @@ static void card(const char *dcn, uint16_t dev)
     for (unsigned i = 0; i < sizeof refs / sizeof refs[0]; i++) if (!strcmp(refs[i].dcn, dcn)) X = &refs[i];
     Y = 0;
     for (unsigned i = 0; i < sizeof prefs / sizeof prefs[0]; i++) if (!strcmp(prefs[i].dcn, dcn)) Y = &prefs[i];
-    way = -1; nuse = 0; memset(&used, 0, sizeof used); scr = nv_screen; sc = 0; moved = sc_on = nsc = npipes = 0;
+    way = -1; mem_on = 0; nuse = 0; memset(&used, 0, sizeof used); scr = nv_screen; sc = 0; moved = sc_on = nsc = npipes = 0;
     memset(reg, 0, sizeof reg); memset(mon, 0, sizeof mon); memset(ep, 0, sizeof ep); memset(gsp, 0, sizeof gsp); memset(frame_us, 0, sizeof frame_us);
+    R((0x34C0 + 0x1EDE) * 4) = 0x00001800;                                      /* an HDMI encoder's memory shut down */
     for (int e = 0; e < 8; e++) ep[e][0x56] = e < 4 ? 0x185600F0 : 0x585600F0;
     gpu_id = (uint32_t)dev << 16 | 0x1002;
     asleep = 1; no_audio_fn = refuse_be = 0; d0s = 0; others = 0;
@@ -293,7 +294,7 @@ static void check_avi(int i, int vic)
 }
 static uint32_t verbs[8][3]; static int nverb;
 static uint32_t codec_rev; static uint8_t slot[256];
-static uint32_t k_verb(int nid, uint32_t v, uint32_t p) { if (v == 0xF00) return codec_rev; if (v >= 0xF70) return slot[v & 0xFF]; if (v >= 0x770) slot[v & 0xFF] = (uint8_t)p; if (nverb < 8) { verbs[nverb][0] = (uint32_t)nid; verbs[nverb][1] = v; verbs[nverb++][2] = p; } return 0; }
+static uint32_t k_verb(int nid, uint32_t v, uint32_t p) { if (v == 0xF00) return p == 0x0E ? 2 : codec_rev; if (v == 0xF02) return 0x0402; if (v >= 0xF70) return slot[v & 0xFF]; if (v >= 0x770) slot[v & 0xFF] = (uint8_t)p; if (nverb < 8) { verbs[nverb][0] = (uint32_t)nid; verbs[nverb][1] = v; verbs[nverb++][2] = p; } return 0; }
 
 int main(void)
 {
@@ -314,6 +315,7 @@ int main(void)
         CHECK((R(D->hdmi) & 0x3100001F) == 0x19, "HDMI_CONTROL %08x", R(D->hdmi));
         check_avi(1, 16);
         uint32_t cb = 0; for (unsigned q = 0; q < sizeof crefs / sizeof crefs[0]; q++) if (!strcmp(crefs[q].dcn, X->dcn)) cb = crefs[q].c1;
+        CHECK(!R((0x34C0 + 0x1EDE) * 4), "encoder memory on"); R((0x34C0 + 0x1EF2) * 4) |= 0x80;
         CHECK(cb && R(cb) == 1, "CTL0 %x %08x", cb, R(cb));
         CHECK((R(D->vbi) & 0x1031) == 0x31 && (R(D->info0) & 0x30) == 0x30 && (R(D->info1) & 0x3F00) == 0x200 && (R(D->ainfo) & 0x80) && !(R(D->gc) & 1), "packets");
         CHECK((R(D->apkt) & 0x30) == 0x10 && (R(D->acrp) & 0x80001100) == 0x1000 && R(D->acr48_0) == 148500u << 12 && R(D->acr48_1) == 6144, "ACR %08x %08x", R(D->acr48_0), R(D->acr48_1));
@@ -325,7 +327,7 @@ int main(void)
         CHECK(!wrote(X->otg0_h & ~0xFFFu, X->frame + 0x600), "timing not touched");
         for (int p = 0; p < 6; p++) CHECK(R(X->ddc1 + p * 16) == 0x10000 && !R(X->ddc1 + p * 16 + 8), "DDC pins put back");
         CHECK(set("COLORTEST") == 0 && (gsp[1][1] >> 8 & 0xFF) == 0x50, "color test %08x", gsp[1][1]); CHECK(set("colortest") == 0, "off"); check_avi(1, 16);
-        CHECK(set("OFF") == 0 && !R(cb) && R(D->be) == (1u << 28 | 2u << 16 | 0x200) && R(D->hdmi) == 0x01000006 && !(R(D->gen0) & 3) && !(R(D->pkt) & 1) && !(ep[1][0x54] & 0x80000000) && rescans == 2, "off");
+        CHECK(set("OFF") == 0 && !R(cb) && R((0x34C0 + 0x1EDE) * 4) == 0x1800 && !R((0x34C0 + 0x1EF2) * 4) && R(D->be) == (1u << 28 | 2u << 16 | 0x200) && R(D->hdmi) == 0x01000006 && !(R(D->gen0) & 3) && !(R(D->pkt) & 1) && !(ep[1][0x54] & 0x80000000) && rescans == 2, "off");
         CHECK(set("on") == 0 && links[0].on && (R(D->be) >> 16 & 7) == 3, "on again");
         if (!i) {
             ctl_fn(VMD_CTL_STATUS, buf, sizeof buf); printf("--- status:\n%s\n", buf);
@@ -338,7 +340,8 @@ int main(void)
                 quirk_got->codec(0x1002AA01, 5, k_verb);
                 CHECK(slot[0x77] == 1 && !slot[0x78] && !slot[0x79] && !slot[0x7A], "even slots %02x %02x %02x %02x", slot[0x77], slot[0x78], slot[0x79], slot[0x7A]);
                 if (slot[0x89]) CHECK(rev && slot[0x85] == 0x11 && !slot[0x86] && !slot[0x87] && !slot[0x88], "odd slots");
-                else CHECK(slot[0x85] == 0xEE && (!rev || q == 2), "pairs only when asked, or on an old one (%d %d)", rev, q);
+                else CHECK(slot[0x85] == 0xEE && (!rev || q == 3), "pairs only when asked, or on an old one (%d %d)", rev, q);
+                CHECK(slot[0x70] == (rev ? 180 : 0xEE), "converters' ramp rate %u", slot[0x70]);
             }
             codec_rev = 0;
             ep[1][0x54] = ep[1][0x25] = 0; R(D->pkt) = 0;         /* a controller reset that takes it all */
