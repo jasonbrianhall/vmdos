@@ -70,6 +70,10 @@ DOS COMMANDS (in C:\VMDOS, on the PATH)
                           VMMOD HSWHDMI shows what it did, VMMOD HSWHDMI OFF,
                           VMMOD HSWHDMI ON MODE=1280x720 PORT=C; it also
                           lets scale=gpu (Ctrl+Shift+F8) scale on the card
+  VMMOD LOAD BSWHDMI    The same for Intel Braswell and Cherry Trail (Celeron
+                          and Pentium N3xxx/J3xxx, Atom x5/x7): VMMOD BSWHDMI,
+                          VMMOD BSWHDMI OFF, VMMOD BSWHDMI ON MODE=1280x720;
+                          scale=gpu works with one screen lit
   VMMOD LOAD NVHDMI     NVIDIA cards (GeForce 600 to RTX 40): sound on the HDMI
                           monitor (Ctrl+Shift+F2 picks it); VMMOD NVHDMI shows
                           what it did, VMMOD NVHDMI OFF, VMMOD NVHDMI ON FORCE
