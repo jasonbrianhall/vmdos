@@ -92,7 +92,8 @@ DOS COMMANDS (in C:\VMDOS, on the PATH)
   VMMOD LOAD ATH9K      Load a driver from C:\LIB\MODULES or a folder in it
                           (NIC, WIFI, VIDEO, ...; ATH9K: Atheros WiFi;
                           VMMOD alone lists what's loaded)
-  VMMOD LOAD HSWHDMI    Intel Haswell graphics: light the HDMI port (the panel's
+  VMMOD LOAD HSWHDMI    Intel Haswell and Broadwell (HD 5xxx, 6000) graphics:
+                          light the HDMI port (the panel's
                           picture, and its sound: Ctrl+Shift+F2 picks it);
                           VMMOD HSWHDMI shows what it did, VMMOD HSWHDMI OFF,
                           VMMOD HSWHDMI ON MODE=1280x720 PORT=C; it also
@@ -101,6 +102,10 @@ DOS COMMANDS (in C:\VMDOS, on the PATH)
                           and Pentium N3xxx/J3xxx, Atom x5/x7): VMMOD BSWHDMI,
                           VMMOD BSWHDMI OFF, VMMOD BSWHDMI ON MODE=1280x720;
                           scale=gpu works with one screen lit
+  VMMOD LOAD SNBHDMI    Intel Sandy and Ivy Bridge graphics (HD 2000 to 4000):
+                          lets scale=gpu (Ctrl+Shift+F8) scale on the card,
+                          and sound on an HDMI monitor lit at boot;
+                          VMMOD SNBHDMI, VMMOD SNBHDMI OFF
   VMMOD LOAD SKLHDMI    Intel Skylake to Comet Lake graphics (HD 5xx, UHD 6xx):
                           lets scale=gpu (Ctrl+Shift+F8) scale on the card;
                           VMMOD SKLHDMI, VMMOD SKLHDMI OFF, VMMOD SKLHDMI REPORT

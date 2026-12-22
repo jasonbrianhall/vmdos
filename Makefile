@@ -420,14 +420,15 @@ C_ONLY_MAP   += $(if $(LYNX_EXE),$(LYNX_EXE)=VMDOS/NET/LYNX.EXE third_party/lynx
 # loadable modules (VMMOD LOAD name) in C:\LIB\MODULES, a folder for each kind
 # (NIC, WIFI, VIDEO, ...: VMMOD looks in every folder there), firmware for
 # them in C:\LIB\FIRMWARE
-C_ONLY_DEPS  += $(BUILD)/modules/ATH9K.VMD $(BUILD)/modules/RTLWIFI.VMD $(BUILD)/modules/HSWHDMI.VMD $(BUILD)/modules/NVHDMI.VMD $(BUILD)/modules/RADHDMI.VMD $(BUILD)/modules/BSWHDMI.VMD $(BUILD)/modules/SKLHDMI.VMD dos/lib/FIRMWARE.TXT
+C_ONLY_DEPS  += $(BUILD)/modules/ATH9K.VMD $(BUILD)/modules/RTLWIFI.VMD $(BUILD)/modules/HSWHDMI.VMD $(BUILD)/modules/NVHDMI.VMD $(BUILD)/modules/RADHDMI.VMD $(BUILD)/modules/BSWHDMI.VMD $(BUILD)/modules/SKLHDMI.VMD $(BUILD)/modules/SNBHDMI.VMD dos/lib/FIRMWARE.TXT
 C_ONLY_MAP   += $(BUILD)/modules/ATH9K.VMD=LIB/MODULES/WIFI/ATH9K.VMD dos/lib/FIRMWARE.TXT=LIB/FIRMWARE/README.TXT \
                 $(BUILD)/modules/RTLWIFI.VMD=LIB/MODULES/WIFI/RTLWIFI.VMD \
                 $(BUILD)/modules/HSWHDMI.VMD=LIB/MODULES/VIDEO/HSWHDMI.VMD \
                 $(BUILD)/modules/NVHDMI.VMD=LIB/MODULES/VIDEO/NVHDMI.VMD \
                 $(BUILD)/modules/RADHDMI.VMD=LIB/MODULES/VIDEO/RADHDMI.VMD \
                 $(BUILD)/modules/BSWHDMI.VMD=LIB/MODULES/VIDEO/BSWHDMI.VMD \
-                $(BUILD)/modules/SKLHDMI.VMD=LIB/MODULES/VIDEO/SKLHDMI.VMD
+                $(BUILD)/modules/SKLHDMI.VMD=LIB/MODULES/VIDEO/SKLHDMI.VMD \
+                $(BUILD)/modules/SNBHDMI.VMD=LIB/MODULES/VIDEO/SNBHDMI.VMD
 # Firmware put on C: as it is: dos/lib/firmware/<Linux path>, uncompressed
 # (e.g. dos/lib/firmware/rtlwifi/rtl8723befw_36.bin -> C:\LIB\FIRMWARE\rtlwifi\...)
 FIRMWARE_FILES := $(shell find dos/lib/firmware -type f 2>/dev/null)
@@ -943,7 +944,7 @@ $(BUILD)/modules/RTLWIFI.VMD: $(RTLWIFI_OBJS) $(filter-out $(BUILD)/ipxe/drivers
 	@if nm $@ | grep -q ' U '; then echo "$@: undefined symbols:"; nm $@ | grep ' U '; rm -f $@; exit 1; fi
 modules: $(BUILD)/modules/RTLWIFI.VMD
 
-# HSWHDMI.VMD: Intel Haswell graphics' HDMI port lit after boot (the
+# HSWHDMI.VMD: Intel Haswell and Broadwell graphics' HDMI port lit after boot (the
 # panel's picture on it, and its sound): modules/hswhdmi, from Linux i915.
 $(BUILD)/modules/HSWHDMI.VMD: $(BUILD)/modules/hswhdmi/hswhdmi.o $(BUILD)/modules/vmdlib.o
 	ld -m elf_i386 -r -o $@ $^ $(LIBGCC)
@@ -960,6 +961,12 @@ modules: $(BUILD)/modules/BSWHDMI.VMD
 $(BUILD)/modules/SKLHDMI.VMD: $(BUILD)/modules/sklhdmi/sklhdmi.o $(BUILD)/modules/vmdlib.o
 	ld -m elf_i386 -r -o $@ $^ $(LIBGCC)
 modules: $(BUILD)/modules/SKLHDMI.VMD
+
+# SNBHDMI.VMD: Intel Sandy and Ivy Bridge graphics: GPU scaling on the panel
+# fitters, sound on a lit HDMI port: modules/snbhdmi, from Linux i915.
+$(BUILD)/modules/SNBHDMI.VMD: $(BUILD)/modules/snbhdmi/snbhdmi.o $(BUILD)/modules/vmdlib.o
+	ld -m elf_i386 -r -o $@ $^ $(LIBGCC)
+modules: $(BUILD)/modules/SNBHDMI.VMD
 
 # NVHDMI.VMD: sound (and HDMI mode) on the HDMI monitor an NVIDIA card's
 # firmware lit: modules/nvhdmi, from Linux nouveau.

@@ -7,6 +7,10 @@
      GTT_PTE       its entry type; GTT_ENTRY(a): one for the page at a,
                    not cached (Linux: hsw_pte_encode, gen8_pte_encode)
 
+   or, for a driver of both kinds (Haswell and Broadwell), GTT_64, an
+   expression: are entries 64 bits; GTT_PTE is then the wider one. GTT_GGMS:
+   where the table's size is in the GMCH control word (8; Broadwell 6).
+
    Linux: i915_gem_gtt.c, drm_edid.c (drm_dmt_modes, edid_est_modes). */
 
 /* The PC timings (VESA DMT, the CVT reduced blanking ones where that's the
@@ -96,17 +100,26 @@ static struct picture home;                             /* the firmware's; w 0: 
 static u8 *big;
 static u32 big_len;
 
+#ifndef GTT_64
+#define GTT_64 (sizeof(GTT_PTE) == 8)
+#endif
+#ifndef GTT_GGMS
+#define GTT_GGMS 8
+#endif
 static int gtt_put(u32 at, u32 phys, u32 len)
 {
-    u32 ggms = (K->pci_read(&gpu, 0x50) >> 8) & 3, first = at >> 12, n = len >> 12;     /* the table's size: Linux: gen6/chv_get_total_gtt_size */
-    u32 have = ggms ? ((1u << 20) << (sizeof(GTT_PTE) == 8 ? ggms : ggms - 1)) / sizeof(GTT_PTE) : 0;
+    u32 ggms = (K->pci_read(&gpu, 0x50) >> GTT_GGMS) & 3, first = at >> 12, n = len >> 12;     /* the table's size: Linux: gen6/gen8/chv_get_total_gtt_size */
+    u32 wide = GTT_64, size = wide ? 8 : 4, have = ggms ? ((1u << 20) << (wide ? ggms : ggms - 1)) / size : 0;
     if (first + n > have) { say("the graphics address table has only %u entries", have); return -1; }
     u64 bar = K->pci_read(&gpu, 0x10) & ~0xFu;
     if ((K->pci_read(&gpu, 0x10) & 6) == 4) bar |= (u64)K->pci_read(&gpu, 0x14) << 32;
-    volatile GTT_PTE *t = (volatile GTT_PTE *)K->map_phys(bar + GTT_BAR_OFF + first * sizeof(GTT_PTE), n * (u32)sizeof(GTT_PTE));
+    volatile u32 *t = (volatile u32 *)K->map_phys(bar + GTT_BAR_OFF + first * size, n * size);
     if (!t) { say("can't map the graphics address table"); return -1; }
-    for (u32 i = 0; i < n; i++) t[i] = GTT_ENTRY((GTT_PTE)phys + i * 4096u);
-    if (t[n - 1] != GTT_ENTRY((GTT_PTE)phys + (n - 1) * 4096u)) { say("the graphics address table doesn't take entries"); return -1; }
+    for (u32 i = 0; i < n; i++) {
+        GTT_PTE v = GTT_ENTRY((GTT_PTE)phys + i * 4096u);
+        if (wide) *(volatile u64 *)(t + 2 * i) = v; else t[i] = (u32)v;
+    }
+    if (t[(n - 1) * size / 4] != (u32)GTT_ENTRY((GTT_PTE)phys + (n - 1) * 4096u)) { say("the graphics address table doesn't take entries"); return -1; }
     wrp(GFX_FLSH_CNTL, 1);
     return 0;
 }

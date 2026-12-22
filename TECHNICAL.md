@@ -372,7 +372,8 @@ enlarge at all: the picture at the size a VGA card puts out (320x200
 doubled to 640x400, 640x480 as is), centered with black all around; on a
 big screen it's by far the least to draw. `scale=gpu` has the video card
 scale: with a video driver module that offers its scaler (HSWHDMI, on
-Haswell, and BSWHDMI, on Braswell and Cherry Trail with one screen lit:
+Haswell and Broadwell; SNBHDMI, on Sandy and Ivy Bridge, the pipe left
+running (neither that nor Broadwell tried on a real one yet); BSWHDMI, on Braswell and Cherry Trail with one screen lit:
 the panel fitter; SKLHDMI, on Skylake to Comet Lake: a plane scaler, the
 pipe left running, not yet tried on a real one; RADHDMI, on Radeons from
 the HD 7790 and R9 290 on, the ones before Ryzen's not yet tried), the picture is drawn at the size a VGA card puts out in the framebuffer's corner and the card stretches it to the box

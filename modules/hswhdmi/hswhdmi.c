@@ -1,6 +1,13 @@
 /* HSWHDMI.VMD: the HDMI port of Intel Haswell graphics (HD Graphics
-   4200/4400/4600/5000, Iris 5100/Pro 5200: 8086:04xx, 0Axx, 0Cxx, 0Dxx),
+   4200/4400/4600/5000, Iris 5100/Pro 5200: 8086:04xx, 0Axx, 0Cxx, 0Dxx)
+   and Broadwell (HD Graphics 5300-6000, Iris 6100/Pro 6200: 8086:16xx),
    lit after boot, with its sound.
+
+   Broadwell has Haswell's display but for: the display clock's steps, the
+   HDMI signal levels, IPS switched by the power unit (a mailbox), a bigger
+   level 0 watermark, dithering in a register of its own, and a fitter tied
+   to its pipe, pipe A's not needing the power well (is_bdw below). None of
+   it tried on a real Broadwell yet.
 
    A laptop's firmware (GOP) lights only the built-in panel. This module
    turns the HDMI port on as Linux's i915 would (v4.19: haswell_crtc_enable,
@@ -151,6 +158,13 @@ typedef uint64_t u64;
 #define DSPOFFSET(p)            (0x701A4u + 0x1000u * (p))
 #define IPS_CTL                 0x43408             /* Haswell ULT: pipe A's pixel store (Intermediate Pixel Storage) */
 #define  IPS_ENABLE             (1u << 31)
+#define  IPS_PCODE_CONTROL      (1u << 30)          /* Broadwell: the power unit does it */
+#define PCODE_MAILBOX           0x138124
+#define  PCODE_READY            (1u << 31)          /* busy, from our side */
+#define  PCODE_IPS_CONTROL      0x19
+#define PCODE_DATA              0x138128
+#define PCODE_DATA1             0x13812C
+#define PIPEMISC(p)             (0x70030u + 0x1000u * (p))   /* Broadwell: bits a color, dithering */
 #define PF_CTL(p)               (0x68080u + 0x800u * (p))
 #define  PF_ENABLE              (1u << 31)
 #define  PF_PIPE_SEL(p)         ((u32)(p) << 29)
@@ -321,14 +335,27 @@ static int is_haswell(u16 dev)
     return hi == 0x0400 || hi == 0x0A00 || hi == 0x0C00 || hi == 0x0D00;
 }
 static int is_ult(u16 dev) { return (dev & 0xFF00) == 0x0A00; }
+static int is_broadwell(u16 dev)                    /* Linux: INTEL_BDW_IDS */
+{
+    u16 k = dev & 0xF;
+    return (dev & 0xFFC0) == 0x1600 && (k == 2 || k == 6 || k == 0xA || k == 0xB || k == 0xD || k == 0xE);
+}
+static int is_bdw;
 
-/* Linux: hsw_get_cdclk */
+/* The fitter's control: Ivy Bridge and Haswell say whose it is */
+static u32 pf_on(int p) { return PF_ENABLE | PF_FILTER_MED_3x3 | (is_bdw ? 0 : PF_PIPE_SEL(p)); }
+
+/* Linux: hsw_get_cdclk, bdw_get_cdclk */
 static u32 read_cdclk(void)
 {
     u32 lcpll = rd(LCPLL_CTL);
     if (lcpll & LCPLL_CD_SOURCE_FCLK) return 800000;
     if (rd(FUSE_STRAP) & HSW_CDCLK_LIMIT) return 450000;
     if ((lcpll & LCPLL_CLK_FREQ_MASK) == LCPLL_CLK_FREQ_450) return 450000;
+    if (is_bdw) {
+        u32 f = (lcpll & LCPLL_CLK_FREQ_MASK) >> 26;
+        return f == 1 ? 540000 : f == 2 ? 337500 : 675000;
+    }
     if (is_ult(gpu_dev)) return 337500;
     return 540000;
 }
@@ -620,10 +647,12 @@ static int pick_mode(u32 limit, struct mode *out)
 }
 
 /* The monitor's modes and a framebuffer for them. Haswell's GTT: 32-bit
-   entries 2 MB into BAR 0 */
-#define GTT_BAR_OFF     (2u << 20)
-#define GTT_PTE         u32
-#define GTT_ENTRY(a)    ((a) | 1u)
+   entries 2 MB into BAR 0; Broadwell's: 64-bit ones, 8 MB into it */
+#define GTT_64          (is_bdw)
+#define GTT_BAR_OFF     (is_bdw ? 8u << 20 : 2u << 20)
+#define GTT_GGMS        (is_bdw ? 6 : 8)
+#define GTT_PTE         u64
+#define GTT_ENTRY(a)    ((a) | (is_bdw ? 0x1Bu : 1u))
 #ifdef HSWHDMI_TEST
 #define INTELRES_TEST
 #endif
@@ -707,6 +736,46 @@ static const u32 hsw_hdmi_trans[12][2] = {
     { 0x00FFFFFF, 0x00040006 }, { 0x80E79FFF, 0x00030002 }, { 0x00FFFFFF, 0x00140005 },
     { 0x00FFFFFF, 0x000C0004 }, { 0x00FFFFFF, 0x001C0003 }, { 0x80FFFFFF, 0x00030002 },
 };
+
+/* Linux: bdw_ddi_translations_hdmi */
+static const u32 bdw_hdmi_trans[10][2] = {
+    { 0x00FFFFFF, 0x0007000E }, { 0x00D75FFF, 0x000E000A }, { 0x00BEFFFF, 0x00140006 },
+    { 0x00FFFFFF, 0x0009000D }, { 0x00FFFFFF, 0x000E000A }, { 0x00D7FFFF, 0x00140006 },
+    { 0x80CB2FFF, 0x001B0002 }, { 0x00FFFFFF, 0x00140006 }, { 0x80E79FFF, 0x001B0002 },
+    { 0x80FFFFFF, 0x001B0002 },
+};
+
+/* ----------------------------------------------------------------- IPS */
+/* Linux: hsw_disable_ips, hsw_enable_ips, sandybridge_pcode_write. On
+   Broadwell IPS_CTL needn't say what the mailbox did: off is asked for
+   whatever it reads, and it comes back on only if it read as on. */
+static int pcode_write(u32 cmd, u32 v)
+{
+    if (rd(PCODE_MAILBOX) & PCODE_READY) { say("the power unit is busy"); return -1; }
+    wr(PCODE_DATA, v);
+    wr(PCODE_DATA1, 0);
+    wrp(PCODE_MAILBOX, PCODE_READY | cmd);
+    if (wait_bits(PCODE_MAILBOX, PCODE_READY, 0, 2000)) { say("the power unit doesn't answer"); return -1; }
+    return 0;
+}
+static void ips_off(void)
+{
+    if (is_bdw) {
+        pcode_write(PCODE_IPS_CONTROL, 0);
+        if (wait_bits(IPS_CTL, IPS_ENABLE, 0, 100000)) say("IPS won't go off (%08x)", rd(IPS_CTL));
+    } else {
+        if (!(rd(IPS_CTL) & IPS_ENABLE)) return;
+        wrp(IPS_CTL, 0);
+    }
+    mdelay(20);                                                     /* a frame */
+}
+static void ips_on(void)
+{
+    mdelay(20);
+    if (is_bdw) { pcode_write(PCODE_IPS_CONTROL, IPS_ENABLE | IPS_PCODE_CONTROL); return; }
+    wrp(IPS_CTL, IPS_ENABLE);
+    wait_bits(IPS_CTL, IPS_ENABLE, IPS_ENABLE, 50000);
+}
 
 /* ------------------------------------------------------------- the AVI */
 static void write_avi(int t, const struct mode *m)
@@ -811,7 +880,7 @@ static void watermarks(int p, const struct mode *m, u32 pixel_rate, int cpp)
     if (!lat) lat = 20;
     u64 bytes = ((u64)pixel_rate * (u32)cpp * lat + 9999) / 10000;
     u32 pri = (u32)((bytes + 63) / 64) + 2;
-    if (pri > 127) pri = 127;                                       /* IVB/HSW level 0 maximum */
+    if (pri > (is_bdw ? 255u : 127u)) pri = is_bdw ? 255 : 127;     /* level 0's maximum */
     wr(WM0_PIPE(p), pri << 16);
     u32 lt = ((u32)m->htot * 8000 + m->clock / 2) / m->clock;
     u32 ips = ((u32)m->htot * 8000 + cdclk / 2) / cdclk;
@@ -1099,7 +1168,8 @@ static int hdmi_on(void)
     int t = p;                                                      /* transcoder = pipe */
     u32 saved_bits = rd(DDI_BUF_CTL(port)) & DDI_BUF_PORT_REVERSAL;
     int level = vports[port].level;
-    if (level < 0 || level >= 12) level = 6;                        /* Linux's Haswell default */
+    if (level < 0 || level >= (is_bdw ? 10 : 12)) level = is_bdw ? 7 : 6;   /* Linux's defaults */
+    const u32 *trans = is_bdw ? bdw_hdmi_trans[level] : hsw_hdmi_trans[level];
 
     lp_watermarks_off();
     lport = port; lpipe = p; lpll = pll; lit = 1;                   /* (so off can undo a partial on) */
@@ -1109,8 +1179,8 @@ static int hdmi_on(void)
     udelay(20);
     /* Linux: intel_ddi_pre_enable_hdmi */
     wr(PORT_CLK_SEL(port), PORT_CLK_SEL_WRPLL((u32)pll));
-    wr(DDI_BUF_TRANS_LO(port, 9), hsw_hdmi_trans[level][0]);
-    wr(DDI_BUF_TRANS_HI(port, 9), hsw_hdmi_trans[level][1]);
+    wr(DDI_BUF_TRANS_LO(port, 9), trans[0]);
+    wr(DDI_BUF_TRANS_HI(port, 9), trans[1]);
     wr(TRANS_CLK_SEL(t), TRANS_CLK_SEL_PORT((u32)port));
     wr(TR(t, DIP_CTL), rd(TR(t, DIP_CTL)) & ~DIP_EN_ALL);
     if (hdmi) write_avi(t, &m);
@@ -1125,8 +1195,9 @@ static int hdmi_on(void)
     wr(TR(p, PIPESRC), (src_w - 1) << 16 | (src_h - 1));
     wr(TR(t, PIPE_MULT), 0);
     wrp(PIPECONF(t), 0);                                            /* progressive, no dither (8 bpc) */
+    if (is_bdw) wr(PIPEMISC(p), 0);                                 /* the same, Broadwell's */
     if (fit) {
-        wr(PF_CTL(p), PF_ENABLE | PF_FILTER_MED_3x3 | PF_PIPE_SEL(p));
+        wr(PF_CTL(p), pf_on(p));
         wr(PF_WIN_POS(p), px << 16 | py);
         wr(PF_WIN_SZ(p), dw << 16 | dh);
         say("panel fitter: %ux%u -> %ux%u at %u,%u", src_w, src_h, dw, dh, px, py);
@@ -1221,7 +1292,7 @@ static int move_panel(int to)
     wr(TR(to, PIPESRC), rd(TR(0, PIPESRC)));
     u32 pf = rd(PF_CTL(0));
     if (pf & PF_ENABLE) {
-        wr(PF_CTL(to), (pf & ~(3u << 29)) | PF_PIPE_SEL(to));
+        wr(PF_CTL(to), (pf & ~(3u << 29)) | (is_bdw ? 0 : PF_PIPE_SEL(to)));
         wr(PF_WIN_POS(to), rd(PF_WIN_POS(0)));
         wrp(PF_WIN_SZ(to), rd(PF_WIN_SZ(0)));
     } else {
@@ -1233,7 +1304,7 @@ static int move_panel(int to)
     wr(DSPCNTR(to), rd(DSPCNTR(0)) & ~(DSP_GAMMA_ENABLE | DSP_PIPE_CSC_ENABLE));   /* pipe B's LUT and CSC are unset */
     wr(DSPSTRIDE(to), rd(DSPSTRIDE(0)));
     wr(DSPOFFSET(to), rd(DSPOFFSET(0)));
-    if (rd(IPS_CTL) & IPS_ENABLE) { wrp(IPS_CTL, 0); mdelay(20); } /* IPS: pipe A's, eDP only */
+    ips_off();                                                      /* pipe A's, eDP only */
     int was = !!(rd(PIPECONF_EDP) & PIPECONF_ENABLE);
     edp_pipe(0);
     wrp(DSPSURF(to), rd(DSPSURF(0)));
@@ -1258,7 +1329,7 @@ static void pipe_window_(int p, u32 x, u32 y, u32 w, u32 h)
     wr(DSPOFFSET(p), sc_a[1] << 16 | sc_a[0]);
     /* Linux's order (ironlake_pfit_enable): control, position, then size,
        whose write makes the fitter take all three */
-    wr(PF_CTL(p), PF_ENABLE | PF_FILTER_MED_3x3 | PF_PIPE_SEL(p));
+    wr(PF_CTL(p), pf_on(p));
     wr(PF_WIN_POS(p), x << 16 | y);
     wrp(PF_WIN_SZ(p), w << 16 | h);
     wrp(DSPSURF(p), rd(DSPSURF(p)));                                /* the plane's registers take effect */
@@ -1276,10 +1347,7 @@ static int scale_set(void)
     int p = src_pipe;
     if (!sc_on) { o_pf_ctl = rd(PF_CTL(p)); o_pf_pos = rd(PF_WIN_POS(p)); o_pf_sz = rd(PF_WIN_SZ(p));
                   o_off = rd(DSPOFFSET(p)); o_edp = rd(DDI_FUNC_CTL_EDP); o_ips = p == 0 ? rd(IPS_CTL) : 0; }
-    if (p == 0 && (rd(IPS_CTL) & IPS_ENABLE)) {                     /* Linux: hsw_disable_ips before changing pipe A */
-        wrp(IPS_CTL, 0);
-        mdelay(20);                                                 /* a frame */
-    }
+    if (p == 0 && !(is_bdw && sc_on)) ips_off();                    /* before changing pipe A */
     if (power_well_on()) return -1;                                 /* pipe A's fitter is in it */
     u32 bx = 0, by = 0, bw = full_w, bh = full_h;                   /* its output: the framebuffer as is, */
     if (o_pf_ctl & PF_ENABLE) {                                     /* or through the firmware's fitter */
@@ -1301,7 +1369,7 @@ static int scale_set(void)
             over_h ? hww : w, over_h ? hh : h, 'A' + (over_h ? lpipe : p), (over_h ? limh : lim) / 100, (over_h ? limh : lim) % 100);
         return 1;                                                   /* refused: nothing touched */
     }
-    if (p == 0 && (o_edp & DDI_FUNC_ENABLE) && DDI_FUNC_EDP_INPUT(o_edp) == 0 &&
+    if (p == 0 && !is_bdw && (o_edp & DDI_FUNC_ENABLE) && DDI_FUNC_EDP_INPUT(o_edp) == 0 &&
         DDI_FUNC_EDP_INPUT(rd(DDI_FUNC_CTL_EDP)) == 0) {
         /* A_ON -> A_ONOFF with the eDP pipe stopped, as Linux sets it only
            with the pipe off (live, the panel scans out of step) */
@@ -1344,16 +1412,14 @@ static void scale_off(void)
         pipe_run(hc, 0);
         wr(TR(lpipe, PIPESRC), (full_w - 1) << 16 | (full_h - 1));
         wr(DSPOFFSET(lpipe), o_off);
-        if (hfit) { wr(PF_CTL(lpipe), PF_ENABLE | PF_FILTER_MED_3x3 | PF_PIPE_SEL(lpipe));
+        if (hfit) { wr(PF_CTL(lpipe), pf_on(lpipe));
                     wr(PF_WIN_POS(lpipe), hw_x << 16 | hw_y); wrp(PF_WIN_SZ(lpipe), hw_w << 16 | hw_h); }
         else { wr(PF_CTL(lpipe), 0); wr(PF_WIN_POS(lpipe), 0); wrp(PF_WIN_SZ(lpipe), 0); }
         wrp(DSPSURF(lpipe), rd(DSPSURF(lpipe)));
         pipe_run(hc, 1);
     }
     if (p == 0 && (o_ips & IPS_ENABLE)) {                           /* Linux: hsw_enable_ips, a frame later */
-        mdelay(20);
-        wrp(IPS_CTL, IPS_ENABLE);
-        wait_bits(IPS_CTL, IPS_ENABLE, IPS_ENABLE, 50000);
+        ips_on();
     }
     if (sc_on) say("GPU scaling off");
     sc_on = 0;
@@ -1397,7 +1463,7 @@ static void screens_changed(void)                                   /* the HDMI 
     if (KAPI_HAS(scaler_screens) && K->scaler_screens) K->scaler_screens(hd ? 2 : 1, screen_select);
 }
 
-static const struct vmd_scaler scaler = { "hswhdmi (Haswell panel fitter)", scaler_show };
+static const struct vmd_scaler scaler = { "hswhdmi (Haswell/Broadwell panel fitter)", scaler_show };
 
 /* ------------------------------------------------- the resolution */
 /* The monitor on the HDMI port in another of its modes, and vmdos drawing at
@@ -1476,14 +1542,14 @@ static void panel_shows(const struct picture *q)
     fit_in(q->w, q->h, W, H, &bw, &bh);
     lp_watermarks_off();
     lp_keep = 1;
-    if (p == 0 && (rd(IPS_CTL) & IPS_ENABLE)) { wrp(IPS_CTL, 0); mdelay(20); }
+    if (p == 0) ips_off();
     int was = !!(rd(conf) & PIPECONF_ENABLE);
     pipe_run(conf, 0);
-    if (p == 0 && DDI_FUNC_EDP_INPUT(e) == 0) wrp(DDI_FUNC_CTL_EDP, (e & ~(7u << 12)) | (4u << 12));   /* its fitter's path */
+    if (p == 0 && !is_bdw && DDI_FUNC_EDP_INPUT(e) == 0) wrp(DDI_FUNC_CTL_EDP, (e & ~(7u << 12)) | (4u << 12));   /* its fitter's path */
     wr(TR(p, PIPESRC), (q->w - 1) << 16 | (q->h - 1));
     if (q->w == W && q->h == H) { wr(PF_CTL(p), 0); wr(PF_WIN_POS(p), 0); wrp(PF_WIN_SZ(p), 0); }
     else {
-        wr(PF_CTL(p), PF_ENABLE | PF_FILTER_MED_3x3 | PF_PIPE_SEL(p));
+        wr(PF_CTL(p), pf_on(p));
         wr(PF_WIN_POS(p), (W - bw) / 2 << 16 | (H - bh) / 2); wrp(PF_WIN_SZ(p), bw << 16 | bh);
     }
     watermarks(p, &pm, panel_rate(q->w, q->h), 4);
@@ -1705,8 +1771,9 @@ static int hsw_init(const struct vmd_kapi *k)
     if (vmdlib_init(k, 64 << 10)) return 1;
     u32 id = K->pci_read(&gpu, 0);
     gpu_dev = (u16)(id >> 16);
-    if ((id & 0xFFFF) != 0x8086 || !is_haswell(gpu_dev)) {
-        printf("hswhdmi: 00:02.0 is %04x:%04x, not Haswell graphics\n", id & 0xFFFF, gpu_dev);
+    is_bdw = is_broadwell(gpu_dev);
+    if ((id & 0xFFFF) != 0x8086 || !(is_haswell(gpu_dev) || is_bdw)) {
+        printf("hswhdmi: 00:02.0 is %04x:%04x, not Haswell or Broadwell graphics\n", id & 0xFFFF, gpu_dev);
         vmdlib_exit();
         return VMD_ERR_NODEV;
     }
@@ -1714,7 +1781,7 @@ static int hsw_init(const struct vmd_kapi *k)
     if (!mmio) { printf("hswhdmi: can't map the GPU's registers\n"); vmdlib_exit(); return 2; }
     K->pci_write(&gpu, 0x04, K->pci_read(&gpu, 0x04) | 0x06);      /* memory, bus master */
     cdclk = read_cdclk();
-    say("Intel %04x (Haswell%s), display clock %u kHz", gpu_dev, is_ult(gpu_dev) ? " ULT" : "", cdclk);
+    say("Intel %04x (%s%s), display clock %u kHz", gpu_dev, is_bdw ? "Broadwell" : "Haswell", is_ult(gpu_dev) ? " ULT" : "", cdclk);
     read_vbt();
     if (KAPI_HAS(set_control)) K->set_control(control);
     if (KAPI_HAS(hda_quirk)) K->hda_quirk(&hda_quirk);             /* before any rescan */
@@ -1728,4 +1795,4 @@ static int hsw_init(const struct vmd_kapi *k)
     return 0;                                                       /* loaded either way: it can try again */
 }
 
-const struct vmd_module vmd_module = { VMD_MAGIC, VMD_ABI, "hswhdmi", "Intel Haswell HDMI port, picture and sound", 0, hsw_init };
+const struct vmd_module vmd_module = { VMD_MAGIC, VMD_ABI, "hswhdmi", "Intel Haswell and Broadwell HDMI port, picture and sound", 0, hsw_init };

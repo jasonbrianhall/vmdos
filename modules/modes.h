@@ -87,7 +87,7 @@ static int vm_add_dtd(struct vmode *v, int n, const uint8_t *d)
 }
 
 /* The monitor's modes: e is `blocks` EDID blocks of 128 bytes. How many. */
-static int vm_from_edid(const uint8_t *e, int blocks, struct vmode *v)
+__attribute__((unused)) static int vm_from_edid(const uint8_t *e, int blocks, struct vmode *v)
 {
     int n = 0;
     for (int k = 54; k <= 108; k += 18) n = vm_add_dtd(v, n, e + k);
@@ -141,7 +141,7 @@ static void vm_box(const struct vmode *m, uint32_t sw, uint32_t sh, uint32_t nw,
 /* The mode for a w x h picture vmdos wants dw x dh large on its nw x nh
    screen, and the picture's box in it; -1: the screen's own mode stays.
    Never one that would shrink it. */
-static int vm_pick(const struct vmode *v, int n, uint32_t limit, uint32_t w, uint32_t h, uint32_t nw, uint32_t nh,
+__attribute__((unused)) static int vm_pick(const struct vmode *v, int n, uint32_t limit, uint32_t w, uint32_t h, uint32_t nw, uint32_t nh,
                    uint32_t dw, uint32_t dh, uint32_t *box)
 {
     int best = -1;

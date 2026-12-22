@@ -15,16 +15,19 @@ static uint8_t regs[2 << 20];
 static uint8_t opregion[8192];
 static uint8_t fake_edid[256];
 static int gm_pos, gm_pin, monitor_pin = 5;
+static uint32_t gpu_id = 0x0A168086, pcode[8]; static int npcode;
 
 static void k_log(const char *f, ...) { va_list ap; va_start(ap, f); vprintf(f, ap); va_end(ap); }
 static void k_logv(const char *f, __builtin_va_list ap) { vprintf(f, ap); }
 static void k_udelay(uint32_t us) { (void)us; }
-static uint32_t k_pci_read(const struct vmd_pci *d, int off) { (void)d; return off == 0 ? 0x0A168086 : off == 0xFC ? 0xDAF4B018 : off == 0x10 ? 0xF7800004 : off == 0x18 ? 0xE000000C : off == 0x50 ? 0x0211 : 0; }
+static uint32_t k_pci_read(const struct vmd_pci *d, int off) { (void)d; return off == 0 ? gpu_id : off == 0xFC ? 0xDAF4B018 : off == 0x10 ? 0xF7800004 : off == 0x18 ? 0xE000000C : off == 0x50 ? (gpu_id >> 24 == 0x16 ? 0x02D1 : 0x0211) : 0; }
 static void k_pci_write(const struct vmd_pci *d, int off, uint32_t v) { (void)d; (void)off; (void)v; }
 static volatile void *k_map_bar(const struct vmd_pci *d, int bar, uint32_t len) { (void)d; (void)bar; (void)len; return regs; }
 static uint32_t gtt[1 << 19];                       /* 2 MB: 2 GB of addresses */
+static uint64_t gtt8[1 << 20];                      /* Broadwell's: 8 MB at 8 MB */
 static volatile void *k_map_phys(uint64_t p, uint32_t len)
 {
+    if (gpu_id >> 24 == 0x16 && p >= 0xF8000000u && p + len <= 0xF8800000u) return (uint8_t *)gtt8 + (p - 0xF8000000u);
     if (p >= 0xF7A00000u && p + len <= 0xF7C00000u) return (uint8_t *)gtt + (p - 0xF7A00000u);
     return opregion;
 }
@@ -84,6 +87,9 @@ void test_wr(uint32_t r, uint32_t v)
     if (r == GMBUS0) gm_pin = (int)(v & 0xFF);
     if (r == GMBUS1 && (v & GMBUS_SW_RDY) && (v & GMBUS_CYCLE_INDEX)) gm_pos = (int)((v >> 8) & 0xFF);
     if (r == PIPECONF(0) || r == PIPECONF(1) || r == PIPECONF(2) || r == PIPECONF_EDP) v &= ~PIPECONF_ACTIVE;   /* read-only */
+    if (r == PCODE_MAILBOX && v == (PCODE_READY | 0x19)) {          /* the power unit: IPS */
+        pcode[npcode++ & 7] = R(PCODE_DATA); W(IPS_CTL, R(PCODE_DATA) & IPS_ENABLE); v &= ~PCODE_READY;
+    }
     if (r == PWR_WELL_CTL2) v = (v & PWR_WELL_REQ) ? v | PWR_WELL_STATE : v & ~PWR_WELL_STATE;
     W(r, v);
 }
@@ -641,6 +647,35 @@ int main(void)
     CHECK(!lit && (R(DSPCNTR(1)) & DSP_ENABLE) && DDI_FUNC_EDP_INPUT(R(DDI_FUNC_CTL_EDP)) == 5, "off: the panel on pipe B");
     strcpy(buf, "on"); r = ctl_fn(VMD_CTL_SET, buf, sizeof buf);
     CHECK(r == 0 && lit && lpipe == 0 && src_pipe == 1, "on again: HDMI pipe %d, panel %d", lpipe, src_pipe);
+
+    /* Broadwell (HD 5500): the panel on pipe A with IPS, HDMI lit beside it, scaled */
+    lit = 0; adopted = 0; lport = lpipe = lpll = -1; lp_saved = 0; sc_on = 0; src_pipe = -1; full_w = 0; show_sel = 0; max_scale = max_scale_b = 300;
+    memset(sel_cntr, 0, sizeof sel_cntr);
+    gpu_id = 0x16168086; pipe_swap = 0; memset(vports, 0, sizeof vports); make_vbt(); fresh(); pipe_swap = 0; make_chip(); W(LCPLL_CTL, 1u << 26); W(IPS_CTL, IPS_ENABLE); W(PIPEMISC(1), 0x50);
+    W(DDI_FUNC_CTL_EDP, DDI_FUNC_ENABLE | (2u << 24));
+    CHECK(vmd_module.init(&kapi) == 0 && is_bdw && cdclk == 540000, "Broadwell: %u kHz", cdclk);
+    CHECK(lit && lpipe == 1, "lit on pipe %d", lpipe);
+    CHECK(R(DDI_BUF_TRANS_LO(1, 9)) == 0x80E79FFF && R(DDI_BUF_TRANS_HI(1, 9)) == 0x001B0002, "level 8 of Broadwell's table: %08x %08x", R(DDI_BUF_TRANS_LO(1, 9)), R(DDI_BUF_TRANS_HI(1, 9)));
+    CHECK(R(PF_CTL(lpipe)) == (PF_ENABLE | PF_FILTER_MED_3x3) && !R(PIPEMISC(lpipe)), "fitter without a pipe number, no dithering: %08x", R(PF_CTL(lpipe)));
+    if (src_pipe == 0) {
+        W(IPS_CTL, IPS_ENABLE); npcode = 0;
+        CHECK(scaler_got->show(0, 0, 640, 400, 171, 0, 1024, 768) == 0 && sc_on && npcode == 1 && !pcode[0], "IPS off by the mailbox (%d)", npcode);
+        CHECK(DDI_FUNC_EDP_INPUT(R(DDI_FUNC_CTL_EDP)) == 0 && R(PF_CTL(0)) == (PF_ENABLE | PF_FILTER_MED_3x3), "the panel's path as it was");
+        CHECK(scaler_got->show(0, 0, 1366, 768, 0, 0, 1366, 768) == 0 && npcode == 2 && pcode[1] == (IPS_ENABLE | IPS_PCODE_CONTROL), "and on again");
+    } else CHECK(0, "the panel on pipe A");
+    /* its resolution: the framebuffer through a table of 64-bit entries, 8 MB into BAR 0 */
+    make_edid(); memset(gtt, 0, sizeof gtt); W(0x6F000, 1365u | 1525u << 16); W(0x6F00C, 767u | 789u << 16); W(IPS_CTL, IPS_ENABLE); npcode = 0;
+    CHECK(moder_got->set(1920, 1080, 60) == 0 && screen.w == 1920 && big, "Broadwell: 1080p");
+    {   uint32_t at = BIG_GTT >> 12, pages = big_len >> 12, touched = 0; int ok = pages >= 1920 * 1080 / 1024;
+        for (uint32_t i = 0; i < pages; i++) if (gtt8[at + i] != (((uint64_t)(uintptr_t)big + i * 4096) | 0x1B)) ok = 0;
+        for (uint32_t i = 0; i < sizeof gtt / 4; i++) touched |= gtt[i];
+        CHECK(ok && !gtt8[at - 1] && !gtt8[at + pages] && !touched, "its table, and nothing where Haswell's is"); }
+    CHECK(R(PF_CTL(0)) == (PF_ENABLE | PF_FILTER_MED_3x3) && DDI_FUNC_EDP_INPUT(R(DDI_FUNC_CTL_EDP)) == 0 && npcode >= 1 && !pcode[0], "the panel: fitter, path, IPS off");
+    CHECK(moder_got->set(0, 0, 0) == 0 && screen.w == 1366, "and back");
+    static const uint32_t clk[4] = { 450000, 540000, 337500, 675000 };
+    for (uint32_t i = 0; i < 4; i++) { W(LCPLL_CTL, i << 26); CHECK(read_cdclk() == clk[i], "clock %u", i); }
+    static const uint32_t not[] = { 0x19168086, 0x01668086, 0x16008086, 0x22B08086 };
+    for (int i = 0; i < 4; i++) { gpu_id = not[i]; CHECK(vmd_module.init(&kapi) == VMD_ERR_NODEV, "%08x isn't ours", not[i]); }
 
     test_res();
     printf(fails ? "%d FAILED\n" : "all passed\n", fails);
