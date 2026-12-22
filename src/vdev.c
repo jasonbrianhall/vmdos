@@ -848,6 +848,13 @@ void vkbd_real_scancode(u8 sc)
         if (!up) smooth_toggle_req = 1;
         return;
     }
+    if (alt && !ctrl && k == 0x1C) {                          /* Alt+Enter, DOS in a window: the whole screen and back (video.c) */
+        int video_window_key(void);
+        static int took;
+        if (!up && took) return;                              /* (repeats) */
+        if (!up && video_window_key()) { took = 1; return; }
+        if (up && took) { took = 0; return; }
+    }
     if (hot && k == 0x43) {                                   /* Ctrl+Shift+F9: screenshot (video.c) */
         extern volatile int shot_req;
         if (!up) shot_req = 1;

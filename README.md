@@ -78,9 +78,11 @@ FreeDOS's kernel and FreeCOM run **unmodified**. So do your games.
   and 80 Unix tools in C:\BIN for it: ls, cp, mv, rm, mkdir, cat, grep, sed, awk (GNU awk 5.4), find, xargs, sort, tar, ...,
   **gzip, bzip2 and xz** (with gunzip, zcat, bunzip2, bzcat, unxz, xzcat, and `tar -z`, `-j`, `-J`),
   **unzip** with long names and Unix paths, and `sh` (`/bin/sh` is bash in POSIX mode)
+- **DESK**, a mouse-driven desktop: a Start menu, a game library that finds your games, a file window, a DOS prompt in a window; it leaves memory while a game runs.
 - EDIT (vmdos's own, with long names), **Vim**, **Felix BASIC** (a QBasic-style IDE with graphics and sound),
   LESS, ZIP/UNZIP, XCOPY, DELTREE, TREE, MEM, MKEYB keyboard layouts, CuteMouse, DOSLFN long file names,
   and **ZCOPY**, an XCOPY with long names and a progress bar.
+- **exFAT** partitions (USB sticks, SD cards) as drives, with long names, read-only or read-write (`VMDOSNET X: XF1 /RW`).
 - **Linux file systems**: ext2/3/4 partitions as drives in the vmdos shell (EXT4, read-write through the journal),
   and under FreeDOS too, in VMHV as well (`VMDOSNET L: LX1 /RW`: vmdos serves them as 9P shares), and Linux's own **e2fsck, mke2fs (mkfs.ext4) and resize2fs** (e2fsprogs 1.47.4) in C:\VMDOS\EXT4.
 
@@ -163,6 +165,7 @@ more options are in [TECHNICAL.md → Build and run](TECHNICAL.md#build-and-run)
 | `Ctrl+Shift+F6` | Media console: change CDs, floppies and disks while a program runs |
 | `Ctrl+Shift+Del` | Restart DOS in half a second without resetting the PC (drives stay); twice: the whole PC. Also `reboot` in the media console, `REBOOT /S` in DOS |
 | `Ctrl+Shift+F8` | Cycle scaling: sharp, smooth, xBRZ, widescreen, none (and GPU, with a video driver module) |
+| `Alt+Enter` | In DESK's DOS Prompt window: the whole screen, and back |
 | `Ctrl+Shift+F9` | Screenshot (save it afterwards with `VMSHOT`) |
 | `Ctrl+Shift+F10` | Show vmdos's log over the game (`Ctrl+Shift+S` saves it) |
 | `Ctrl+Shift+F11` / `F12` | Slower / faster CPU, for speed-sensitive games |

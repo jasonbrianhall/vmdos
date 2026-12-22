@@ -170,8 +170,26 @@ static int lx_kind(const u8 *sb)
     if (incompat & (0x40 | 0x80 | 0x200)) return 4;                 /* extents, 64bit, flex_bg */
     return compat & 4 ? 3 : 2;                                      /* has_journal */
 }
+/* exFAT partitions, for VMDOSNET X: XFn (xf9p.c): found by the same look at the disks, by their boot sector */
+static struct { int dev, num; u64 start, size; } xf[LX_MAX];
+static int n_xf;
+int kh_xf_get(int i, int *dev, int *num, u64 *start, u64 *size, char *disk, int disk_n)
+{
+    if (i < 0 || i >= n_xf) return -1;
+    *dev = xf[i].dev; *num = xf[i].num; *start = xf[i].start; *size = xf[i].size;
+    snprintf(disk, disk_n, "%s %s", disk_dev_kind(xf[i].dev), disk_dev_name(xf[i].dev));
+    return 0;
+}
+static int xf_try(int d, int num, u64 start, u64 size)
+{
+    if (size < 2048 || disk_dev_rw(d, start, 1, lxs, 0) || memcmp(lxs + 3, "EXFAT   ", 8) || lxs[510] != 0x55 || lxs[511] != 0xAA) return 0;
+    for (int i = 0; i < n_xf; i++) if (xf[i].dev == d && xf[i].start == start) return 1;
+    if (n_xf < LX_MAX) { xf[n_xf].dev = d; xf[n_xf].num = num; xf[n_xf].start = start; xf[n_xf].size = size; n_xf++; }
+    return 1;
+}
 static void lx_try(int d, int num, u64 start, u64 size, int linux_type)
 {
+    if (xf_try(d, num, start, size)) return;
     if (n_lx == LX_MAX || size < 8 || disk_dev_rw(d, start + 2, 2, lxs, 0)) return;
     int fs = lx_kind(lxs);
     if (!fs && !linux_type) return;
@@ -185,13 +203,13 @@ static int lx_ext(u8 t) { return t == 0x05 || t == 0x0F || t == 0x85; }
 
 int kh_lx_scan(void)
 {
-    n_lx = 0;
+    n_lx = n_xf = 0;
     int nd = disk_dev_count();
     for (int d = 0; d < nd; d++) {
         u64 total = disk_dev_sectors(d);
         if (!total) continue;
         lx_try(d, 0, 0, total, 0);                                  /* the whole disk, no partition table */
-        if (n_lx && lx[n_lx - 1].dev == d) continue;
+        if ((n_lx && lx[n_lx - 1].dev == d) || (n_xf && xf[n_xf - 1].dev == d)) continue;
         if (disk_dev_rw(d, 0, 1, lxt, 0) || lxt[510] != 0x55 || lxt[511] != 0xAA) continue;
         u8 mbr[64];
         memcpy(mbr, lxt + 446, 64);

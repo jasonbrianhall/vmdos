@@ -334,12 +334,14 @@ static void vbe_off(void);
 static int vbe_setting;                    /* vbe_set is setting up the VGA state under a VESA mode */
 static int reg_mode;                       /* graphics turned on through the registers, not the BIOS */
 static void video_set_mode_(int mode, int clear);
+static int win_state;                      /* DOS in a window (below) */
 void video_set_mode(int mode, int clear) { rlock_take(&video_lock); video_set_mode_(mode, clear); rlock_drop(&video_lock); }
 static void video_set_mode_(int mode, int clear)
 {
     mode &= 0x7F;
     if (v3_on || vga_native) return;              /* voodoo3, video=vbe: the card's own BIOS sets its modes */
     vbe_off();
+    if (win_state == 2) win_state = 3;            /* the desktop has left its mode */
     vr_period = VR_PERIOD_VGA; vr_len = VR_LEN_VGA;   /* a BIOS mode's own timing: 70 Hz */
     vbe_interlace = 0;
     planar_vbe = 0;
@@ -947,6 +949,65 @@ static void smooth_finish(void)
     }
     bl_out();
 }
+/* DOS in a window over the desktop (DESK's DOS Prompt; INT 2Fh AX=5656h).
+   The desktop has ended (programs get all its memory): what's around the
+   window is the screen as it left it, kept here. The screen is drawn in the
+   box layout() picks, as always, so programs know nothing of it; a mode too
+   big for a window takes the whole screen until it's left. Alt+Enter
+   switches between the window and the whole screen. */
+static u8 *win_pic;                             /* the desktop's screen, in the framebuffer's format */
+static u32 win_len, win_row, win_rows;
+static int win_state;                           /* 0 none, 1 taking the picture, 2 waiting for a mode set, 3 on */
+static int win_full;                            /* Alt+Enter: the whole screen for now */
+static volatile int win_key_req;
+static char win_title[61];
+static void win_drop(void)
+{
+    if (win_pic) phys_release(win_pic, win_len);
+    win_pic = 0;
+    if (win_state) last_layout_mode = -1;
+    win_state = win_full = win_key_req = 0;
+}
+void video_window_off(void) { rlock_take(&video_lock); win_drop(); rlock_drop(&video_lock); }
+int video_window_key(void) { if (win_state != 3) return 0; win_key_req = 1; return 1; }   /* 1: taken */
+
+/* The box (g_*) for a w x h picture in a window: whole multiples of what a
+   VGA card puts out, leaving some of the desktop if it can. 0: too big. */
+static int win_box(u32 w, u32 h)
+{
+    u32 u = fb_h >= 900 ? 2 : 1, ow = w < 400 ? w * 2 : w, oh = h < 300 ? h * 2 : h, k = 1;
+    u32 ew = 8 * u, eh = 28 * u;                /* the frame: 4 around, 20 of title */
+    if (ow + ew > fb_w || oh + eh > fb_h || ow > 4096) return 0;
+    while (ow * (k + 1) + ew <= fb_w * 9 / 10 && oh * (k + 1) + eh <= fb_h * 9 / 10 && ow * (k + 1) <= 4096) k++;
+    g_w = ow * k; g_h = oh * k;
+    g_x = (fb_w - g_w) / 2; g_y = (fb_h - g_h - eh) / 2 + 24 * u;
+    return 1;
+}
+static void win_draw(void)                      /* the desktop, and the window's frame around g_* */
+{
+    static u32 line[4096];
+    u32 u = fb_h >= 900 ? 2 : 1, x0 = g_x - 4 * u, y0 = g_y - 24 * u, w = g_w + 8 * u, h = g_h + 28 * u;
+    u32 face = pack(48, 48, 48), white = pack(63, 63, 63), dark = pack(32, 32, 32), black = pack(0, 0, 0);
+    for (u32 y = 0; y < fb_h; y++) { row_poll(); memcpy(fb + y * fb_pitch, win_pic + y * win_row, win_row); }
+    for (u32 y = 0; y < h; y++) {
+        u32 a = y / u, b = (h - 1 - y) / u;     /* from the top, the bottom */
+        for (u32 x = 0; x < w; x++) {
+            u32 l = x / u, r = (w - 1 - x) / u;
+            line[x] = !b || !r ? black : !a || !l ? face : b == 1 || r == 1 ? dark : a == 1 || l == 1 ? white : face;
+            if (a >= 3 && a < 22 && l >= 3 && r >= 3) {
+                u32 t = l * 63 / (w / u);       /* the title bar: navy to blue */
+                int c = (int)(l - 9) / 8, gy = (int)a - 5;
+                line[x] = pack(0, (u8)(t / 2), (u8)(32 + t / 4));
+                if (l >= 9 && c < (int)strlen(win_title) && gy >= 0 && gy < 16 && (font8x16[(u8)win_title[c] * 16 + gy] & (0x80 >> ((l - 9) & 7)))) line[x] = white;
+            }
+        }
+        if (y0 + y >= g_y && y0 + y < g_y + g_h) {              /* the sides only: the picture isn't painted over */
+            put_row(line, 4 * u, x0, y0 + y);
+            put_row(line + 4 * u + g_w, 4 * u, g_x + g_w, y0 + y);
+        } else put_row(line, w, x0, y0 + y);
+    }
+}
+
 static u32 text_pixels_w(void) { return text_cols == 40 ? 640 : (u32)text_cols * 8; }
 
 static void layout(void)
@@ -966,7 +1027,6 @@ static void layout(void)
     last_layout_mode = lmode;
     last_w = (int)w; last_h = (int)h;
     full_redraw = 1;
-    clear_fb();
     /* The widescreen VESA modes (848 wide or more and 16:10 or wider: not
        640x400, which a monitor shows at 4:3) fill the whole screen,
        stretched to it, with no bars; everything else is 4:3. */
@@ -993,14 +1053,16 @@ static void layout(void)
     else if (text && !unscaled && w <= fb_w && h <= fb_h && fb_w - w < 16 && fb_h - h < 16) { g_w = w; g_h = h; }   /* 1920x1072 text on 1080 lines: 1:1 */
     if (g_w > 4096) g_w = 4096;
     g_x = (fb_w - g_w) / 2; g_y = (fb_h - g_h) / 2;
+    int win = win_state == 3 && !win_full && !console_on && !vd_on && win_box(w, h);
+    if (win) win_draw(); else clear_fb();
     s_x = g_x; s_y = g_y; s_w = g_w; s_h = g_h;
     /* scale=gpu: drawn at what a VGA card puts out (320x200 doubled to
        640x400), in the corner; the card stretches it to that box. Not
        with the log overlay (it covers the whole screen). */
     int was_gpu = gpu_now;
     gpu_now = 0;
-    if (gpu_opt > 0) video_scaler_why(logov_on ? "not under the log" : w == fb_w && h == fb_h ? "this mode is the screen's size" : "");
-    if (gpu_opt > 0 && gpu_scaler && !unscaled && !logov_on && !(w == fb_w && h == fb_h)) {
+    if (gpu_opt > 0) video_scaler_why(logov_on ? "not under the log" : win_state ? "not with a window" : w == fb_w && h == fb_h ? "this mode is the screen's size" : "");
+    if (gpu_opt > 0 && gpu_scaler && !win_state && !unscaled && !logov_on && !(w == fb_w && h == fb_h)) {
         /* The VGA's size first; a card that won't stretch that far (Haswell's
            fitter: 2x at most) gets it drawn larger, 1.5x then 2x, whole
            pixels repeated: still far less than the CPU scaling to the box. */
@@ -3111,6 +3173,7 @@ int video_screen(struct vmd_screen *now, const struct vmd_screen *to)
     draw_late = 0;
     if (gpu_now) gpu_unscale();
     gpu_now = 0;
+    win_drop();                                  /* its picture is the old screen's */
     clear_fb();
     phys = to->phys;
     video_framebuffer((u32)(uintptr_t)lin, to->pitch, to->w, to->h, 32, to->rpos, 8, to->gpos, 8, to->bpos, 8);
@@ -3219,6 +3282,7 @@ static void video_refresh_(void)
         video_osd(m);
         kprintf("video: %s\n", m);
     }
+    if (win_key_req) { win_key_req = 0; if (win_state == 3) { win_full = !win_full; last_layout_mode = -1; } }
     layout();
     if (palette_dirty) {
         palette_dirty = 0;                       /* first: the DAC is written without video_lock */
@@ -3268,6 +3332,39 @@ static void video_refresh_(void)
 
 /* A full screen of text over whatever the guest shows: title, then msg.
    attr: 4Fh white on red (vmdos stopped), 1Fh white on blue (the log). */
+/* INT 2Fh AX=5656h: BL=1: the screen, as it is now, is the desktop: from the
+   next mode set on, DOS in a window over it, titled ES:DI (ASCIZ, 60 at
+   most). BL=0: no window any more. AX = 1 done, 0 can't; BX = 'VM'. */
+void video_window_api(struct regs *r)
+{
+    int on = BL(r) == 1;
+    AX(r) = !on;
+    BX(r) = 0x564D;
+    if (!on && !win_state) return;
+    rlock_take(&video_lock);
+    win_drop();
+    if (on && fb && !vga_native && !text_fallback && !v3_on && !logov_on && !media_on() && fb_w <= 4096) {
+        win_row = fb_w * ((fb_bpp + 7) / 8); win_rows = fb_h; win_len = win_row * win_rows;
+        if ((win_pic = phys_try_alloc(win_len)) != 0) {
+            const char *t = (const char *)gptr(LIN(r->v86_es, DI(r)));
+            int n = 0;
+            for (; n < 60 && t[n]; n++) win_title[n] = t[n];
+            win_title[n] = 0;
+            win_state = 1;                       /* all of it drawn again by the CPU: not in a corner for the card to scale */
+            last_layout_mode = -1;
+            osd_msg[0] = 0;
+            video_refresh_();
+            if (last_layout_mode == -1 || draw_late) win_drop();   /* (not drawn) */
+            else {
+                for (u32 y = 0; y < win_rows; y++) { tick_poll(); memcpy(win_pic + y * win_row, fb + y * fb_pitch, win_row); }
+                win_state = 2;
+                AX(r) = 1;
+            }
+        }
+    }
+    rlock_drop(&video_lock);
+}
+
 static void video_console_attr_(const char *title, const char *msg, u16 attr);
 void video_console_attr(const char *title, const char *msg, u16 attr) { rlock_take(&video_lock); video_console_attr_(title, msg, attr); rlock_drop(&video_lock); }
 static void video_console_attr_(const char *title, const char *msg, u16 attr)

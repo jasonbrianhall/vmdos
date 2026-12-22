@@ -14,6 +14,7 @@
 #   make run-bios        QEMU, legacy BIOS (SeaBIOS), booting esp.img (GRUB in the MBR)
 #   make net             rebuild the TCP/IP tools and VMDOSNET in net/bin with Open Watcom
 #                        (WATCOM=/path, else fetched into .watcom/ on first use)
+#   make desk            rebuild the desktop, dos/bin/VMDESK.EXE (Open Watcom too)
 #   make watcom          just fetch Open Watcom into .watcom/
 #
 # FREEDOS=dir with KERNEL.SYS and COMMAND.COM (default: freedos/, fetched)
@@ -67,7 +68,7 @@ VOODOO_OBJS := $(addprefix voodoo/,vid_voodoo.o vid_voodoo_banshee_blitter.o vid
               vid_voodoo_display.o vid_voodoo_fb.o vid_voodoo_fifo.o vid_voodoo_reg.o vid_voodoo_render.o \
               vid_voodoo_setup.o vid_voodoo_texture.o vid_svga.o vid_svga_render.o timer.o \
               v3card.o v3.o v3sched.o v3rom.o)
-OBJS     := $(addprefix $(BUILD)/,boot.o cpu.o bootcon.o lib.o v86.o vdev.o bios.o video.o biosblob.o bootblob.o disk.o fat.o blk_ahci.o blk_ide.o blk_virtio.o balloon_virtio.o acpi.o pvpanic.o agent.o clip.o remote.o blk_nvme.o blk_storvsc.o blk_usb.o virtio.o vmbus.o hd.o joy.o serial.o ems.o usb.o pci.o xms.o mouse.o dpmi.o mememu.o cd.o atapi.o net.o module.o ipxnet.o dhcpc.o nic_e1000.o nic_igb.o nic_igc.o nic_rtl8139.o nic_r8169.o nic_tg3.o nic_alx.o nic_atl1c.o nic_virtio.o nic_netvsc.o nic_tulip.o nic_ne2k.o fs9p.o nic_usb.o tcp9p.o ne2k.o sysinfo.o floppy.o hv.o hvvmx.o hvasm.o smp.o xbrz.o \
+OBJS     := $(addprefix $(BUILD)/,boot.o cpu.o bootcon.o lib.o v86.o vdev.o bios.o video.o biosblob.o bootblob.o disk.o fat.o blk_ahci.o blk_ide.o blk_virtio.o balloon_virtio.o acpi.o pvpanic.o agent.o clip.o remote.o blk_nvme.o blk_storvsc.o blk_usb.o virtio.o vmbus.o hd.o joy.o serial.o ems.o usb.o pci.o xms.o mouse.o dpmi.o mememu.o cd.o atapi.o net.o module.o ipxnet.o dhcpc.o nic_e1000.o nic_igb.o nic_igc.o nic_rtl8139.o nic_r8169.o nic_tg3.o nic_alx.o nic_atl1c.o nic_virtio.o nic_netvsc.o nic_tulip.o nic_ne2k.o fs9p.o xf9p.o nic_usb.o tcp9p.o ne2k.o sysinfo.o floppy.o hv.o hvvmx.o hvasm.o smp.o xbrz.o \
               audio.o sound.o gus.o sb/dsp.o sb/sbout.o sb/mpu.o sb/gmsynth.o sb/gmtables.o sb/fpmath.o \
               sb/opl.o sb/dbopl.o vpci.o es1371.o vgabios.o media.o $(VOODOO_OBJS))
 # kdos (shell=kernel): DOSBox-X's DOS kernel and shell in the monitor
@@ -318,6 +319,8 @@ VMDOS_FILES := $(BUILD)/VMCACHE.COM $(BUILD)/VMXMS.SYS $(BUILD)/VMEMS.SYS $(BUIL
                  MKEYB.EXE MORE.EXE MOVE.EXE NANSI.SYS SORT.EXE XCOPY.EXE)
 # On C: only (the boot floppy has no room): LESS (DJGPP, needs DPMI), ZIP, UNZIP
 C_ONLY_FILES := $(addprefix third_party/dosutils/bin/,LESS.EXE ZIP.EXE UNZIP.EXE)
+# The desktop (dos/desk): DESK starts it. VMDESK.EXE is committed prebuilt; make desk
+C_ONLY_FILES += dos/bin/VMDESK.EXE dos/desk/DESK.BAT
 # FSCK (FreeBSD fsck_msdosfs, DJGPP): third_party/fsck/README.vmdos
 C_ONLY_FILES += third_party/fsck/bin/FSCK.EXE
 # Vim (DJGPP) and vi; its _VIMRC and a few runtime files (VIM74\) next to it
@@ -850,6 +853,13 @@ endif
 net: watcom
 	$(MAKE) -C net install WATCOM=$(abspath $(WATCOM))
 .PHONY: watcom net
+# VMDESK.EXE: 32-bit, on DOS/32A (Open Watcom's copy as its stub: one file).
+# dos/desk/art.h is committed; tools/mkdesk.py makes it.
+desk: watcom
+	cd dos/desk && PATH="$(abspath $(WATCOM))/binl64:$(abspath $(WATCOM))/binl:$$PATH" WATCOM="$(abspath $(WATCOM))" INCLUDE="$(abspath $(WATCOM))/h" \
+	    sh -c 'wcc386 -zq -bt=dos -mf -5r -ot -s -w3 -fo=desk.o desk.c && wlink op q system dos32a option stub=$$WATCOM/binw/dos32a.exe name ../bin/VMDESK.EXE file desk.o option stack=64k'
+	rm -f dos/desk/desk.o
+.PHONY: desk
 
 .PHONY: FORCE all iso efi esp run run-hv run-iso run-efi run-efi-app run-usb run-bios clean
 -include $(OBJS:.o=.d)
