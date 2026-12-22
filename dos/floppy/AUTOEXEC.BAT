@@ -11,6 +11,10 @@ LH A:\VMDOS\DOSLFN.COM >NUL
 REM A folder QEMU shares (make run SHARE=dir) as drive V:, with long names:
 REM VMDOSNET V: share
 REM A Linux ext2/3/4 partition (VMDOSNET lists them): VMDOSNET L: LX1 /RW
+
+REM Set volume (0-100); 0 is mute
+vmvolume 60
+
 LH A:\VMDOS\CTMOUSE.COM >NUL
 ECHO.
 ECHO FreeDOS on vmdos, from the built-in floppy (A:)

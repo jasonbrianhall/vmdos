@@ -33,6 +33,10 @@ REM the REM off and give yours.
 REM C:\VMDOS\VMVOLUME 40 >NUL
 REM Gamepad buttons as keys: VMJOY maps them and saves C:\VMDOS\VMJOY.CFG,
 REM which this loads (nothing happens if there is none).
+
+REM Set volume (0-100); 0 is mute
+vmvolume 60
+
 C:\VMDOS\VMJOY /L
 ECHO.
 ECHO FreeDOS on vmdos (virtual-8086 mode)
