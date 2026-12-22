@@ -100,6 +100,7 @@ int acpi_poweroff(void)
     kprintf("acpi: powering off\n");
     fs9p_flush_all();
     lx9p_quiesce();
+    xf9p_quiesce();
     kh_ext4_down(0);
     disk_flush();
     u32 fl;

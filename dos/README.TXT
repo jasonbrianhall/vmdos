@@ -38,6 +38,24 @@ KEYBOARD SHORTCUTS (work in any game or at the DOS prompt)
 
 DOS COMMANDS (in C:\VMDOS, on the PATH)
 
+  DESK                  The desktop: start games and programs with the mouse. Find
+                          Games looks through the drives; a right click on a game
+                          has its speed, CD image and Sound Blaster. In Files,
+                          click the address (or F4) and type a path, C:\VMDOS;
+                          F2 renames. Long names need DOSLFN (AUTOEXEC.BAT). It isn't in
+                          memory while a game runs. The DOS Prompt opens in a
+                          window. Click the desktop, a taskbar button or Start,
+                          or minimize it, and it waits in the taskbar, with its
+                          directory and text; X or EXIT closes it. A program in
+                          it has to be quit first: DOS runs one at a time.
+                          Alt+Enter (or Ctrl+Shift+Enter) gives it the whole
+                          screen and back. Drag it by its title; its right and
+                          bottom edges resize it. A game in the window has the
+                          mouse: Ctrl+Shift+F1, or Alt+Enter twice, frees it, a
+                          click in the game gives it back. A right click on a
+                          game has Play in a Window. To start with the desktop,
+                          take the REM off its line at the end of C:\AUTOEXEC.BAT
+                          (uses DOS/32 Advanced DOS Extender technology)
   VMSHOT [file]         Save the last Ctrl+Shift+F9 screenshot as a BMP
                           (default VMSHOT.BMP)
   VMRES [COLSxROWS]     Show or set the text screen size, for SSH and the rest
@@ -62,6 +80,9 @@ DOS COMMANDS (in C:\VMDOS, on the PATH)
   VMPKT                 Packet driver for the network card (INT 60h)
   VMIPX                 IPX for network games (load VMPKT first)
   VMNIC [n | AUTO]      List the network cards, or pick the one to use
+  VMDOSNET X: XF1 /RW   An exFAT partition (USB sticks, SD cards) as drive X:
+                          (VMDOSNET lists them; read-only without /RW). For every
+                          start, put the line in C:\AUTOEXEC.BAT
   VMMOD LOAD ATH9K      Load a driver from C:\LIB\MODULES or a folder in it
                           (NIC, WIFI, VIDEO, ...; ATH9K: Atheros WiFi;
                           VMMOD alone lists what's loaded)

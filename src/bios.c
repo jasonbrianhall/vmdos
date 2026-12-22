@@ -233,6 +233,12 @@ static void keyboard_irq(u8 sc)
 static int int16(struct regs *r)
 {
     u16 w;
+    int video_window_int16(int take, u16 *w);
+    if ((AH(r) & 0xEE) == 0 && video_window_int16(!(AH(r) & 1), &w)) {   /* DOS in a window: EXIT, typed for the user (video.c) */
+        AX(r) = w;
+        set_zf(r, 0);
+        return BIOS_DONEF;
+    }
     switch (AH(r)) {
     case 0x00: case 0x10:
         if (!kbuf_get(&w, 1)) return BIOS_RETRY;
@@ -644,6 +650,7 @@ int bios_service(struct regs *r, int id, int via_stub)
         else if (AX(r) == 0x5677) { void wifi_api(struct regs *r); wifi_api(r); }       /* VMWIFI.EXE: wireless cards (module.cpp) */                   /* VMPKT.COM: likewise */
         else if (AX(r) == 0x5649) info_api(r);                  /* LSPCI.COM / LSUSB.COM: likewise */
         else if (AX(r) == 0x5652) { void kdos_fs9p_api(struct regs *r); kdos_fs9p_api(r); }   /* VMDOSNET.COM: likewise (kdos_host.c) */
+        else if (AX(r) == 0x5656) { void video_window_api(struct regs *r); video_window_api(r); }   /* DESK: likewise */
         else if (AX(r) == 0x5658) lx_api(r);                    /* E2FSCK / MKE2FS: likewise (kdos_host.c) */
         else if (AX(r) == 0x5657) {                             /* REBOOT.COM: the write caches onto the disks, now */
             int off = BX(r) == 1;                               /* POWEROFF.COM: then off */
@@ -736,7 +743,7 @@ void bios_init(void)
     wr32(BDA + 0x6C, secs * 19663 / 1080);
 
     if (vga_native) vga_native_bios();                   /* video=vbe: the card's BIOS, vectors and data */
-    else { video_set_mode(3, 1); video_boot_text(); }
+    else { void video_window_off(void); video_window_off(); video_set_mode(3, 1); video_boot_text(); }
 
     disk_cyls = disk_sectors / (DISK_HEADS * DISK_SPT);
     if (disk_cyls > 1024) disk_cyls = 1024;

@@ -385,6 +385,21 @@ no black bars), no scaling and, with a driver's scaler, GPU scaling while a prog
 (`make esp KARGS="scale=smooth"`, or EFI/vmdos/vmdos.cfg on the stick).
 The framebuffer is mapped write-combining (`nowc` turns that off).
 
+DOS can be in a window: INT 2Fh AX=5656h (`video_window_api` in
+`src/video.c`), BL=1, ES:DI = a title, keeps the screen as it is then and,
+from the next mode set on, draws whatever DOS shows in a framed box over it
+(whole multiples of the VGA's size; a mode that doesn't fit gets the whole
+screen); Alt+Enter or Ctrl+Shift+Enter switches to the whole screen and back; BL=0 ends it. In text modes the desktop's arrow is over it
+(`video_window_mouse`) and the title bar drags it, the right and
+bottom edges resize it (the picture is scaled, smoothly between whole sizes); in graphics the mouse is
+the program's until Ctrl+Shift+F1 or coming back from the whole screen frees
+it; a click in the picture gives it back. DESK
+uses it for its DOS Prompt. What's around the window is a picture: the
+desktop has ended. Clicking it, minimizing or closing the window while a
+prompt waits for a command types EXIT to it (`video_window_int16`); DESK
+then starts, asks why (BL=3) and does that click, and later opens another
+prompt in the same directory, on which vmdos puts the old one's text back. The card's scaler (`scale=gpu`) isn't used meanwhile.
+
 `voodoo3` on the kernel command line (the boot menu's last entry, "with Voodoo 3"; off otherwise) makes the PC's video card an emulated
 3dfx Voodoo 3 3000 (16 MB, PCI): 86Box's card (its Voodoo, Banshee and SVGA
 code) running the card's own BIOS, as 86Box does. The BIOS is built into
@@ -1217,6 +1232,22 @@ else on a disk. While one is in an EXT4 drive, vmdos refuses writes to it
 from these and from INT 13h. INT 13h's extended reads and writes
 (AH=42h/43h) take 64-bit sector numbers now (disks past 2 TiB).
 
+### exFAT drives
+
+exFAT partitions on any of vmdos's disks (MBR or GPT, or a disk that is one
+exFAT volume) are drives under FreeDOS, in VMHV too, by the way the Linux
+ones are: `VMDOSNET` lists them as XF1, XF2 ..., `VMDOSNET X: XF1` puts one in
+X:, read-only, and `/RW` read-write. `src/xf9p.c` is a 9P server over vmdos's
+own exFAT code, `fs9p.cpp`'s fourth transport, so caches, short and long names
+are as for any share. Files over 4 GB are there, but DOS programs can't use
+what is past 4 GB. A volume left dirty (not ejected) is refused read-write:
+CHKDSK or `fsck.exfat` first. Writes reach the disk in an order that a power
+cut can't turn into damage (clusters lost at worst), and the volume is marked
+dirty only while something is half done. Not there: making or checking a
+volume, volume labels, TexFAT's transactions. Test: `make -C tests/xf9p`
+(random work checked by exfatprogs' `fsck.exfat`, a second reader and The
+Sleuth Kit, and the power cut after so many writes).
+
 ### Host folders: VMDOSNET (9P: QEMU's virtio-9p, or a server on the network)
 
 A folder as a DOS drive, over 9P2000.L: one QEMU shares (virtio-9p), or a
@@ -1407,6 +1438,8 @@ with Linux's own structures; not yet on a real Hyper-V host.
 | `src/mouse.c` | PS/2 + USB mouse, INT 33h |
 | `src/net.cpp`, `src/net.hpp`, `src/ne2k.c` | network: the receive queue, the card in use, the INT 2Fh interface for VMPKT; the emulated NE2000 |
 | `net/`, `third_party/mtcp/` | TCP/IP for DOS (VMTCP, DHCP, PING, NSLOOKUP, NTPDATE) with IPv6, and VMIPXBOX, on mTCP (GPL-3.0-or-later); prebuilt in `net/bin` |
+| `src/xf9p.c` | exFAT partitions as VMDOSNET shares (`VMDOSNET X: XF1 /RW`): vmdos's own exFAT code behind the same 9P seam as `lx9p.c` |
+| `dos/desk/` | DESK, the desktop: `desk.c` (Open Watcom, 32-bit; `make desk` rebuilds `dos/bin/VMDESK.EXE`), `art.h` from `tools/mkdesk.py`, DESK.BAT |
 | `src/lx9p.c` | A 9P2000.L server in vmdos over its own copy of lwext4 (`build/lx9p.o`, only `lx9p_*` global): Linux file systems as VMDOSNET shares under FreeDOS (`VMDOSNET L: LX1`), fs9p's third transport |
 | `src/fs9p.cpp`, `src/tcp9p.cpp`, `net/vmdosnet/` | 9P folders as DOS drives: virtio-9p and TCP transports, DOS redirector, long-name API, caches; VMDOSNET.EXE (on mTCP); tcp9p's connections and DNS for DOS programs too (INT 2Fh AX=564Eh BL=13-18: SSH; BL=19-21: listening, for DOSBox's modem and nullmodem) |
 | `src/ipxnet.cpp` | IPXNET: DOSBox's IPX over UDP (server or client), run under DOS; set up by VMIPXBOX |
