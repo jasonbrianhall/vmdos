@@ -378,7 +378,16 @@ pipe left running, not yet tried on a real one; RADHDMI, on Radeons from
 the HD 7790 and R9 290 on, the ones before Ryzen's not yet tried), the picture is drawn at the size a VGA card puts out in the framebuffer's corner and the card stretches it to the box
 the CPU would have drawn into (on the panel and a mirrored HDMI screen),
 smoothly and with no CPU spent scaling; without one, or in a mode the card
-can't, it scales as `scale=sharp`. `aspect=fill` stretches
+can't, it scales as `scale=sharp`. With `VMMOD SKLHDMI MODES` or
+`VMMOD NVHDMI MODES` (GTX 16 to RTX 30) GPU scaling also changes the HDMI
+port's own resolution: to the DOS mode's size if the monitor's EDID lists it,
+else to the smallest it lists that holds the picture, scaled into that
+(640x400 on 640x480); the monitor goes black for a moment at each change. Not
+on panels, DisplayPort, two screens at once or above 340 MHz (4K at 60 Hz),
+never a faster pixel clock than the firmware's, and if a mode doesn't start
+the firmware's comes back. Neither has been tried on a real card yet.
+RADHDMI only scales: a Radeon's HDMI clock is set by its BIOS's own code
+(ATOM), which vmdos can't run. `aspect=fill` stretches
 the picture to the whole screen. Ctrl+Shift+F8 steps through sharp,
 smooth, xBRZ, widescreen (as `aspect=fill`, smoothly: the whole screen,
 no black bars), no scaling and, with a driver's scaler, GPU scaling while a program runs, whatever the command line chose. Set them on the kernel command line
@@ -388,8 +397,11 @@ The framebuffer is mapped write-combining (`nowc` turns that off).
 DOS can be in a window: INT 2Fh AX=5656h (`video_window_api` in
 `src/video.c`), BL=1, ES:DI = a title, keeps the screen as it is then and,
 from the next mode set on, draws whatever DOS shows in a framed box over it
-(whole multiples of the VGA's size; a mode that doesn't fit gets the whole
-screen); Alt+Enter or Ctrl+Shift+Enter switches to the whole screen and back; BL=0 ends it. In text modes the desktop's arrow is over it
+(whole multiples of the VGA's size; a mode that doesn't fit is shrunk, below
+half its size it gets the whole screen); Alt+Enter or Ctrl+Shift+Enter
+switches to the whole screen and back; BH=2 starts on the whole screen, where
+Alt+Enter stays the program's until Ctrl+Shift+Enter has been used (games
+started from DESK); BL=0 ends it. In text modes the desktop's arrow is over it
 (`video_window_mouse`) and the title bar drags it, the right and
 bottom edges resize it (the picture is scaled, smoothly between whole sizes); in graphics the mouse is
 the program's until Ctrl+Shift+F1 or coming back from the whole screen frees
@@ -398,7 +410,17 @@ uses it for its DOS Prompt. What's around the window is a picture: the
 desktop has ended. Clicking it, minimizing or closing the window while a
 prompt waits for a command types EXIT to it (`video_window_int16`); DESK
 then starts, asks why (BL=3) and does that click, and later opens another
-prompt in the same directory, on which vmdos puts the old one's text back. The card's scaler (`scale=gpu`) isn't used meanwhile.
+prompt in the same directory, on which vmdos puts the old one's text back. The card's scaler (`scale=gpu`) isn't used while
+the window shows.
+
+A video driver can offer the monitor's real resolutions
+(`vmd_kapi.video_modes`: a list, and setting one, after which it hands vmdos
+the new framebuffer with `video_screen`). INT 2Fh AX=5656h BL=5 lists them,
+BL=6 sets one; DESK's Settings and `VMMOD hswhdmi res 1280x720@60` use it.
+HSWHDMI and BSWHDMI have it, for a monitor on HDMI: the modes are its EDID's
+(`modules/intelres.h`), a framebuffer bigger than the firmware's comes from
+vmdos's memory through the GPU's address table (GGTT). A laptop's panel keeps
+its one mode and shows the new size through its scaler.
 
 `voodoo3` on the kernel command line (the boot menu's last entry, "with Voodoo 3"; off otherwise) makes the PC's video card an emulated
 3dfx Voodoo 3 3000 (16 MB, PCI): 86Box's card (its Voodoo, Banshee and SVGA

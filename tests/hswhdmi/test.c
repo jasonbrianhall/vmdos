@@ -19,10 +19,27 @@ static int gm_pos, gm_pin, monitor_pin = 5;
 static void k_log(const char *f, ...) { va_list ap; va_start(ap, f); vprintf(f, ap); va_end(ap); }
 static void k_logv(const char *f, __builtin_va_list ap) { vprintf(f, ap); }
 static void k_udelay(uint32_t us) { (void)us; }
-static uint32_t k_pci_read(const struct vmd_pci *d, int off) { (void)d; return off == 0 ? 0x0A168086 : off == 0xFC ? 0xDAF4B018 : 0; }
+static uint32_t k_pci_read(const struct vmd_pci *d, int off) { (void)d; return off == 0 ? 0x0A168086 : off == 0xFC ? 0xDAF4B018 : off == 0x10 ? 0xF7800004 : off == 0x18 ? 0xE000000C : off == 0x50 ? 0x0211 : 0; }
 static void k_pci_write(const struct vmd_pci *d, int off, uint32_t v) { (void)d; (void)off; (void)v; }
 static volatile void *k_map_bar(const struct vmd_pci *d, int bar, uint32_t len) { (void)d; (void)bar; (void)len; return regs; }
-static volatile void *k_map_phys(uint64_t p, uint32_t len) { (void)p; (void)len; return opregion; }
+static uint32_t gtt[1 << 19];                       /* 2 MB: 2 GB of addresses */
+static volatile void *k_map_phys(uint64_t p, uint32_t len)
+{
+    if (p >= 0xF7A00000u && p + len <= 0xF7C00000u) return (uint8_t *)gtt + (p - 0xF7A00000u);
+    return opregion;
+}
+static void *k_alloc(uint32_t n) { void *p = 0; return posix_memalign(&p, 4096, n) ? 0 : memset(p, 0, n); }
+static void k_free(void *p, uint32_t n) { (void)n; free(p); }
+static struct vmd_screen screen = { 0xE0800000u, 1366, 768, 5504, 32, 16, 8, 0 };
+static int screen_moves, screen_bad;
+static int k_screen(struct vmd_screen *now, const struct vmd_screen *to)
+{
+    if (now) *now = screen;
+    if (to) { if (screen_bad) return -1; screen = *to; screen_moves++; }
+    return 0;
+}
+static const struct vmd_modes *moder_got;
+static int k_modes(const struct vmd_modes *m) { moder_got = m; return 0; }
 static int (*ctl_fn)(int, void *, unsigned);
 static int k_set_control(int (*fn)(int, void *, unsigned)) { ctl_fn = fn; return 0; }
 static const struct vmd_hda_quirk *quirk_got; static int rescans;
@@ -33,13 +50,14 @@ static int k_scaler(const struct vmd_scaler *sc) { scaler_got = sc; return 0; }
 static int (*sel_fn)(int); static int sel_n;
 static int k_screens(int n, int (*f)(int)) { sel_n = n; sel_fn = f; return 0; }
 static volatile uint32_t tk;
-static struct vmd_kapi kapi = { sizeof(struct vmd_kapi), VMD_ABI, k_log, k_logv, 0, 0, k_udelay, &tk,
+static struct vmd_kapi kapi = { sizeof(struct vmd_kapi), VMD_ABI, k_log, k_logv, k_alloc, k_free, k_udelay, &tk,
     k_pci_read, k_pci_write, k_map_bar, 0, 0, 0, 0, 0, k_map_phys, k_set_control, k_quirk, k_rescan, k_scaler,
-    0, 0, 0, 0, k_screens };
+    k_screen, 0, 0, 0, k_screens, 0, k_modes };
 const struct vmd_kapi *K;
 int vmdlib_init(const struct vmd_kapi *k, uint32_t h) { (void)h; K = k; return 0; }
 void vmdlib_exit(void) {}
 
+static int pll_dead;
 static uint32_t R(uint32_t r) { return *(uint32_t *)(regs + r); }
 static void W(uint32_t r, uint32_t v) { *(uint32_t *)(regs + r) = v; }
 static uint32_t wlog[8192][2]; static int nw;
@@ -50,6 +68,7 @@ void test_wr(uint32_t r, uint32_t v);
 
 uint32_t test_rd(uint32_t r)
 {
+    if (r == WRPLL_CTL(0) && pll_dead) return R(r) | WRPLL_ENABLE;      /* (never free) */
     if (r == GMBUS2) return gm_pin == monitor_pin ? GMBUS_HW_RDY | GMBUS_HW_WAIT_PHASE : GMBUS_SATOER;
     if (r == GMBUS3) { uint32_t v = 0; for (int k = 0; k < 4; k++) v |= (uint32_t)fake_edid[(gm_pos + k) & 255] << (8 * k); gm_pos += 4; return v; }
     if (r == PIPEDSL(0) || r == PIPEDSL(1) || r == PIPEDSL(2)) { static uint32_t n; return n++ & 0x1FFF; }
@@ -153,6 +172,135 @@ static void make_chip(void)
 
 static uint32_t first_write_index(uint32_t reg) { for (int i = 0; i < nw; i++) if (wlog[i][0] == reg) return (uint32_t)i; return 0xFFFFFFFF; }
 static uint32_t last_write_index(uint32_t reg) { uint32_t k = 0xFFFFFFFF; for (int i = 0; i < nw; i++) if (wlog[i][0] == reg) k = (uint32_t)i; return k; }
+
+/* ---- the resolution (vmd_kapi.video_modes) */
+static void fresh(void)
+{
+    lit = adopted = 0; lport = lpipe = lpll = -1; lp_saved = lp_keep = 0; sc_on = 0; src_pipe = -1; full_w = 0; show_sel = 0;
+    want_port = -1; want_w = want_h = want_hz = 0; want_dvi = want_noaudio = 0; mon_port = -1; dark = 0; home.w = 0; big = 0;
+    screen.phys = 0xE0800000u; screen.w = 1366; screen.h = 768; screen.pitch = 5504; screen_moves = 0;
+    memset(gtt, 0, sizeof gtt);
+    nw = 0;
+}
+static const char *listing(void)
+{
+    static char b[2048]; struct vmd_mode v[32]; int n = moder_got->list(v, 32), k = 0;
+    b[0] = 0;
+    for (int i = 0; i < n; i++) k += sprintf(b + k, "%ux%u@%u%s%s ", v[i].w, v[i].h, v[i].hz, v[i].flags & 1 ? "*" : "", v[i].flags & 2 ? "+" : "");
+    return b;
+}
+static void timings(int t, const struct mode *m, const char *what)
+{
+    CHECK(R(TR(t, HTOTAL)) == ((m->hdisp - 1u) | (m->htot - 1u) << 16) && R(TR(t, VTOTAL)) == ((m->vdisp - 1u) | (m->vtot - 1u) << 16) &&
+          R(TR(t, HSYNC)) == ((m->hss - 1u) | (m->hse - 1u) << 16) && R(TR(t, VSYNC)) == ((m->vss - 1u) | (m->vse - 1u) << 16), "%s: timings on %c", what, 'A' + t);
+}
+static void test_res(void)
+{
+    char buf[2048];
+    /* the timings: as VESA's, their rate the one in the EDID's words */
+    for (int i = 0; i < NDMT; i++) CHECK(dmt[i].hss > dmt[i].hdisp && dmt[i].hse > dmt[i].hss && dmt[i].htot > dmt[i].hse &&
+                                         dmt[i].vss >= dmt[i].vdisp && dmt[i].vse > dmt[i].vss && dmt[i].vtot > dmt[i].vse, "dmt %d", i);
+    make_edid();
+    fake_edid[35] = 0x80 | 0x20 | 0x01; fake_edid[36] = 0x08 | 0x04;                 /* 720x400@70, 640x480, 800x600; 1024x768@60, 70 */
+    memset(fake_edid + 38, 1, 16); fake_edid[38] = 0x81; fake_edid[39] = 0x80;     /* 1280x1024@60 */
+    fake_edid[40] = 0xD1; fake_edid[41] = 0x00;                                    /* 1920x1200@60 (16:10) */
+    fix_sum(fake_edid);
+    monitor_pin = 5;
+
+    /* a laptop: panel 1366x768 on eDP, HDMI its mirror */
+    fresh(); make_chip();
+    W(DDI_FUNC_CTL_EDP, DDI_FUNC_ENABLE | (2u << 24)); W(IPS_CTL, IPS_ENABLE);
+    W(0x6F000, 1365u | 1525u << 16); W(0x6F00C, 767u | 789u << 16);
+    strcpy(buf, "on auto"); CHECK(ctl_fn(VMD_CTL_SET, buf, sizeof buf) == 0 && lit && lpipe == 0 && src_pipe == 1, "laptop lit");
+    printf("laptop: %s\n", listing());
+    CHECK(!strncmp(listing(), "1920x1080@60+ ", 14) && strstr(listing(), "1280x720@60 ") && strstr(listing(), "640x480@60") && strstr(listing(), "720x400@70") &&
+          strstr(listing(), "1024x768@70") && strstr(listing(), "1280x1024@60") && strstr(listing(), "1920x1080@50") && !strchr(listing(), '*'), "its modes");
+    nw = 0;
+    CHECK(moder_got->set(1920, 1080, 60) == 0, "1080p");
+    CHECK(screen.w == 1920 && screen.h == 1080 && screen.pitch == 7680 && screen.phys == (uintptr_t)big && big, "vmdos at 1080p: %ux%u", screen.w, screen.h);
+    {   uint32_t at = BIG_GTT >> 12, pages = big_len >> 12; int ok = pages >= 1920 * 1080 / 1024;
+        for (uint32_t i = 0; i < pages; i++) if (gtt[at + i] != (((uint32_t)(uintptr_t)big + i * 4096) | 1)) ok = 0;
+        CHECK(ok && !gtt[at - 1] && !gtt[at + pages], "the GTT: %u pages", pages);
+        CHECK(first_write_index(GFX_FLSH_CNTL) < first_write_index(DSPSURF(1)), "flushed before it is shown"); }
+    CHECK(R(DSPSURF(0)) == BIG_GTT && R(DSPSURF(1)) == BIG_GTT && R(DSPSTRIDE(0)) == 7680 && R(DSPSTRIDE(1)) == 7680, "both planes on it");
+    CHECK(R(TR(0, PIPESRC)) == (1919u << 16 | 1079u) && R(PF_CTL(0)) == 0, "HDMI pixel for pixel");
+    CHECK(R(TR(1, PIPESRC)) == (1919u << 16 | 1079u) && R(PF_CTL(1)) == (PF_ENABLE | PF_FILTER_MED_3x3 | 1u << 29) && R(PF_WIN_SZ(1)) == (1364u << 16 | 768u),
+          "the panel shrinks it: %08x %08x", R(PF_CTL(1)), R(PF_WIN_SZ(1)));
+    CHECK((R(PIPECONF_EDP) & PIPECONF_ENABLE) && (R(PIPECONF(0)) & PIPECONF_ENABLE) && !(R(WM_LP(1)) & WM_LP_EN), "both run, no LP watermarks");
+    timings(0, &known[0], "1080p");
+    CHECK(!strncmp(listing(), "1920x1080@60*+ ", 15), "it is the one now: %s", listing());
+    /* the card's scaling on the new size: Doom in 1440x1080 */
+    CHECK(scaler_got->show(0, 0, 960, 600, 240, 0, 1440, 1080) == 0 && sc_on && R(TR(0, PIPESRC)) == (959u << 16 | 599u) && R(PF_WIN_SZ(0)) == (1440u << 16 | 1080u) &&
+          R(PF_WIN_POS(0)) == 240u << 16, "scaled at 1080p: %08x", R(PF_WIN_SZ(0)));
+    scaler_got->show(0, 0, 1920, 1080, 0, 0, 1920, 1080);
+    /* 70 Hz at 1024x768: in the firmware's framebuffer's corner */
+    CHECK(moder_got->set(1024, 768, 70) == 0 && screen.phys == 0xE0800000u && screen.w == 1024 && screen.h == 768 && screen.pitch == 5504, "1024x768 in the old one");
+    CHECK(R(DSPSURF(0)) == 0x00800000 && R(DSPSTRIDE(0)) == 5504 && cur.clock == 75000 && cur.vtot == 806, "70 Hz: %u", cur.clock);
+    CHECK((R(WRPLL_CTL(0)) & WRPLL_ENABLE) && !(R(WRPLL_CTL(1)) & WRPLL_ENABLE), "one PLL");
+    CHECK(R(PF_WIN_SZ(1)) == (1024u << 16 | 768u) && R(PF_WIN_POS(1)) == 171u << 16, "the panel: centered %08x %08x", R(PF_WIN_SZ(1)), R(PF_WIN_POS(1)));
+    /* not one of its modes; and one that doesn't come up: back */
+    CHECK(moder_got->set(1600, 1200, 60) != 0 && screen.w == 1024, "refused");
+    pll_dead = 1; W(WRPLL_CTL(1), WRPLL_ENABLE);
+    CHECK(moder_got->set(1280, 720, 60) != 0 && screen.w == 1024 && screen.h == 768 && !busy, "back at 1024x768: %ux%u", screen.w, screen.h);
+    CHECK(R(TR(1, PIPESRC)) == (1023u << 16 | 767u) && (R(DSPCNTR(1)) & DSP_ENABLE), "the panel shows it");
+    pll_dead = 0; W(WRPLL_CTL(1), 0); W(WRPLL_CTL(0), 0);
+    CHECK(moder_got->set(1280, 720, 60) == 0 && cur.vic == 4 && screen.w == 1280, "then 720p");
+    screen_bad = 1; nw = 0;
+    CHECK(moder_got->set(1920, 1080, 60) != 0 && first_write_index(PIPECONF(0)) == 0xFFFFFFFF && first_write_index(PIPECONF_EDP) == 0xFFFFFFFF, "vmdos can't: nothing touched");
+    screen_bad = 0;
+    strcpy(buf, "off"); ctl_fn(VMD_CTL_SET, buf, sizeof buf);
+    CHECK(!lit && !(R(WM_LP(1)) & WM_LP_EN) && R(TR(1, PIPESRC)) == (1279u << 16 | 719u), "off: the panel stays at the size, no LP watermarks");
+    strcpy(buf, "res"); ctl_fn(VMD_CTL_SET, buf, sizeof buf); printf("%s\n", buf);
+    strcpy(buf, "RES 1024X768@60"); CHECK(ctl_fn(VMD_CTL_SET, buf, sizeof buf) == 0 && lit && cur.clock == 65000, "the command: %s", buf);
+
+    /* a desktop: the firmware lit the monitor at 1024x768 from pipe A */
+    for (int hd = 0; hd < 2; hd++) {
+        fresh(); make_chip();
+        W(DDI_FUNC_CTL_EDP, 0); W(PIPECONF_EDP, 0);
+        screen.w = 1024; screen.h = 768; screen.pitch = 4096;
+        W(TR(0, PIPESRC), 1023u << 16 | 767u); W(DSPSTRIDE(0), 4096);
+        W(0x60400, DDI_FUNC_ENABLE | (1u << 28) | (hd ? DDI_FUNC_MODE_HDMI : DDI_FUNC_MODE_DVI)); W(PIPECONF(0), PIPECONF_ENABLE);
+        W(0x60000, 1023u | 1343u << 16); W(0x60008, 1047u | 1183u << 16); W(0x6000C, 767u | 805u << 16); W(0x60014, 770u | 776u << 16);
+        unsigned r2, n2, pd; wrpll_calc(65000000, &r2, &n2, &pd);
+        W(WRPLL_CTL(1), WRPLL_ENABLE | WRPLL_REF_LCPLL | r2 | pd << 8 | n2 << 16);
+        W(DDI_BUF_CTL(1), DDI_BUF_ENABLE); W(PORT_CLK_SEL(1), PORT_CLK_SEL_WRPLL(1)); W(TRANS_CLK_SEL(0), TRANS_CLK_SEL_PORT(1));
+        strcpy(buf, "on auto"); ctl_fn(VMD_CTL_SET, buf, sizeof buf);
+        CHECK(lit == hd && adopted == hd && mon_port == 1 && src_pipe == 0, "desktop: lit %d adopted %d port %d", lit, adopted, mon_port);
+        printf("desktop: %s\n", listing());
+        CHECK(strstr(listing(), "1024x768@60*") && strstr(listing(), "1920x1080@60+") && strstr(listing(), "1920x1200@60"), "its modes, and now");
+        nw = 0;
+        CHECK(moder_got->set(1920, 1080, 60) == 0 && lit && !adopted && lpipe == 0 && src_pipe == 0 && screen.w == 1920, "1080p on the same pipe");
+        timings(0, &known[0], "desktop");
+        CHECK(R(DSPSURF(0)) == BIG_GTT && R(DSPSTRIDE(0)) == 7680 && R(DSPCNTR(0)) == (DSP_ENABLE | 6u << 26 | 1u << 14) && R(PF_CTL(0)) == 0, "its plane %08x", R(DSPCNTR(0)));
+        CHECK((R(0x60400) & (7u << 24)) == DDI_FUNC_MODE_HDMI && R(AUD_PIN_ELD_CP_VLD) == (AUDIO_OUTPUT_ENABLE(0) | AUDIO_ELD_VALID(0)), "HDMI mode, sound");
+        {   /* off in Linux's order before anything changes: plane, pipe, port, clock, PLL */
+            int pl = (int)first_write_index(DSPCNTR(0)), pi = (int)first_write_index(PIPECONF(0)), bu = (int)first_write_index(DDI_BUF_CTL(1)),
+                ck = (int)first_write_index(PORT_CLK_SEL(1)), pp = (int)first_write_index(WRPLL_CTL(1)), ht = (int)first_write_index(TR(0, HTOTAL)),
+                np = (int)first_write_index(WRPLL_CTL(0)); if (np > ht) np = (int)first_write_index(WRPLL_CTL(1));
+            CHECK(pl >= 0 && pl < pi && pi < bu && bu < ck && ck < pp && pp < ht && np < ht, "order %d %d %d %d %d %d %d", pl, pi, bu, ck, pp, np, ht); }
+        CHECK(moder_got->set(720, 400, 70) == 0 && screen.w == 720 && screen.phys == 0xE0800000u && cur.clock == 28320 && !(R(0x60400) & DDI_FUNC_PHSYNC) &&
+              (R(0x60400) & DDI_FUNC_PVSYNC), "the VGA's 70 Hz");
+        /* one that fails: the old mode again */
+        pll_dead = 1; W(PORT_CLK_SEL(3), PORT_CLK_SEL_WRPLL(1));
+        W(WRPLL_CTL(1), WRPLL_ENABLE);
+        CHECK(moder_got->set(1280, 720, 60) != 0 && screen.w == 720 && !busy, "no PLL: refused, vmdos back at 720x400: %u", screen.w);
+        pll_dead = 0; W(WRPLL_CTL(0), 0); W(WRPLL_CTL(1), 0); W(PORT_CLK_SEL(3), 0);
+        CHECK(moder_got->set(1280, 720, 60) == 0 && screen.w == 1280 && (R(DSPCNTR(0)) & DSP_ENABLE) && (R(PIPECONF(0)) & PIPECONF_ENABLE), "and it comes up when it can: %08x", R(DSPCNTR(0)));
+        monitor_pin = 9;
+        CHECK(moder_got->set(1920, 1080, 60) != 0 && screen.w != 1920 && !busy, "the monitor gone: not changed (%ux%u)", screen.w, screen.h);
+        monitor_pin = 5;
+        CHECK(moder_got->set(1920, 1080, 60) == 0 && screen.w == 1920, "there again: it works");
+        strcpy(buf, "off"); ctl_fn(VMD_CTL_SET, buf, sizeof buf);
+        CHECK(!lit && (R(PIPECONF(0)) & PIPECONF_ENABLE) && (R(DSPCNTR(0)) & DSP_ENABLE) && !R(AUD_PIN_ELD_CP_VLD), "off: only the sound, it's the only screen");
+        strcpy(buf, "on"); ctl_fn(VMD_CTL_SET, buf, sizeof buf);
+        CHECK(lit && adopted && cur.clock == 148500 && R(DSPSURF(0)) == BIG_GTT, "on: the sound back");
+        CHECK(scaler_got->show(0, 0, 960, 600, 240, 0, 1440, 1080) == 0 && sc_on, "scaling after it");
+        CHECK(moder_got->set(1280, 720, 60) == 0 && !sc_on && R(TR(0, PIPESRC)) == (1279u << 16 | 719u), "changed while scaled");
+    }
+    /* vmdos on another card's screen: none of our business */
+    screen.phys = 0xC0000000u;
+    CHECK(!*listing() && moder_got->set(1280, 720, 60) != 0, "another card's screen");
+}
 
 int main(void)
 {
@@ -489,6 +637,7 @@ int main(void)
     strcpy(buf, "on"); r = ctl_fn(VMD_CTL_SET, buf, sizeof buf);
     CHECK(r == 0 && lit && lpipe == 0 && src_pipe == 1, "on again: HDMI pipe %d, panel %d", lpipe, src_pipe);
 
+    test_res();
     printf(fails ? "%d FAILED\n" : "all passed\n", fails);
     return fails != 0;
 }

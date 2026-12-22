@@ -2,9 +2,9 @@
    Lake, Amber Lake and Comet Lake (HD Graphics 510-530, HD/UHD 6xx, Iris
    540-655: 8086:19xx, 59xx, 3Exx, 87Cx, 9Bxx). Not Apollo/Gemini Lake.
 
-   So far: what is lit, and the card's scaler. The HDMI port (sound on a lit
-   one, lighting a dark one, as hswhdmi does) is not here yet; "report"
-   gathers what that needs.
+   So far: what is lit, the card's scaler, and the modes of an HDMI port the
+   firmware lit. Sound on it, and lighting a dark one, as hswhdmi does, are
+   not here yet; "report" gathers what that needs.
 
      scaling    (vmd_kapi.video_scaler: scale=gpu, Ctrl+Shift+F8) Haswell has
                 a fitter per pipe, which wants the pipe stopped to change its
@@ -23,6 +23,17 @@
      watermarks the firmware's stay. They were set for the whole framebuffer's
                 width; stretching up only makes the plane read less
 
+     modes      (VMMOD sklhdmi modes) an HDMI or DVI port gets the mode of
+                the picture DOS asked for, or the nearest the monitor has,
+                and the scaler fits it into that (modes.h). The port stops
+                for it, as in Linux: pipe, transcoder, port, PLL; then all
+                of it again at the new clock (intel_ddi.c, intel_dpll_mgr.c
+                skl_ddi_calculate_wrpll). The monitor is black for a second
+                or two each time. Not on the panel, DisplayPort, two screens
+                at once, or a port the firmware runs above 340 MHz. If the
+                pipe doesn't start, the firmware's mode is put back and
+                it isn't tried again
+
    VMMOD LOAD sklhdmi       load it (it changes nothing by itself)
    VMMOD sklhdmi            what it found and did
    VMMOD sklhdmi regs       the registers of the pipes that are lit
@@ -31,11 +42,15 @@
                             again with these: the scaler's high quality mode
                             (hq, the default where it can be) or the plain one
                             (dyn); at most this stretch, in hundredths (800)
+   VMMOD sklhdmi modes      the monitor's own mode for each DOS mode (with
+                            scale=gpu or Ctrl+Shift+F8's GPU scaling)
+   VMMOD sklhdmi modes off  the firmware's mode for all of them
    VMMOD sklhdmi off        no GPU scaling (vmdos scales)
 
    The registers are Linux's (i915_reg.h); not yet tried on a real one.
    Every step goes to the kernel log (DMESG). */
 #include "../vmdlib.h"
+#include "../modes.h"
 
 typedef uint8_t u8;
 typedef uint16_t u16;
@@ -104,17 +119,57 @@ typedef uint64_t u64;
 #define DPFC_CONTROL            0x43208             /* framebuffer compression */
 #define  DPFC_EN                (1u << 31)
 
-/* only reported */
-#define CDCLK_CTL               0x46000
+/* the PLLs and the ports (A..E = 0..4) */
 #define LCPLL1_CTL              0x46010
 #define LCPLL2_CTL              0x46014
-#define DFSM                    0x51000
+static const u32 pll_ctl[4] = { LCPLL1_CTL, LCPLL2_CTL, 0x46040, 0x46060 };    /* DPLL 0 (the display's clock too) .. 3 */
+#define  PLL_ENABLE             (1u << 31)
 #define DPLL_CTRL1              0x6C058
+#define  CTRL1_HDMI(n)          (1u << ((n) * 6 + 5))
 #define DPLL_CTRL2              0x6C05C
+#define  CTRL2_CLK_OFF(port)    (1u << ((port) + 15))
+#define  CTRL2_PLL_OF(v, port)  (((v) >> ((port) * 3 + 1)) & 3)
 #define DPLL_STATUS             0x6C060
-#define DPLL_CFGCR1(n)          (0x6C040u + 8u * (n))
+#define  DPLL_LOCK(n)           (1u << ((n) * 8))
+#define DPLL_CFGCR1(n)          (0x6C040u + 8u * (n))   /* n: 0 is DPLL 1 */
 #define DPLL_CFGCR2(n)          (0x6C044u + 8u * (n))
+#define  CFGCR1_ENABLE          (1u << 31)
 #define DDI_BUF_CTL(port)       (0x64000u + 0x100u * (port))
+#define  DDI_BUF_ENABLE         (1u << 31)
+#define  DDI_BUF_IDLE           (1u << 7)
+#define TRANS_CLK_SEL(p)        (0x46140u + 4u * (p))
+#define HTOTAL(p)               PIPE(p, 0x60000)        /* then HBLANK, HSYNC, VTOTAL, VBLANK, VSYNC */
+#define PIPE_WM_LINETIME(p)     (0x45270u + 4u * (p))   /* 1/8 us */
+#define CHICKEN_TRANS(port)     (0x420C0u + 4u * ((port) - 1))  /* the port's, whatever its name (WA 1143) */
+#define  TRAINING_OVERRIDE      (3u << 18)
+#define  DDI_FUNC_PVSYNC        (1u << 17)
+#define  DDI_FUNC_PHSYNC        (1u << 16)
+#define  DDI_FUNC_BPC           (7u << 20)              /* 0: 8 bits a color */
+#define  DDI_FUNC_HDMI2         (0xD1u)                 /* scrambling, the 1/40 clock */
+#define DIP_CTL(p)              PIPE(p, 0x60200)
+#define  DIP_AVI                (1u << 12)
+#define DIP_AVI_DATA(p, i)      (PIPE(p, 0x60220) + 4u * (i))
+
+/* GMBUS (DDC), in the PCH */
+#define GMBUS0                  0xC5100
+#define GMBUS1                  0xC5104
+#define  GMBUS_SW_CLR_INT       (1u << 31)
+#define  GMBUS_SW_RDY           (1u << 30)
+#define  GMBUS_CYCLE_WAIT       (1u << 25)
+#define  GMBUS_CYCLE_INDEX      (2u << 25)
+#define  GMBUS_CYCLE_STOP       (4u << 25)
+#define GMBUS2                  0xC5108
+#define  GMBUS_HW_WAIT_PHASE    (1u << 14)
+#define  GMBUS_HW_RDY           (1u << 11)
+#define  GMBUS_SATOER           (1u << 10)
+#define  GMBUS_ACTIVE           (1u << 9)
+#define GMBUS3                  0xC510C
+#define GMBUS4                  0xC5110
+#define GMBUS5                  0xC5120
+
+/* only reported */
+#define CDCLK_CTL               0x46000
+#define DFSM                    0x51000
 #define SFUSE_STRAP             0xC2014
 #define AUD_PIN_ELD_CP_VLD      0x650C0
 
@@ -136,6 +191,18 @@ static struct scaled {
     int imr;                                        /* underruns were masked: unmasked by us */
 } sc[3];
 static u32 underruns[3];
+
+/* the port's own mode changed (VMMOD sklhdmi modes) */
+static volatile int want_modes, ask_anew;           /* ask_anew: the monitor's list again, and what failed */
+static int modes_failed;
+static int mp = -1;                                 /* the pipe it's done on, once its monitor is known */
+static int mcur = -1;                               /* the mode it is in: -1 the firmware's */
+static struct vmode modes[VM_MAX];
+static int nmodes;
+static struct {                                     /* the firmware's */
+    int port, pll;
+    u32 clock, func, clksel, cfg1, cfg2, t[6], src, linetime, dipctl, avi[8];
+} nat;
 
 static char logbuf[1200];
 static unsigned loglen;
@@ -311,6 +378,7 @@ static void scale_pipe(int p, const u32 *a)
         underruns[p] = 0;
         watch_underruns(p);
     }
+    int plain = a[2] == a[6] && a[3] == a[7] && !a[4] && !a[5] && a[6] == src_w(p) && a[7] == src_h(p);   /* a mode of the picture's size */
     /* Linux: high quality takes both of the pipe's scalers, and only scaler
        0 does it; pipe C has one */
     u32 mode = p != 2 && s->fw < 0 && !want_dyn ? PS_MODE_HQ : PS_MODE_DYN;
@@ -321,17 +389,19 @@ static void scale_pipe(int p, const u32 *a)
     }
     wr(PLANE_OFFSET(p), s->o_off + (a[1] << 16 | a[0]));
     wr(PLANE_SIZE(p), (a[3] - 1) << 16 | (a[2] - 1));
-    wr(PS_CTRL(p, id), PS_SCALER_EN | PS_PLANE_SEL_1 | mode);
+    wr(PS_CTRL(p, id), plain ? 0 : PS_SCALER_EN | PS_PLANE_SEL_1 | mode);
     wr(PS_PWR_GATE(p, id), 0);
     wr(PS_VPHASE(p, id), PS_PHASE_RGB);
     wr(PS_HPHASE(p, id), PS_PHASE_RGB);
-    wr(PS_WIN_POS(p, id), a[4] << 16 | a[5]);
-    wr(PS_WIN_SZ(p, id), a[6] << 16 | a[7]);
+    wr(PS_WIN_POS(p, id), plain ? 0 : a[4] << 16 | a[5]);
+    wr(PS_WIN_SZ(p, id), plain ? 0 : a[6] << 16 | a[7]);
     wr(PLANE_POS(p), 0);                                            /* the scaler's window places it */
+    wr(PLANE_CTL(p), rd(PLANE_CTL(p)) | PLANE_ENABLE);              /* (off after a mode change) */
     wrp(PLANE_SURF(p), rd(PLANE_SURF(p)));
     s->on = 1;
     int e = next_frame(p);
-    say("GPU scaling: pipe %c %ux%u -> %ux%u at %u,%u, scaler %d%s%s", 'A' + p, a[2], a[3], a[6], a[7], a[4], a[5],
+    if (plain) say("pipe %c: %ux%u as it is, no scaler%s", 'A' + p, a[2], a[3], e ? "; no new frame: is the pipe running?" : "");
+    else say("GPU scaling: pipe %c %ux%u -> %ux%u at %u,%u, scaler %d%s%s", 'A' + p, a[2], a[3], a[6], a[7], a[4], a[5],
         id + 1, mode == PS_MODE_HQ ? " (HQ)" : "", e ? "; no new frame: is the pipe running?" : "");
 }
 
@@ -364,9 +434,261 @@ static void unscale_pipe(int p)
 }
 static void unscale(void) { for (int p = 0; p < 3; p++) unscale_pipe(p); }
 
+/* --------------------------------------------------- the port's own mode */
+static int wait_bits(u32 reg, u32 m, u32 v, u32 us)
+{
+    for (u32 t = 0; t < us; t += 10) {
+        if ((rd(reg) & m) == v) return 0;
+        udelay(10);
+    }
+    return (rd(reg) & m) == v ? 0 : -1;
+}
+
+/* Linux: do_gmbus_xfer with an index transfer, as hswhdmi's */
+static int gmbus_wait(u32 bit)
+{
+    for (int i = 0; i < 5000; i++) {                                /* 50 ms */
+        u32 s = rd(GMBUS2);
+        if (s & GMBUS_SATOER) return -2;                            /* NAK */
+        if (s & bit) return 0;
+        udelay(10);
+    }
+    return -1;
+}
+static int ddc_read(u32 pin, u32 off, u8 *buf, u32 len)
+{
+    for (int attempt = 0; attempt < 2; attempt++) {
+        wr(GMBUS4, 0);
+        wr(GMBUS5, 0);
+        wr(GMBUS0, pin);                                            /* 100 kHz */
+        wr(GMBUS1, GMBUS_CYCLE_INDEX | GMBUS_CYCLE_WAIT | len << 16 | off << 8 | 0x50u << 1 | 1 | GMBUS_SW_RDY);
+        u32 n = 0;
+        int err = 0;
+        while (n < len) {
+            if ((err = gmbus_wait(GMBUS_HW_RDY))) break;
+            u32 v = rd(GMBUS3);
+            for (int k = 0; k < 4 && n < len; k++, v >>= 8) buf[n++] = (u8)v;
+        }
+        if (!err) err = gmbus_wait(GMBUS_HW_WAIT_PHASE);
+        if (!err) wr(GMBUS1, GMBUS_CYCLE_STOP | GMBUS_SW_RDY);
+        wait_bits(GMBUS2, GMBUS_ACTIVE, 0, 10000);
+        if (err) { wr(GMBUS1, GMBUS_SW_CLR_INT); wr(GMBUS1, 0); }
+        wr(GMBUS0, 0);
+        if (!err) return 0;
+        if (err == -1) break;                                       /* a timeout won't get better */
+    }
+    return -1;
+}
+static int read_edid(u32 pin, u8 *e)                                /* its blocks (2 at most), 0: none answers */
+{
+    memset(e, 0, 256);
+    for (int b = 0; b < 2; b++) {
+        u8 s = 0;
+        if (ddc_read(pin, 128u * (u32)b, e + 128 * b, 128)) return b;
+        for (int i = 0; i < 128; i++) s += e[128 * b + i];
+        if (s || (!b && memcmp(e, "\x00\xFF\xFF\xFF\xFF\xFF\xFF\x00", 8))) return b;
+        if (!e[126]) return 1;
+    }
+    return 2;
+}
+/* Port B..D's monitor. The DDC pins are wired in one order with the 100
+   and 200 series' chips, in another with the 300 and 400 series' (Linux:
+   g4x_, cnp_port_to_ddc_pin); a board may do as it likes (the VBT says):
+   then whichever pin has the one monitor there is */
+static int port_edid(int port, u8 *e)
+{
+    static const struct vmd_pci isa = { 0, 0x1F, 0 };
+    static const u8 pins[2][4] = { { 0, 5, 4, 6 }, { 0, 1, 2, 4 } };
+    u32 id = K->pci_read(&isa, 0) >> 16 & 0xFF80;
+    int cnp = id == 0xA300 || id == 0x9D80 || id == 0x0280 || id == 0x0680 || id == 0xA380, n = read_edid(pins[cnp][port], e);
+    if (n) return n;
+    u32 found = 0;
+    for (u32 pin = 1; pin <= 6; pin++) if (pin != pins[cnp][port] && read_edid(pin, e)) { if (found) return 0; found = pin; }
+    return found ? read_edid(found, e) : 0;
+}
+
+/* Linux: skl_ddi_calculate_wrpll: cfgcr1 and cfgcr2 for a TMDS clock */
+static int pll_calc(u32 khz, u32 *cfg1, u32 *cfg2)
+{
+    static const u8 divs[] = { 4, 6, 8, 10, 12, 14, 16, 18, 20, 24, 28, 30, 32, 36, 40, 42, 44, 48, 52, 54, 56, 60, 64, 66, 68,
+                               70, 72, 76, 78, 80, 84, 88, 90, 92, 96, 98 };
+    static const struct { u32 mhz, code; } central[3] = { { 8400, 3 }, { 9000, 1 }, { 9600, 0 } };
+    u64 afe = (u64)khz * 5000, best = ~0ull, dco = 0;
+    u32 p = 0, code = 0;
+    for (int c = 0; c < 3; c++)
+        for (unsigned i = 0; i < sizeof divs; i++) {
+            u64 f = divs[i] * afe, m = central[c].mhz * 1000000ull, dev = 10000 * (f > m ? f - m : m - f) / m;
+            if (dev >= (f >= m ? 100 : 600) || dev >= best) continue;       /* +1%, -6% of the middle */
+            best = dev; dco = f; p = divs[i]; code = central[c].code;
+        }
+    if (!p) return -1;                                              /* (Linux's odd dividers fill gaps at 194-197, 242-263 and past 323 MHz) */
+    u32 half = p / 2, p0, p1, p2;
+    if (half == 1 || half == 2 || half == 3 || half == 5) { p0 = 2; p1 = 1; p2 = half; }
+    else if (half % 2 == 0) { p0 = 2; p1 = half / 2; p2 = 2; }
+    else if (half % 3 == 0) { p0 = 3; p1 = half / 3; p2 = 2; }
+    else { p0 = 7; p1 = half / 7; p2 = 2; }
+    u32 pdiv = p0 == 2 ? 1 : p0 == 3 ? 2 : 4, kdiv = p2 == 5 ? 0 : p2 == 2 ? 1 : p2 == 3 ? 2 : 3;
+    u32 whole = (u32)(dco / 24000000), frac = (u32)((dco / 24 - whole * 1000000ull) * 0x8000 / 1000000);
+    *cfg1 = CFGCR1_ENABLE | frac << 9 | whole;
+    *cfg2 = p1 << 8 | (p1 != 1 ? 1u << 7 : 0) | kdiv << 5 | pdiv << 2 | code;
+    return 0;
+}
+static u32 pll_khz(u32 cfg1, u32 cfg2)                              /* Linux: skl_calc_wrpll_link */
+{
+    static const u8 pd[8] = { 1, 2, 3, 0, 7, 0, 0, 0 }, kd[4] = { 5, 2, 3, 1 };
+    u32 p = pd[cfg2 >> 2 & 7] * kd[cfg2 >> 5 & 3] * (cfg2 & 1u << 7 ? cfg2 >> 8 & 0xFF : 1);
+    return p ? ((cfg1 & 0x1FF) * 24000 + (cfg1 >> 9 & 0x7FFF) * 24000 / 0x8000) / (p * 5) : 0;
+}
+
+/* Can pipe p's port change its mode? The firmware's is noted, and the
+   monitor's modes. 0: no, why() said */
+static int modes_ready(int p)
+{
+    static u8 e[256];
+    if (mp == p) return 1;
+    u32 f = rd(DDI_FUNC_CTL(p)), c2 = rd(DPLL_CTRL2);
+    int port = (int)DDI_FUNC_PORT(f), pll = (int)CTRL2_PLL_OF(c2, port);
+    const char *no = 0;
+    if (on_edp(p) || DDI_FUNC_MODE(f) > 1 || port < 1 || port > 3) no = "only HDMI ports change modes";
+    else if (f & DDI_FUNC_HDMI2) no = "the port is past 340 MHz";
+    else if (f & DDI_FUNC_BPC) no = "the port has deep color on";
+    else if ((rd(HTOTAL(p)) & 0x1FFF) + 1 != src_w(p) || (rd(VTOTAL(p)) & 0xFFF) + 1 != src_h(p)) no = "the firmware scales already";
+    else if (!pll || !(rd(pll_ctl[pll]) & PLL_ENABLE) || !(rd(DPLL_CTRL1) & CTRL1_HDMI(pll))) no = "the port's PLL isn't its own";
+    for (int q = 0; q < 5 && !no; q++)
+        if (q != port && !(c2 & CTRL2_CLK_OFF(q)) && (rd(DDI_BUF_CTL(q)) & DDI_BUF_ENABLE) && (int)CTRL2_PLL_OF(c2, q) == pll)
+            no = "two ports share a PLL";
+    if (!no) {
+        nat.port = port; nat.pll = pll; nat.func = f;
+        nat.cfg1 = rd(DPLL_CFGCR1(pll - 1)); nat.cfg2 = rd(DPLL_CFGCR2(pll - 1));
+        nat.clock = pll_khz(nat.cfg1, nat.cfg2);
+        if (nat.clock < 25000 || nat.clock > 340000) no = "the port's clock can't be read";
+    }
+    int n = no ? 0 : port_edid(port, e);
+    if (!no && !n) no = "no EDID from the monitor";
+    if (no) {
+        say("modes: pipe %c (DDI_FUNC %08x, CTRL1 %08x, CTRL2 %08x): %s", 'A' + p, f, rd(DPLL_CTRL1), c2, no);
+        modes_failed = 1;                                           /* (VMMOD sklhdmi modes asks again) */
+        return 0;
+    }
+    nat.clksel = rd(TRANS_CLK_SEL(p)); nat.src = rd(PIPESRC(p)); nat.linetime = rd(PIPE_WM_LINETIME(p)); nat.dipctl = rd(DIP_CTL(p));
+    for (u32 i = 0; i < 6; i++) nat.t[i] = rd(HTOTAL(p) + 4 * i);
+    for (u32 i = 0; i < 8; i++) nat.avi[i] = rd(DIP_AVI_DATA(p, i));
+    int all = vm_from_edid(e, n, modes);
+    nmodes = 0;
+    for (int i = 0; i < all; i++) { u32 a, b; if (!pll_calc(modes[i].clock, &a, &b)) modes[nmodes++] = modes[i]; }
+    mp = p; mcur = -1;
+    say("modes: port %c, DPLL %d, %u kHz; the monitor lists %d it knows", 'A' + port, pll, nat.clock, nmodes);
+    for (int i = 0; i < nmodes; i++)
+        printf("sklhdmi: mode %ux%u@%u, %u kHz%s\n", modes[i].hdisp, modes[i].vdisp, vm_hz(&modes[i]), modes[i].clock, modes[i].clock > nat.clock ? " (too fast)" : "");
+    return 1;
+}
+
+/* Port and pipe off, then on in modes[i] (-1: as the firmware had it). The
+   plane is left off: scale_pipe or plane_on follows. Linux:
+   haswell_crtc_disable, haswell_crtc_enable. 0: frames come */
+static int port_mode(int p, int i)
+{
+    const struct vmode *m = i < 0 ? 0 : &modes[i];
+    int port = nat.port, pll = nat.pll, bad = 0;
+    u32 cfg1 = nat.cfg1, cfg2 = nat.cfg2, func = nat.func, src = nat.src, lt = nat.linetime, t[6], avi[8];
+    memcpy(t, nat.t, sizeof t);
+    memcpy(avi, nat.avi, sizeof avi);
+    if (m) {
+        if (pll_calc(m->clock, &cfg1, &cfg2)) return -1;            /* nothing touched yet */
+        t[0] = t[1] = (m->htot - 1u) << 16 | (m->hdisp - 1u);
+        t[2] = (m->hse - 1u) << 16 | (m->hss - 1u);
+        t[3] = t[4] = (m->vtot - 1u) << 16 | (m->vdisp - 1u);
+        t[5] = (m->vse - 1u) << 16 | (m->vss - 1u);
+        src = (m->hdisp - 1u) << 16 | (m->vdisp - 1u);
+        func = (func & ~(DDI_FUNC_PVSYNC | DDI_FUNC_PHSYNC)) | (m->pvsync ? DDI_FUNC_PVSYNC : 0) | (m->phsync ? DDI_FUNC_PHSYNC : 0);
+        lt = (m->htot * 8000u + m->clock - 1) / m->clock;
+        u8 *b = (u8 *)avi, *pb = b + 4, s = 0;                      /* b[3]: the hole; pb[0]: the checksum */
+        u32 ax = m->ax ? m->ax : m->hdisp, ay = m->ax ? m->ay : m->vdisp;
+        pb[2] = (u8)((pb[2] & 0xC0) | (ax * 9 == ay * 16 ? 2 : ax * 3 == ay * 4 ? 1 : 0) << 4 | 8);
+        pb[4] = m->vic;
+        pb[0] = 0;
+        for (int k = 0; k < 32; k++) if (k != 3) s += b[k];
+        pb[0] = (u8)(0x100 - s);
+    }
+    /* off */
+    wr(PLANE_CTL(p), rd(PLANE_CTL(p)) & ~PLANE_ENABLE);
+    wrp(PLANE_SURF(p), rd(PLANE_SURF(p)));
+    next_frame(p);
+    unscale_pipe(p);
+    wrp(PIPECONF(p), rd(PIPECONF(p)) & ~PIPECONF_ENABLE);
+    if (wait_bits(PIPECONF(p), PIPECONF_ACTIVE, 0, 100000)) { say("pipe %c won't stop (%08x)", 'A' + p, rd(PIPECONF(p))); bad = 1; }
+    wrp(DDI_FUNC_CTL(p), rd(DDI_FUNC_CTL(p)) & ~(DDI_FUNC_ENABLE | 7u << 28));
+    if (nat.dipctl & DIP_AVI) wrp(DIP_CTL(p), rd(DIP_CTL(p)) & ~DIP_AVI);
+    wrp(TRANS_CLK_SEL(p), 0);
+    wrp(DDI_BUF_CTL(port), rd(DDI_BUF_CTL(port)) & ~DDI_BUF_ENABLE);
+    if (wait_bits(DDI_BUF_CTL(port), DDI_BUF_IDLE, DDI_BUF_IDLE, 1000)) say("port %c doesn't go idle", 'A' + port);
+    wrp(DPLL_CTRL2, rd(DPLL_CTRL2) | CTRL2_CLK_OFF(port));
+    wrp(pll_ctl[pll], rd(pll_ctl[pll]) & ~PLL_ENABLE);
+    /* on */
+    wrp(DPLL_CFGCR1(pll - 1), cfg1);
+    wrp(DPLL_CFGCR2(pll - 1), cfg2);
+    wrp(pll_ctl[pll], rd(pll_ctl[pll]) | PLL_ENABLE);
+    if (wait_bits(DPLL_STATUS, DPLL_LOCK(pll), DPLL_LOCK(pll), 5000)) {    /* no pipe on a clock that isn't there */
+        say("DPLL %d doesn't lock (%08x %08x)", pll, cfg1, cfg2);
+        mcur = i;
+        return -1;
+    }
+    wrp(DPLL_CTRL2, rd(DPLL_CTRL2) & ~CTRL2_CLK_OFF(port));         /* (which PLL: as it was) */
+    wrp(TRANS_CLK_SEL(p), nat.clksel);
+    if (nat.dipctl & DIP_AVI) {
+        for (u32 k = 0; k < 8; k++) wr(DIP_AVI_DATA(p, k), avi[k]);
+        wrp(DIP_CTL(p), nat.dipctl);
+    }
+    for (u32 k = 0; k < 6; k++) wr(HTOTAL(p) + 4 * k, t[k]);
+    wr(PIPESRC(p), src);
+    wr(PIPE_WM_LINETIME(p), lt);
+    wrp(DDI_FUNC_CTL(p), func);
+    wrp(PIPECONF(p), rd(PIPECONF(p)) | PIPECONF_ENABLE);
+    wrp(CHICKEN_TRANS(port), rd(CHICKEN_TRANS(port)) | TRAINING_OVERRIDE);
+    udelay(1);
+    wrp(CHICKEN_TRANS(port), rd(CHICKEN_TRANS(port)) & ~TRAINING_OVERRIDE);
+    wrp(DDI_BUF_CTL(port), rd(DDI_BUF_CTL(port)) | DDI_BUF_ENABLE);
+    if (wait_bits(PIPECONF(p), PIPECONF_ACTIVE, PIPECONF_ACTIVE, 100000) || next_frame(p) || next_frame(p)) {
+        say("pipe %c doesn't run (%08x)", 'A' + p, rd(PIPECONF(p)));
+        bad = 1;
+    }
+    mcur = i;
+    if (m) say("port %c: %ux%u@%u, %u kHz%s", 'A' + port, m->hdisp, m->vdisp, vm_hz(m), m->clock, bad ? ": FAILED" : "");
+    else say("port %c: the firmware's mode again%s", 'A' + port, bad ? ": FAILED" : "");
+    return bad ? -1 : 0;
+}
+static void plane_on(int p)
+{
+    wr(PLANE_CTL(p), rd(PLANE_CTL(p)) | PLANE_ENABLE);
+    wrp(PLANE_SURF(p), rd(PLANE_SURF(p)));
+}
+static void mode_back(void)                                         /* the firmware's mode, and all of the framebuffer on it */
+{
+    if (mcur < 0) return;
+    if (port_mode(mp, -1)) modes_failed = 1;
+    plane_on(mp);
+}
+/* The picture (a: as scale_pipe's) in a mode for it. 0: shown; 1: not
+   done, the firmware's mode is on */
+static int mode_show(int p, const struct vmd_screen *s, const u32 *a)
+{
+    if (!modes_ready(p)) return 1;
+    u32 b[8] = { a[0], a[1], a[2], a[3] };
+    int i = vm_pick(modes, nmodes, nat.clock, a[2], a[3], s->w, s->h, a[6], a[7], b + 4);
+    if (i < 0) { mode_back(); return 1; }
+    if (i != mcur && port_mode(p, i)) {
+        why("the monitor's mode didn't start");
+        modes_failed = 1;
+        mode_back();
+        return 1;
+    }
+    scale_pipe(p, b);
+    return 0;
+}
+
 static int scaler_show(u32 sx, u32 sy, u32 sw, u32 sh, u32 dx, u32 dy, u32 dw, u32 dh)
 {
-    if (sx == dx && sy == dy && sw == dw && sh == dh) { unscale(); return 0; }   /* back to normal */
+    if (sx == dx && sy == dy && sw == dw && sh == dh) { mode_back(); unscale(); return 0; }   /* back to normal */
     struct vmd_screen s;
     if (K->video_screen(&s, 0)) return -1;
     int on[3], n = 0;
@@ -376,9 +698,15 @@ static int scaler_show(u32 sx, u32 sy, u32 sw, u32 sh, u32 dx, u32 dy, u32 dw, u
     /* stretching up, inside the screen; Linux's limits: SKL_MIN/MAX_SRC/DST */
     if (s.bpp != 32 || sw < 8 || sh < 8 || dw < sw || dh < sh || sx + sw > s.w || sy + sh > s.h ||
         dx + dw > s.w || dy + dh > s.h || dw > 4096 || dh > 4096) { why("past the scaler's sizes"); return -1; }
+    u32 a[8] = { sx, sy, sw, sh, dx, dy, dw, dh };
+    if (ask_anew && mcur < 0) { ask_anew = modes_failed = 0; mp = -1; }
+    if (want_modes && !modes_failed && n == 1) {
+        int p = on[0] ? 0 : on[1] ? 1 : 2;
+        if (mcur < 0 && can_scale(p, &s)) return -1;
+        if (sc[p].fw < 0 && !mode_show(p, &s, a)) return 0;
+    }
     if (dw * 100 > sw * max_scale || dh * 100 > sh * max_scale) { why("past maxscale"); return -1; }
     for (int p = 0; p < 3; p++) if (on[p] && can_scale(p, &s)) return -1;       /* all or none */
-    u32 a[8] = { sx, sy, sw, sh, dx, dy, dw, dh };
     for (int p = 0; p < 3; p++) if (on[p]) scale_pipe(p, a);
     return 0;
 }
@@ -470,6 +798,7 @@ static int control(int op, void *vbuf, unsigned len)
     if (op == VMD_CTL_STATUS) {
         ADD("sklhdmi: Intel %04x (%s), GPU scaling %s\r\n", gpu_dev, chip_name(gpu_dev),
             disabled ? "off" : sc[0].on || sc[1].on || sc[2].on ? "in use" : "ready (Ctrl+Shift+F8)");
+        if (want_modes) ADD("modes: %s\r\n", modes_failed ? "given up, see below (VMMOD sklhdmi modes tries again)" : mcur >= 0 ? "the monitor is in one of its own" : "on");
         for (int p = 0; p < 3; p++) if (pipe_lit(p)) {
             count_underruns(p);
             char line[120];
@@ -483,7 +812,7 @@ static int control(int op, void *vbuf, unsigned len)
         buf[n < len ? n : len - 1] = 0;
         return 0;
     }
-    if (op == VMD_CTL_SCAN) { ADD("sklhdmi: nothing to scan (VMMOD sklhdmi on | off | regs | report)"); return 0; }
+    if (op == VMD_CTL_SCAN) { ADD("sklhdmi: nothing to scan (VMMOD sklhdmi on | off | modes | regs | report)"); return 0; }
     /* VMD_CTL_SET: "on [args]", "off", "regs", "report", or just settings (then on) */
     char cmd[128];
     strncpy(cmd, buf, sizeof cmd - 1);
@@ -497,6 +826,13 @@ static int control(int op, void *vbuf, unsigned len)
     if (!strncmp(cmd, "regs", 4)) {
         ADD("PWR_WELL %08x eDP FUNC %08x PSR %08x FBC %08x\r\n", rd(PWR_WELL_CTL2), rd(DDI_FUNC_CTL_EDP), rd(EDP_PSR_CTL), rd(DPFC_CONTROL));
         for (int p = 0; p < 3; p++) if (pipe_lit(p) && n < len) n += (unsigned)pipe_regs(buf + n, len - n, p, "\r\n");
+        return 0;
+    }
+    if (!strncmp(cmd, "modes", 5)) {
+        want_modes = !strstr(cmd, "off");
+        ask_anew = 1;
+        offer();                                                    /* (the firmware's mode first) */
+        ADD(want_modes ? "sklhdmi: the monitor's own modes, with GPU scaling (Ctrl+Shift+F8 or scale=gpu)" : "sklhdmi: the firmware's mode for everything");
         return 0;
     }
     if (!strncmp(cmd, "off", 3)) disabled = 1;
@@ -545,4 +881,4 @@ static int skl_init(const struct vmd_kapi *k)
     return 0;
 }
 
-const struct vmd_module vmd_module = { VMD_MAGIC, VMD_ABI, "sklhdmi", "Intel Gen9 (Skylake to Comet Lake) GPU scaling", 0, skl_init };
+const struct vmd_module vmd_module = { VMD_MAGIC, VMD_ABI, "sklhdmi", "Intel Gen9 (Skylake to Comet Lake) GPU scaling, HDMI modes", 0, skl_init };

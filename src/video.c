@@ -1004,12 +1004,13 @@ int vkbd_mods(void);
    The desktop has ended (programs get all its memory): what's around the
    window is the screen as it left it, kept here. The screen is drawn in the
    box layout() picks, as always, so programs know nothing of it; a mode too
-   big for a window takes the whole screen until it's left. Alt+Enter
+   big for a window is shrunk, or below half its size has the whole screen. Alt+Enter
    (or Ctrl+Shift+Enter) switches between the window and the whole screen. */
 static u8 *win_pic;                             /* the desktop's screen, in the framebuffer's format */
 static u32 win_len, win_row, win_rows;
 static int win_state;                           /* 0 none, 1 taking the picture, 2 waiting for a mode set, 3 on */
 static int win_full;                            /* Alt+Enter: the whole screen for now */
+static int win_quiet;                           /* started like that (a game): Alt+Enter is the program's until Ctrl+Shift+Enter */
 static volatile int win_key_req;
 static u32 win_side;                            /* the frame at the sides: none on a screen just as wide (640x480) */
 static char win_title[61];
@@ -1032,6 +1033,7 @@ static u16 win_text[80 * 50];
 static int win_tc, win_tr, win_tcur;            /* its size, the cursor */
 static int win_back;                            /* a prompt is being brought back: its text, once it waits for a key */
 static volatile int win_free;                   /* graphics: the mouse is the arrow's, not the program's */
+static int win_try;                             /* the window has just been asked for */
 static int win_moving;                          /* layout() for that alone */
 static void win_drop(void)
 {
@@ -1041,10 +1043,16 @@ static void win_drop(void)
     if (win_pic) phys_release(win_pic, win_len);
     win_pic = 0;
     if (win_state) last_layout_mode = -1;
-    win_state = win_full = win_key_req = 0;
+    win_state = win_full = win_quiet = win_key_req = 0;
 }
 void video_window_off(void) { rlock_take(&video_lock); win_drop(); rlock_drop(&video_lock); }
-int video_window_key(void) { if (win_state != 3) return 0; win_key_req = 1; return 1; }   /* 1: taken */
+int video_window_key(int hot)                   /* hot: Ctrl+Shift+Enter, else Alt+Enter. 1: taken */
+{
+    if (win_state != 3 || (win_full && win_quiet && !hot)) return 0;
+    win_quiet = 0;
+    win_key_req = 1;
+    return 1;
+}
 
 /* The box (g_*) for a w x h picture in a window: whole multiples of what a
    VGA card puts out, leaving some of the desktop if it can. 0: too big. */
@@ -1054,14 +1062,13 @@ static int win_box(u32 w, u32 h)
     win_side = ow + 8 * u <= fb_w ? 4 * u : 0;
     u32 ew = 2 * win_side, eh = 28 * u;         /* the frame: 4 around, 20 of title */
     if (ow > 4096 || oh > 4096) return 0;
-    if (win_z) {                                /* the user's size, or what fits */
-        u32 zx = (fb_w - ew) * 256 / ow, zy = (fb_h - eh) * 256 / oh, z = win_z;
+    if (win_z || ow + ew > fb_w || oh + eh > fb_h) {             /* the user's size, or what fits */
+        u32 zx = (fb_w - ew) * 256 / ow, zy = (fb_h - eh) * 256 / oh, z = win_z ? win_z : 256;
         if (z > zx) z = zx;
         if (z > zy) z = zy;
         if (z < 128) return 0;
         g_w = (ow * z / 256) & ~1u; g_h = (oh * z / 256) & ~1u;
     } else {
-        if (ow + ew > fb_w || oh + eh > fb_h) return 0;
         while (ow * (k + 1) + ew <= fb_w * 9 / 10 && oh * (k + 1) + eh <= fb_h * 9 / 10 && ow * (k + 1) <= 4096) k++;
         g_w = ow * k; g_h = oh * k;
     }
@@ -1327,8 +1334,8 @@ static void layout(void)
        with the log overlay (it covers the whole screen). */
     int was_gpu = gpu_now;
     gpu_now = 0;
-    if (gpu_opt > 0) video_scaler_why(logov_on ? "not under the log" : win_state ? "not with a window" : w == fb_w && h == fb_h ? "this mode is the screen's size" : "");
-    if (gpu_opt > 0 && gpu_scaler && !win_state && !unscaled && !logov_on && !(w == fb_w && h == fb_h)) {
+    if (gpu_opt > 0) video_scaler_why(logov_on ? "not under the log" : win_state && !win_full ? "not with a window" : w == fb_w && h == fb_h ? "this mode is the screen's size" : "");
+    if (gpu_opt > 0 && gpu_scaler && (!win_state || win_full) && !unscaled && !logov_on && !(w == fb_w && h == fb_h)) {
         /* The VGA's size first; a card that won't stretch that far (Haswell's
            fitter: 2x at most) gets it drawn larger, 1.5x then 2x, whole
            pixels repeated: still far less than the CPU scaling to the box. */
@@ -3415,6 +3422,37 @@ static void video_shot_api_(struct regs *r)
     BX(r) = 0x564D;
 }
 
+/* vmd_kapi.video_modes: the drivers that can set the monitor's mode */
+static const struct vmd_modes *moders[4];
+static int n_moders;
+int video_modes(const struct vmd_modes *m)
+{
+    if (!m || !m->list || !m->set) return -1;
+    for (int i = 0; i < n_moders; i++) if (moders[i] == m) return 0;
+    if (n_moders == 4) return -1;
+    moders[n_moders++] = m;
+    return 0;
+}
+/* INT 2Fh AX=5656h, BL=5: mode SI of the monitor's: CX x DX at DI Hz, SI = 1
+   set now | 2 the monitor's own; AX = how many there are (0: no driver can
+   change it). BL=6: set CX x DX at DI Hz: AX = 1 done. */
+static void video_modes_api(struct regs *r)
+{
+    static struct vmd_mode m[32];
+    int n = 0, at = SI(r), w = CX(r), h = DX(r), hz = DI(r);
+    const struct vmd_modes *d = 0;
+    for (int i = n_moders - 1; i >= 0 && !n; i--) if ((n = (d = moders[i])->list(m, 32)) < 0) n = 0;
+    if (BL(r) == 6) {
+        int ok = n && !d->set(w, h, hz);
+        kprintf("video: %dx%d@%d: %s (%s)\n", w, h, hz, ok ? "set" : "not set", d ? d->name : "no driver");
+        AX(r) = (u16)ok; BX(r) = 0x564D;
+        return;
+    }
+    AX(r) = (u16)n; BX(r) = 0x564D;
+    if (at >= n) return;
+    CX(r) = m[at].w; DX(r) = m[at].h; DI(r) = m[at].hz; SI(r) = m[at].flags;
+}
+
 static void video_refresh_(void);
 /* vmd_kapi.video_screen: a driver module asks which framebuffer vmdos draws
    on, or moves it to another card's. The old one goes black. */
@@ -3556,7 +3594,7 @@ static void video_refresh_(void)
         video_osd(m);
         kprintf("video: %s\n", m);
     }
-    if (win_key_req) { win_key_req = 0; if (win_state == 3) { win_full = !win_full; win_free = !win_full; last_layout_mode = -1; } }
+    if (win_key_req) { win_key_req = 0; if (win_state == 3) { win_full = !win_full; win_free = !win_full; last_layout_mode = -1; win_try = !win_full; } }
     if (win_note) { win_note = 0; video_osd_("A program is running: quit it first"); }
     if (win_move) {
         win_move = 0;
@@ -3564,6 +3602,8 @@ static void video_refresh_(void)
     }
     layout();
     win_moving = 0;
+    if (win_try && !win_shown) { win_full = 1; video_osd_("This screen is too big for a window"); }
+    win_try = 0;
     if (palette_dirty) {
         palette_dirty = 0;                       /* first: the DAC is written without video_lock */
         __asm__ volatile("" ::: "memory");
@@ -3618,9 +3658,11 @@ static void video_refresh_(void)
    most). BL=0: no window any more. BL=2: where a tablet (a virtual machine's
    pointer) is in the picture, CX, DX 0..32767; AX = 0: it's a mouse.
    BL=1 also: CX:DX = the DOS swappable data area (INT 21h AX=5D06h), BH=1:
-   a prompt put away before, its text back. BL=3: why the window's program
+   a prompt put away before, its text back; 2: the whole screen until
+   Ctrl+Shift+Enter. BL=3: why the window's program
    ended: AL = 0 by itself, 1 for the desktop (CX, DX = the click, as BL=2's;
-   CX = FFFFh none), 2 closed; AH = 1: it was a prompt that can come back. AX = 1 done, 0 can't; BX = 'VM'. */
+   CX = FFFFh none), 2 closed; AH = 1: it was a prompt that can come back.
+   BL=4: CX, DX = the real screen's size. BL=5, 6: video_modes_api. AX = 1 done, 0 can't; BX = 'VM'. */
 void video_window_api(struct regs *r)
 {
     int on = BL(r) == 1;
@@ -3643,7 +3685,9 @@ void video_window_api(struct regs *r)
         win_ask = 0;
         return;
     }
-    int back = on && BH(r) == 1 && win_kept;
+    if (BL(r) == 5 || BL(r) == 6) { video_modes_api(r); return; }
+    if (BL(r) == 4) { CX(r) = (u16)fb_w; DX(r) = (u16)fb_h; AX(r) = fb && !vga_native; BX(r) = 0x564D; return; }
+    int back = on && (BH(r) & 1) && win_kept, full = on && (BH(r) & 2);
     u32 sda = LIN(CX(r), DX(r));
     AX(r) = !on;
     BX(r) = 0x564D;
@@ -3665,6 +3709,7 @@ void video_window_api(struct regs *r)
             else {
                 for (u32 y = 0; y < win_rows; y++) { tick_poll(); memcpy(win_pic + y * win_row, fb + y * fb_pitch, win_row); }
                 win_state = 2;
+                win_full = win_quiet = full;
                 win_bx = (int)s_x; win_by = (int)s_y; win_bw = (int)s_w; win_bh = (int)s_h;
                 win_sda = sda && sda < 0xA0000 ? sda : 0;
                 win_main = win_sda ? rd16(((u32)rd16(win_sda + 0x10) << 4) + 0x16) : 0;
