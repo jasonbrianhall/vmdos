@@ -341,7 +341,8 @@ int main(void)
        at 960x600 it fits both pipes */
     nw = 0;
     CHECK(scaler_got->show(0, 0, 640, 400, 171, 0, 1024, 768) != 0 && !sc_on && R(PF_CTL(0)) == 0, "2.25x refused");
-    CHECK(scaler_got->show(0, 0, 960, 600, 171, 0, 1024, 768) != 0 && !sc_on, "960x600: 1.8x on pipe B refused");
+    max_scale_b = 150;
+    CHECK(scaler_got->show(0, 0, 960, 600, 171, 0, 1024, 768) != 0 && !sc_on, "960x600: 1.8x on pipe B refused at 1.5");
     max_scale_b = 200;
     CHECK(scaler_got->show(0, 0, 960, 600, 171, 0, 1024, 768) == 0 && sc_on && R(TR(1, PIPESRC)) == (959u << 16 | 599u),
           "960x600 taken with pipe B allowed 2x: %08x", R(TR(1, PIPESRC)));
