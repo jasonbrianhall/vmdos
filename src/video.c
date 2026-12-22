@@ -43,15 +43,63 @@ static inline void row_poll(void)
     if ((++rows & 7) == 0) tick_poll();
 }
 
-static void put_row(const u32 *px, u32 n, u32 x, u32 y)
+static void put_raw(const u32 *px, u32 n, u32 x, u32 y)
 {
-    row_poll();
     if (y >= fb_h || x >= fb_w) return;
     if (x + n > fb_w) n = fb_w - x;
     u8 *d = fb + y * fb_pitch;
     if (fb_bpp == 32) memcpy(d + x * 4, px, n * 4);
     else if (fb_bpp == 24) { d += x * 3; for (u32 i = 0; i < n; i++, d += 3) { d[0] = px[i]; d[1] = px[i] >> 8; d[2] = px[i] >> 16; } }
     else { u16 *p = (u16 *)(d + x * 2); for (u32 i = 0; i < n; i++) p[i] = (u16)px[i]; }
+}
+
+/* The arrow of DOS in a window (win_*, below): over whatever is drawn, so
+   every row goes by it: what's under it is kept, and the row written with
+   the arrow on it (nothing flickers). It's put, moved and taken away only
+   between redraws (video_refresh_). */
+#define PTR_W 24
+#define PTR_H 32
+static int ptr_on;
+static u32 ptr_x, ptr_y, ptr_u;                 /* where; screen pixels per arrow pixel */
+static u32 ptr_under[PTR_H][PTR_W];
+static u32 ptr_pix(u32 r, u32 c, u32 under);    /* the arrow's pixel there, or what's under it */
+
+static void put_row(const u32 *px, u32 n, u32 x, u32 y)
+{
+    row_poll();
+    if (!ptr_on || y < ptr_y || y >= ptr_y + 16 * ptr_u || x >= ptr_x + 12 * ptr_u || x + n <= ptr_x) { put_raw(px, n, x, y); return; }
+    u32 a = x > ptr_x ? x : ptr_x, b = x + n < ptr_x + 12 * ptr_u ? x + n : ptr_x + 12 * ptr_u;
+    u32 mix[PTR_W], *un = ptr_under[y - ptr_y];
+    for (u32 i = a; i < b; i++) {
+        un[i - ptr_x] = px[i - x];
+        mix[i - a] = ptr_pix(y - ptr_y, i - ptr_x, px[i - x]);
+    }
+    if (a > x) put_raw(px, a - x, x, y);
+    put_raw(mix, b - a, a, y);
+    if (x + n > b) put_raw(px + (b - x), x + n - b, b, y);
+}
+static void ptr_hide(void)
+{
+    if (!ptr_on) return;
+    ptr_on = 0;
+    for (u32 r = 0; r < 16 * ptr_u; r++) put_raw(ptr_under[r], 12 * ptr_u, ptr_x, ptr_y + r);
+}
+static void ptr_show(u32 x, u32 y, u32 u)
+{
+    ptr_hide();
+    ptr_x = x; ptr_y = y; ptr_u = u;
+    u32 B = (fb_bpp + 7) / 8;
+    for (u32 r = 0; r < 16 * u && y + r < fb_h; r++) {
+        const u8 *s = fb + (y + r) * fb_pitch + x * B;
+        u32 mix[PTR_W];
+        for (u32 c = 0; c < 12 * u && x + c < fb_w; c++, s += B) {
+            u32 v = B == 4 ? *(const u32 *)s : B == 3 ? (u32)(s[0] | s[1] << 8 | s[2] << 16) : *(const u16 *)s;
+            ptr_under[r][c] = v;
+            mix[c] = ptr_pix(r, c, v);
+        }
+        put_raw(mix, x + 12 * u < fb_w ? 12 * u : fb_w - x, x, y + r);
+    }
+    ptr_on = 1;
 }
 
 static void clear_fb(void)
@@ -334,12 +382,14 @@ static void vbe_off(void);
 static int vbe_setting;                    /* vbe_set is setting up the VGA state under a VESA mode */
 static int reg_mode;                       /* graphics turned on through the registers, not the BIOS */
 static void video_set_mode_(int mode, int clear);
+static int win_state;                      /* DOS in a window (below) */
 void video_set_mode(int mode, int clear) { rlock_take(&video_lock); video_set_mode_(mode, clear); rlock_drop(&video_lock); }
 static void video_set_mode_(int mode, int clear)
 {
     mode &= 0x7F;
     if (v3_on || vga_native) return;              /* voodoo3, video=vbe: the card's own BIOS sets its modes */
     vbe_off();
+    if (win_state == 2) win_state = 3;            /* the desktop has left its mode */
     vr_period = VR_PERIOD_VGA; vr_len = VR_LEN_VGA;   /* a BIOS mode's own timing: 70 Hz */
     vbe_interlace = 0;
     planar_vbe = 0;
@@ -947,6 +997,281 @@ static void smooth_finish(void)
     }
     bl_out();
 }
+static int mk_on;                               /* (selecting text, below) */
+int media_on(void);
+int vkbd_mods(void);
+/* DOS in a window over the desktop (DESK's DOS Prompt; INT 2Fh AX=5656h).
+   The desktop has ended (programs get all its memory): what's around the
+   window is the screen as it left it, kept here. The screen is drawn in the
+   box layout() picks, as always, so programs know nothing of it; a mode too
+   big for a window takes the whole screen until it's left. Alt+Enter
+   (or Ctrl+Shift+Enter) switches between the window and the whole screen. */
+static u8 *win_pic;                             /* the desktop's screen, in the framebuffer's format */
+static u32 win_len, win_row, win_rows;
+static int win_state;                           /* 0 none, 1 taking the picture, 2 waiting for a mode set, 3 on */
+static int win_full;                            /* Alt+Enter: the whole screen for now */
+static volatile int win_key_req;
+static u32 win_side;                            /* the frame at the sides: none on a screen just as wide (640x480) */
+static char win_title[61];
+static int win_shown;                           /* layout() put it on the screen */
+static int win_put, win_ax, win_ay;             /* dragged: g_x, g_y (kept for the next one), else in the middle */
+static u32 win_z;                               /* resized: screen pixels per VGA pixel * 256 (kept too), else 0 */
+static u32 win_ow = 640, win_oh = 400;          /* the picture as a VGA card puts it out */
+static volatile int wp_x, wp_y, wp_seen;        /* the arrow, on the screen; the mouse has moved */
+static volatile int win_grab, win_gx, win_gy;   /* a button went down outside the picture: 1 there, 2 on the title (from g_x, g_y),
+                                                   4 the right edge, 5 the bottom one, 6 the corner */
+static volatile int win_move;                   /* the window has been dragged or resized */
+static u32 win_sda;                             /* DOS's swappable data area: +10h the running program's PSP */
+static u32 win_main;                            /* the PSP of the shell that runs DESK.BAT */
+static int win_bx, win_by, win_bw, win_bh;      /* where the desktop's picture is on the screen */
+static volatile int win_ask, win_askx, win_asky;   /* 1 to the desktop (clicked there; -1: minimized), 2 close; till DESK takes it (BL=3) */
+static volatile int win_typed;                  /* the keys that end the prompt given to it so far; -1 none to give */
+static int win_kept;                            /* it was a prompt: what it showed is in win_text */
+static volatile int win_note;                   /* say that a program is running */
+static u16 win_text[80 * 50];
+static int win_tc, win_tr, win_tcur;            /* its size, the cursor */
+static int win_back;                            /* a prompt is being brought back: its text, once it waits for a key */
+static volatile int win_free;                   /* graphics: the mouse is the arrow's, not the program's */
+static int win_moving;                          /* layout() for that alone */
+static void win_drop(void)
+{
+    while (draw_late && smp_active && !smp_on_ap()) __asm__ volatile("pause");   /* the helper's rows */
+    ptr_hide();
+    win_shown = win_grab = win_move = win_free = wp_seen = win_back = 0; win_typed = -1;
+    if (win_pic) phys_release(win_pic, win_len);
+    win_pic = 0;
+    if (win_state) last_layout_mode = -1;
+    win_state = win_full = win_key_req = 0;
+}
+void video_window_off(void) { rlock_take(&video_lock); win_drop(); rlock_drop(&video_lock); }
+int video_window_key(void) { if (win_state != 3) return 0; win_key_req = 1; return 1; }   /* 1: taken */
+
+/* The box (g_*) for a w x h picture in a window: whole multiples of what a
+   VGA card puts out, leaving some of the desktop if it can. 0: too big. */
+static int win_box(u32 w, u32 h)
+{
+    u32 u = fb_h >= 900 ? 2 : 1, ow = w < 400 ? w * 2 : w, oh = h < 300 ? h * 2 : h, k = 1;
+    win_side = ow + 8 * u <= fb_w ? 4 * u : 0;
+    u32 ew = 2 * win_side, eh = 28 * u;         /* the frame: 4 around, 20 of title */
+    if (ow > 4096 || oh > 4096) return 0;
+    if (win_z) {                                /* the user's size, or what fits */
+        u32 zx = (fb_w - ew) * 256 / ow, zy = (fb_h - eh) * 256 / oh, z = win_z;
+        if (z > zx) z = zx;
+        if (z > zy) z = zy;
+        if (z < 128) return 0;
+        g_w = (ow * z / 256) & ~1u; g_h = (oh * z / 256) & ~1u;
+    } else {
+        if (ow + ew > fb_w || oh + eh > fb_h) return 0;
+        while (ow * (k + 1) + ew <= fb_w * 9 / 10 && oh * (k + 1) + eh <= fb_h * 9 / 10 && ow * (k + 1) <= 4096) k++;
+        g_w = ow * k; g_h = oh * k;
+    }
+    win_ow = ow; win_oh = oh;
+    int x = win_put ? win_ax : (int)(fb_w - g_w) / 2, y = win_put ? win_ay : (int)(fb_h - g_h - eh) / 2 + 24 * (int)u;   /* all of it on the screen */
+    int x1 = (int)(fb_w - g_w - win_side), y1 = (int)(fb_h - g_h - 4 * u);
+    g_x = (u32)(x < (int)win_side ? (int)win_side : x > x1 ? x1 : x);
+    g_y = (u32)(y < 24 * (int)u ? 24 * (int)u : y > y1 ? y1 : y);
+    return 1;
+}
+/* The running program: 2 a prompt (COMMAND.COM: its own parent), 1 the shell
+   that runs DESK.BAT (at a PAUSE), 0 something else. */
+static int win_shell(void)
+{
+    u32 psp = win_sda ? rd16(win_sda + 0x10) : 0;
+    if (!psp || !win_main) return 0;
+    if (psp == win_main) return 1;
+    return rd16((psp << 4) + 0x16) == psp ? 2 : 0;
+}
+/* Minimize, close, or a click on the desktop: DOS runs one program at a
+   time, so the desktop comes back when the window's ends. A prompt that
+   waits for a command can: it's given EXIT, and DESK starts another in the
+   same directory, showing the same text, when it's wanted again. Any other
+   program has to be quit by its own keys. */
+static void win_leave(int what, int x, int y)
+{
+    if (win_ask) return;
+    if (!win_shell()) { win_note = 1; return; }
+    win_askx = x; win_asky = y; win_kept = 0; win_typed = 0; win_ask = what;
+}
+/* INT 16h (bios.c), a key wanted (take) or looked for: 1: *w is one. */
+int video_window_int16(int take, u16 *w)
+{
+    static const u16 bye[] = { 0x011B, 0x1265, 0x2D78, 0x1769, 0x1474, 0x1C0D };   /* Esc (the line), exit, Enter */
+    static u32 since;
+    static int cur0, settling;
+    if (win_state != 3) return 0;
+    if (win_back) {
+        int cur = rd16(0x450);
+        if (win_shell() != 2 || cur != cur0) { cur0 = cur; since = ticks; return 0; }
+        if (ticks - since < 40) return 0;
+        win_back = 0;
+        if (is_text(video_mode) && text_cols == win_tc && text_rows == win_tr) {
+            for (int i = 0; i < win_tc * win_tr; i++) wr16(text_base + (u32)i * 2, win_text[i]);
+            wr16(0x450, (u16)win_tcur);
+            sync_cursor_crtc();
+        }
+        return 0;
+    }
+    if (!win_ask || win_typed < 0) return 0;
+    int sh = win_shell();
+    if (!sh || win_typed >= (int)(sizeof bye / sizeof bye[0])) return 0;
+    if (sh == 1) { *w = 0x1C0D; if (take) win_typed = -1; return 1; }
+    if (win_typed == 1 && win_ask == 1 && !win_kept) {                     /* Esc given: once the line is gone from the screen */
+        int cur = rd16(0x450);
+        if (cur != cur0 || !settling) { cur0 = cur; since = ticks; settling = 1; return 0; }
+        if (ticks - since < 40) return 0;
+        settling = 0;
+    }
+    if (win_typed == 1 && !win_kept && win_ask == 1 && is_text(video_mode) && text_cols * text_rows <= (int)(sizeof win_text / 2)) {
+        win_tc = text_cols; win_tr = text_rows; win_tcur = rd16(0x450);     /* the line is empty now */
+        for (int i = 0; i < win_tc * win_tr; i++) win_text[i] = rd16(text_base + (u32)i * 2);
+        win_kept = 1;
+    }
+    *w = bye[win_typed];
+    if (take) win_typed++;
+    return 1;
+}
+
+/* The mouse, with DOS in a window: a text screen has the desktop's arrow,
+   which can leave the picture: the title drags the window, its box is
+   Alt+Enter, the right and bottom edges resize it (the picture is scaled,
+   its shape kept). In graphics the mouse is the program's (DOOM) until
+   Ctrl+Shift+F1 or coming back from the whole screen frees it; a click in
+   the picture gives it back. From the interrupt handlers, before the rest (mouse.c): 1: taken,
+   else *x and *y are the program's part of it: a tablet's place in the
+   picture (not on the screen), or the motion inside it, so that a driver's
+   pointer (a count: a pixel of 640x400) stays under the arrow; pushing at
+   an edge goes through, which lines them up again. */
+static volatile int tab_x = -1, tab_y;          /* a tablet's last place on the screen, 0..32767; -1: a mouse moved last */
+int video_window_mouse(int abs, int *x, int *y, int b, int mods)
+{
+    static int was;
+    tab_x = abs ? *x : -1; tab_y = *y;
+    int pressed = (b & 7) && !was, held = (mods & 1) && (mods & 6), text = is_text(video_mode) && !vbe_on;
+    was = b & 7;
+    if (!win_shown || logov_on || (!text && !win_free && !win_grab)) { win_grab = 0; return 0; }
+    int L = (int)g_x, T = (int)g_y, R = L + (int)g_w - 1, B = T + (int)g_h - 1, u = fb_h >= 900 ? 2 : 1;
+    int ox = wp_x, oy = wp_y, dx = *x, dy = *y;
+    if (!wp_seen) { ox = (L + R) / 2; oy = (T + B) / 2; }
+    static int fx, fy;                          /* counts to screen pixels, and what's left over */
+    if (abs) fx = fy = 0;
+    else { fx = fx % 256 + dx * (int)(g_w * 256 / win_ow); fy = fy % 256 + dy * (int)(g_h * 256 / win_oh); }
+    int nx = abs ? (int)((u32)*x * fb_w / 32768) : ox + fx / 256, ny = abs ? (int)((u32)*y * fb_h / 32768) : oy + fy / 256;
+    nx = nx < 0 ? 0 : nx >= (int)fb_w ? (int)fb_w - 1 : nx;
+    ny = ny < 0 ? 0 : ny >= (int)fb_h ? (int)fb_h - 1 : ny;
+    wp_x = nx; wp_y = ny; wp_seen = 1;
+    int in = nx >= L && nx <= R && ny >= T && ny <= B;
+    if (pressed && !in) {
+        win_grab = 1;
+        if (nx >= L && nx <= R && ny >= T - 21 * u && ny < T) {
+            int r = (R + (int)win_side - nx) / u;
+            if (r >= 5 && r < 23) win_leave(2, 0, 0);
+            else if (r >= 23 && r < 40) win_key_req = 1;
+            else if (r >= 40 && r < 57) win_leave(1, -1, 0);
+            else { win_gx = nx - L; win_gy = ny - T; win_grab = 2; }
+        } else if (nx >= L && ny >= T && nx <= R + 10 * u && ny <= B + 10 * u) {
+            win_grab = 4 + (nx <= R ? 1 : ny <= B - 12 * u ? 0 : 2);        /* 4 right, 5 bottom, 6 the corner */
+            if (win_grab == 5 && nx > R - 12 * u) win_grab = 6;
+            win_gx = nx - R; win_gy = ny - B;
+        } else if ((b & 1) && nx >= win_bx && nx < win_bx + win_bw && ny >= win_by && ny < win_by + win_bh)
+            win_leave(1, (nx - win_bx) * 32768 / win_bw, (ny - win_by) * 32768 / win_bh);
+    }
+    if (pressed && in && !text) { win_free = 0; win_grab = 1; win_move = 1; }   /* the click itself isn't the program's */
+    if (win_grab) {
+        if (win_grab == 2 && (nx != ox || ny != oy)) { win_ax = nx - win_gx; win_ay = ny - win_gy; win_put = 1; win_move = 1; }
+        if (win_grab >= 4 && (nx != ox || ny != oy)) {
+            int zx = (nx - win_gx - L + 1) * 256 / (int)win_ow, zy = (ny - win_gy - T + 1) * 256 / (int)win_oh;
+            int z = win_grab == 4 ? zx : win_grab == 5 ? zy : zx > zy ? zx : zy;
+            z = z < 128 ? 128 : z > 2048 ? 2048 : z;
+            for (int i = 1; i < 8; i++) if (z > i * 256 - 8 && z < i * 256 + 8) z = i * 256;   /* whole pixels when near */
+            win_ax = L; win_ay = T; win_put = 1; win_z = (u32)z; win_move = 1;
+        }
+        if (!(b & 7)) win_grab = 0;
+        return 1;
+    }
+    if (!text) return 1;                         /* free: the arrow moves, not the program's pointer */
+    if (held || mk_on) return 0;                 /* selecting text: the screen's coordinates */
+    #define INTO(v, a, z) ((v) < (a) ? (a) : (v) > (z) ? (z) : (v))
+    if (abs) {
+        *x = (INTO(nx, L, R) - L) * 32768 / (int)g_w;
+        *y = (INTO(ny, T, B) - T) * 32768 / (int)g_h;
+    } else {
+        *x = (nx < L && dx < 0) || (nx > R && dx > 0) ? dx : (INTO(nx, L, R) - L) * (int)win_ow / (int)g_w - (INTO(ox, L, R) - L) * (int)win_ow / (int)g_w;
+        *y = (ny < T && dy < 0) || (ny > B && dy > 0) ? dy : (INTO(ny, T, B) - T) * (int)win_oh / (int)g_h - (INTO(oy, T, B) - T) * (int)win_oh / (int)g_h;
+    }
+    #undef INTO
+    return 0;
+}
+/* Ctrl+Shift+F1: the mouse from the program, or back to it. 1: taken */
+int video_window_free(void)
+{
+    if (!win_shown) return 0;
+    if (!is_text(video_mode) || vbe_on) { win_free = !win_free; win_move = 1; }
+    return 1;
+}
+/* The end of a redraw: the arrow where it should be. */
+static void win_pointer(void)
+{
+    int text = is_text(video_mode) && !vbe_on;
+    if (text) win_free = 0;                      /* the next program that shows graphics starts with the mouse */
+    if (win_free && !wp_seen) { wp_x = (int)(g_x + g_w / 2); wp_y = (int)(g_y + g_h / 2); wp_seen = 1; }
+    int on = win_shown && wp_seen && !logov_on && !media_on() && (win_grab || win_free || text);
+    u32 x = (u32)wp_x, y = (u32)wp_y, u = fb_h >= 900 ? 2 : 1;
+    if (!on) ptr_hide();
+    else if (!ptr_on || ptr_x != x || ptr_y != y) ptr_show(x, y, u);
+}
+static void win_draw(void)                      /* the desktop, and the window's frame around g_* */
+{
+    static u32 line[4096];
+    u32 u = fb_h >= 900 ? 2 : 1, x0 = g_x - win_side, y0 = g_y - 24 * u, w = g_w + 2 * win_side, h = g_h + 28 * u;
+    u32 face = pack(48, 48, 48), white = pack(63, 63, 63), dark = pack(32, 32, 32), black = pack(0, 0, 0);
+    /* The title: DESK's, and in graphics how to get the mouse instead. */
+    char title[100];
+    u32 tn = 0;
+    int text = is_text(video_mode) && !vbe_on;
+    while (win_title[tn] && (text || strncmp(win_title + tn, " - ", 3))) { title[tn] = win_title[tn]; tn++; }
+    if (!text) for (const char *p = win_free ? " - click inside: mouse to the program" : " - Ctrl+Shift+F1: free the mouse"; *p; ) title[tn++] = *p++;
+    /* The desktop where the window isn't (nothing is drawn twice: no
+       flicker); just where it was if it has only been dragged or resized. */
+    static u32 px, py, pw, ph;
+    int part = win_moving;
+    u32 X0 = part ? px : 0, X1 = part ? px + pw : fb_w, B = (fb_bpp + 7) / 8;
+    for (u32 y = part ? py : 0; y < (part ? py + ph : fb_h); y++) {
+        u8 *d = fb + y * fb_pitch;
+        const u8 *s = win_pic + y * win_row;
+        row_poll();
+        if (y < y0 || y >= y0 + h) memcpy(d + X0 * B, s + X0 * B, (X1 - X0) * B);
+        else {
+            if (X0 < x0) memcpy(d + X0 * B, s + X0 * B, (x0 - X0) * B);
+            if (X1 > x0 + w) memcpy(d + (x0 + w) * B, s + (x0 + w) * B, (X1 - x0 - w) * B);
+        }
+    }
+    px = x0; py = y0; pw = w; ph = h;
+    for (u32 y = 0; y < h; y++) {
+        u32 a = y / u, b = (h - 1 - y) / u;     /* from the top, the bottom */
+        for (u32 x = 0; x < w; x++) {
+            u32 l = x / u, r = (w - 1 - x) / u;
+            line[x] = !b || !r ? black : !a || !l ? face : b == 1 || r == 1 ? dark : a == 1 || l == 1 ? white : face;
+            if (a >= 3 && a < 22 && l >= 3 && r >= 3) {
+                u32 t = l * 63 / (w / u);       /* the title bar: navy to blue */
+                int c = (int)(l - 9) / 8, gy = (int)a - 5;
+                line[x] = pack(0, (u8)(t / 2), (u8)(32 + t / 4));
+                if (l >= 9 && c < (int)tn && gy >= 0 && gy < 16 && (font8x16[(u8)title[c] * 16 + gy] & (0x80 >> ((l - 9) & 7)))) line[x] = white;
+                u32 v = a - 5, k = r >= 40 ? 2 : r >= 24 ? 1 : 0, q = r - (k == 2 ? 40 : k ? 24 : 6);   /* X, the whole screen, minimize: 16 x 14 */
+                if (r >= 6 && q < 16 && v < 14) {
+                    line[x] = !q || v == 13 ? black : q == 15 || !v ? white : q == 1 || v == 12 ? dark : face;
+                    if (k == 2) { if (q >= 6 && q <= 11 && (v == 9 || v == 10)) line[x] = black; }
+                    else if (!k) { u32 e = 11 - q, f = v - 3; if (q <= 11 && q >= 4 && f < 7 && (e == f || e == f + 1 || e == 6 - f || e == 7 - f)) line[x] = black; }
+                    else if (q >= 4 && q <= 12 && v >= 2 && v <= 10 && (q == 4 || q == 12 || v <= 3 || v == 10)) line[x] = black;
+                }
+            }
+        }
+        if (y0 + y >= g_y && y0 + y < g_y + g_h) {              /* the sides only: the picture isn't painted over */
+            put_row(line, win_side, x0, y0 + y);
+            put_row(line + win_side + g_w, win_side, g_x + g_w, y0 + y);
+        } else put_row(line, w, x0, y0 + y);
+    }
+}
+
 static u32 text_pixels_w(void) { return text_cols == 40 ? 640 : (u32)text_cols * 8; }
 
 static void layout(void)
@@ -966,7 +1291,6 @@ static void layout(void)
     last_layout_mode = lmode;
     last_w = (int)w; last_h = (int)h;
     full_redraw = 1;
-    clear_fb();
     /* The widescreen VESA modes (848 wide or more and 16:10 or wider: not
        640x400, which a monitor shows at 4:3) fill the whole screen,
        stretched to it, with no bars; everything else is 4:3. */
@@ -993,14 +1317,18 @@ static void layout(void)
     else if (text && !unscaled && w <= fb_w && h <= fb_h && fb_w - w < 16 && fb_h - h < 16) { g_w = w; g_h = h; }   /* 1920x1072 text on 1080 lines: 1:1 */
     if (g_w > 4096) g_w = 4096;
     g_x = (fb_w - g_w) / 2; g_y = (fb_h - g_h) / 2;
+    int win = win_state == 3 && !win_full && !console_on && !vd_on && win_box(w, h);
+    ptr_hide();
+    win_shown = win;
+    if (win) win_draw(); else clear_fb();
     s_x = g_x; s_y = g_y; s_w = g_w; s_h = g_h;
     /* scale=gpu: drawn at what a VGA card puts out (320x200 doubled to
        640x400), in the corner; the card stretches it to that box. Not
        with the log overlay (it covers the whole screen). */
     int was_gpu = gpu_now;
     gpu_now = 0;
-    if (gpu_opt > 0) video_scaler_why(logov_on ? "not under the log" : w == fb_w && h == fb_h ? "this mode is the screen's size" : "");
-    if (gpu_opt > 0 && gpu_scaler && !unscaled && !logov_on && !(w == fb_w && h == fb_h)) {
+    if (gpu_opt > 0) video_scaler_why(logov_on ? "not under the log" : win_state ? "not with a window" : w == fb_w && h == fb_h ? "this mode is the screen's size" : "");
+    if (gpu_opt > 0 && gpu_scaler && !win_state && !unscaled && !logov_on && !(w == fb_w && h == fb_h)) {
         /* The VGA's size first; a card that won't stretch that far (Haswell's
            fitter: 2x at most) gets it drawn larger, 1.5x then 2x, whole
            pixels repeated: still far less than the CPU scaling to the box. */
@@ -1019,6 +1347,7 @@ static void layout(void)
     u32 tw = text_pixels_w();
     for (u32 x = 0; x < g_w; x++) txmap[x] = (u16)(x * tw / g_w);
     int so = smooth_opt;
+    if (win && (g_w % win_ow || g_h % win_oh)) smooth_opt = 1;   /* resized to between whole pixels */
     if (gpu_now) smooth_opt = 0;                 /* the card smooths it: whole pixels to it */
     smooth_setup(w, h);
     smooth_opt = so;
@@ -1454,6 +1783,13 @@ static const char *const arrow[16] = {
     "1", "11", "121", "1221", "12221", "122221", "1222221", "12222221",
     "122222221", "1222211111", "1221221", "121 1221", "11  1221", "1    1221", "     1221", "      11" };
 static int sh_ptr_y = -100, sh_ptr_x;
+static u32 ptr_pix(u32 r, u32 c, u32 under)
+{
+    const char *a = arrow[r / ptr_u];
+    c /= ptr_u;
+    char p = c < strlen(a) ? a[c] : ' ';
+    return p == '1' ? pack(0, 0, 0) : p == '2' ? pack(63, 63, 63) : under;
+}
 
 /* ---------------- unchained 256-color (planar) VGA ----------------
    With chain-4 off (Mode X/Y, DOOM), video memory is four 64 KB planes: the
@@ -2831,7 +3167,7 @@ static void refresh_vbe(void)
             if (moved && in_old) span_ptr(&x0, &x1, sh_ptr_x, w);
             if (x0 >= x1) continue;
         }
-        memcpy(sh, src, rowb);
+        memcpy(sh + x0 * B, src + x0 * B, (x1 - x0) * B);   /* just what will be drawn: the program (on the other CPU) may have written more of the row since */
         if (g_y + y * g_h / h == g_y + (y + 1) * g_h / h && !smooth) continue;   /* no screen row of its own */
         todo_y[n] = (u16)y; todo_x0[n] = (u16)x0; todo_x1[n] = (u16)x1; n++;
     }
@@ -3111,6 +3447,7 @@ int video_screen(struct vmd_screen *now, const struct vmd_screen *to)
     draw_late = 0;
     if (gpu_now) gpu_unscale();
     gpu_now = 0;
+    win_drop();                                  /* its picture is the old screen's */
     clear_fb();
     phys = to->phys;
     video_framebuffer((u32)(uintptr_t)lin, to->pitch, to->w, to->h, 32, to->rpos, 8, to->gpos, 8, to->bpos, 8);
@@ -3219,7 +3556,14 @@ static void video_refresh_(void)
         video_osd(m);
         kprintf("video: %s\n", m);
     }
+    if (win_key_req) { win_key_req = 0; if (win_state == 3) { win_full = !win_full; win_free = !win_full; last_layout_mode = -1; } }
+    if (win_note) { win_note = 0; video_osd_("A program is running: quit it first"); }
+    if (win_move) {
+        win_move = 0;
+        if (win_shown && last_layout_mode != -1) { win_moving = 1; last_layout_mode = -1; }
+    }
     layout();
+    win_moving = 0;
     if (palette_dirty) {
         palette_dirty = 0;                       /* first: the DAC is written without video_lock */
         __asm__ volatile("" ::: "memory");
@@ -3260,6 +3604,7 @@ static void video_refresh_(void)
     if (shot_req && !draw_late) take_shot();       /* before the note goes on top (drawn later: then) */
     draw_log_overlay();
     draw_osd();
+    win_pointer();
     tick_poll_end();
     refresh_done++; refresh_done_ms = ticks;
     busy = 0;
@@ -3268,6 +3613,69 @@ static void video_refresh_(void)
 
 /* A full screen of text over whatever the guest shows: title, then msg.
    attr: 4Fh white on red (vmdos stopped), 1Fh white on blue (the log). */
+/* INT 2Fh AX=5656h: BL=1: the screen, as it is now, is the desktop: from the
+   next mode set on, DOS in a window over it, titled ES:DI (ASCIZ, 60 at
+   most). BL=0: no window any more. BL=2: where a tablet (a virtual machine's
+   pointer) is in the picture, CX, DX 0..32767; AX = 0: it's a mouse.
+   BL=1 also: CX:DX = the DOS swappable data area (INT 21h AX=5D06h), BH=1:
+   a prompt put away before, its text back. BL=3: why the window's program
+   ended: AL = 0 by itself, 1 for the desktop (CX, DX = the click, as BL=2's;
+   CX = FFFFh none), 2 closed; AH = 1: it was a prompt that can come back. AX = 1 done, 0 can't; BX = 'VM'. */
+void video_window_api(struct regs *r)
+{
+    int on = BL(r) == 1;
+    if (BL(r) == 2) {
+        int x = tab_x, y = tab_y;
+        AX(r) = 0;
+        BX(r) = 0x564D;
+        if (x < 0 || !fb || vga_native || !s_w || !s_h) return;
+        x = ((int)((u32)x * fb_w / 32768) - (int)s_x) * 32768 / (int)s_w;
+        y = ((int)((u32)y * fb_h / 32768) - (int)s_y) * 32768 / (int)s_h;
+        CX(r) = (u16)(x < 0 ? 0 : x > 32767 ? 32767 : x);
+        DX(r) = (u16)(y < 0 ? 0 : y > 32767 ? 32767 : y);
+        AX(r) = 1;
+        return;
+    }
+    if (BL(r) == 3) {
+        AX(r) = (u16)(win_ask | (win_ask == 1 && win_kept) << 8);
+        CX(r) = (u16)win_askx; DX(r) = (u16)win_asky;
+        BX(r) = 0x564D;
+        win_ask = 0;
+        return;
+    }
+    int back = on && BH(r) == 1 && win_kept;
+    u32 sda = LIN(CX(r), DX(r));
+    AX(r) = !on;
+    BX(r) = 0x564D;
+    if (!on && !win_state) return;
+    rlock_take(&video_lock);
+    win_drop();
+    if (on && fb && !vga_native && !text_fallback && !v3_on && !logov_on && !media_on() && fb_w <= 4096) {
+        win_row = fb_w * ((fb_bpp + 7) / 8); win_rows = fb_h; win_len = win_row * win_rows;
+        if ((win_pic = phys_try_alloc(win_len)) != 0) {
+            const char *t = (const char *)gptr(LIN(r->v86_es, DI(r)));
+            int n = 0;
+            for (; n < 60 && t[n]; n++) win_title[n] = t[n];
+            win_title[n] = 0;
+            win_state = 1;                       /* all of it drawn again by the CPU: not in a corner for the card to scale */
+            last_layout_mode = -1;
+            osd_msg[0] = 0;
+            video_refresh_();
+            if (last_layout_mode == -1 || draw_late) win_drop();   /* (not drawn) */
+            else {
+                for (u32 y = 0; y < win_rows; y++) { tick_poll(); memcpy(win_pic + y * win_row, fb + y * fb_pitch, win_row); }
+                win_state = 2;
+                win_bx = (int)s_x; win_by = (int)s_y; win_bw = (int)s_w; win_bh = (int)s_h;
+                win_sda = sda && sda < 0xA0000 ? sda : 0;
+                win_main = win_sda ? rd16(((u32)rd16(win_sda + 0x10) << 4) + 0x16) : 0;
+                win_ask = 0; win_back = back;
+                AX(r) = 1;
+            }
+        }
+    }
+    rlock_drop(&video_lock);
+}
+
 static void video_console_attr_(const char *title, const char *msg, u16 attr);
 void video_console_attr(const char *title, const char *msg, u16 attr) { rlock_take(&video_lock); video_console_attr_(title, msg, attr); rlock_drop(&video_lock); }
 static void video_console_attr_(const char *title, const char *msg, u16 attr)

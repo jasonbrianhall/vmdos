@@ -26,6 +26,7 @@ static int present;
 
 int mouse_present(void) { return present; }
 
+int video_window_mouse(int abs, int *x, int *y, int b, int mods);
 /* A tablet (absolute pointer: QEMU's usb-tablet, virt-manager's default):
    where the host's pointer is, 0..32767 across the screen. vmdos's INT 33h
    pointer goes there; a driver or game on the PS/2 port (CuteMouse) gets
@@ -36,6 +37,7 @@ static int abs_px = -1, abs_py;
 void mouse_absolute(int x, int y, int b)
 {
     int video_select_mouse(int abs, int x, int y, int b, int mods), vkbd_mods(void);
+    if (video_window_mouse(1, &x, &y, b, vkbd_mods())) return;   /* DOS in a window: the desktop's arrow (video.c) */
     if (video_select_mouse(1, x, y, b, vkbd_mods())) return;   /* Ctrl+Shift+drag: copy (video.c) */
     abs_x = x; abs_y = y;
     raw_buttons = b & 7;
@@ -49,6 +51,7 @@ void mouse_absolute(int x, int y, int b)
 void mouse_input(int dx, int dy, int b)
 {
     int video_select_mouse(int abs, int x, int y, int b, int mods), vkbd_mods(void);
+    if (video_window_mouse(0, &dx, &dy, b, vkbd_mods())) return;
     if (video_select_mouse(0, dx, dy, b, vkbd_mods())) return;
     raw_dx += dx;
     raw_dy += dy;

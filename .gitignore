@@ -19,3 +19,7 @@ build-486/
 deps/
 tests/*hdmi/t
 tests/*hdmi/test.log
+tests/xf9p/t
+tests/xf9p/xf9p_body.h
+tests/xf9p/*.img
+tests/xf9p/*.out

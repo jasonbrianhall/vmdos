@@ -43,6 +43,12 @@ void fs9p_dos_gone(void);
 int lx9p_open(int n, int rw, int letter, int* rw_out, char* name, int name_n);
 void lx9p_close(int h);
 void lx9p_serve(int h, const u8* tx, u8* rx, u32 cap);
+// exFAT partitions the same way (VMDOSNET X: XF1 [/RW]): xf9p.c. Their numbers
+// are from XFN on here, their handles from XFH on
+int xf9p_open(int n, int rw, int letter, int* rw_out, char* name, int name_n);
+void xf9p_close(int h);
+void xf9p_serve(int h, const u8* tx, u8* rx, u32 cap);
+int kh_xf_get(int i, int* dev, int* num, u64* start, u64* size, char* disk, int disk_n);
 int kh_lx_scan(void);
 int kh_lx_get(int i, int* dev, int* num, u64* start, u64* size, char* label, char* disk, int disk_n);
 int kh_lx_in_drive(int dev, u64 start);
@@ -99,6 +105,7 @@ struct W {                                     // a message being built
 
 // ---- the devices: one virtqueue, a big request slot (reads, writes,
 // listings) and NSLOT small ones sent together (attributes of a listing)
+const int XFN = 1000, XFH = 100;               // exFAT's (xf9p.c) numbers and handles, among LXn's
 const int MAXDEV = 8, NSLOT = 16, NFIDFREE = 128;
 const u32 SLOT = 8192;
 const u32 MSIZE = 135168;                      // 128 KiB of data per read or write, and headers
@@ -143,7 +150,7 @@ void post(Dev& d, int s)
     u8 *tx = txp(d, s), *rx = rxp(d, s);
     rx[4] = 0;
     if (d.local) {                             // answered here and now
-        if (!d.broken) lx9p_serve(d.lxh, tx, rx, s < 0 ? MSIZE : SLOT);   // (the buffers' sizes)
+        if (!d.broken) (d.lxh >= XFH ? xf9p_serve : lx9p_serve)(d.lxh >= XFH ? d.lxh - XFH : d.lxh, tx, rx, s < 0 ? MSIZE : SLOT);   // (the buffers' sizes)
         return;
     }
     if (d.tcp) {
@@ -2276,6 +2283,19 @@ void list(u32 out)
         if (int l = kh_lx_in_drive(dev, start)) n += snprintf(b + n, sizeof b - n, " - in %c:", l);
         n += snprintf(b + n, sizeof b - n, "\r\n");
     }
+    lxs = 0;                                        // and exFAT's, VMDOSNET X: XFn
+    for (int i = 0; n < 900; i++) {
+        int dev, num;
+        u64 start, size;
+        char disk[64];
+        if (kh_xf_get(i, &dev, &num, &start, &size, disk, sizeof disk)) break;
+        if (!lxs++) n += snprintf(b + n, sizeof b - n, "exFAT (VMDOSNET V: XFn [/RW]):\r\n");
+        u32 mb = (u32)div64(size, 2048);
+        n += snprintf(b + n, sizeof b - n, "  XF%-3d %5u %s %s", i + 1, mb >= 10240 ? mb / 1024 : mb, mb >= 10240 ? "GB" : "MB", disk);
+        if (num) n += snprintf(b + n, sizeof b - n, " part %d", num);
+        if (int l = kh_lx_in_drive(dev, start)) n += snprintf(b + n, sizeof b - n, " - in %c:", l);
+        n += snprintf(b + n, sizeof b - n, "\r\n");
+    }
     if (n > 1000) n = 1000;
     if (nblk) n += snprintf(b + n, sizeof b - n, "File cache %u KiB\r\n", nblk * BLK / 1024);
     b[n++] = '$';
@@ -2352,28 +2372,30 @@ bool dev_in_use(int dv)
     return false;
 }
 
+void loc_close(int h) { if (h >= XFH) xf9p_close(h - XFH); else lx9p_close(h); }
 // a TCP connection or a Linux file system no drive has any more: let go
 void dev_release(int dv)
 {
     Dev& d = devs[dv];
     if (d.gone || dev_in_use(dv)) return;
     if (d.tcp) tcp9p_close(d.conn);
-    else if (d.local) lx9p_close(d.lxh);
+    else if (d.local) loc_close(d.lxh);
     else return;
     d.gone = true;
     d.up = false;
 }
 
-// "LX2" (any case): 2; else 0
+// "LX2" (any case): 2; "XF2" (exFAT): XFN + 2; else 0
 int lx_tag(const char* t)
 {
-    if (up(t[0]) != 'L' || up(t[1]) != 'X' || t[2] < '1' || t[2] > '9') return 0;
+    bool xf = up(t[0]) == 'X' && up(t[1]) == 'F';
+    if ((!xf && (up(t[0]) != 'L' || up(t[1]) != 'X')) || t[2] < '1' || t[2] > '9') return 0;
     int n = 0;
     for (t += 2; *t; t++) {
         if (*t < '0' || *t > '9' || n > 99) return 0;
         n = n * 10 + (*t - '0');
     }
-    return n;
+    return xf ? XFN + n : n;
 }
 
 // Linux file system LXn of vmdos's disks (kind 2, or kind 0 with tag LXn),
@@ -2382,23 +2404,24 @@ int lx_dev(int n, bool want_rw, int letter, bool* rw)
 {
     int rwo = 0;
     char name[48];
-    int h = lx9p_open(n, want_rw, letter, &rwo, name, sizeof name);
+    int h = n > XFN ? xf9p_open(n - XFN, want_rw, letter, &rwo, name, sizeof name) : lx9p_open(n, want_rw, letter, &rwo, name, sizeof name);
     if (h < 0) return h;
+    if (n > XFN) h += XFH;
     *rw = rwo != 0;
     for (int i = 0; i < ndev; i++)
         if (devs[i].local && !devs[i].gone && devs[i].lxh == h) {   // a drive has it already: the same device
-            lx9p_close(h);
+            loc_close(h);
             return i;
         }
     int dv = -1;
     for (int i = 0; i < ndev; i++) if ((devs[i].tcp || devs[i].local) && devs[i].gone) { dv = i; break; }
-    if (dv < 0) { if (ndev == MAXDEV) { lx9p_close(h); return -12; } dv = ndev; }
+    if (dv < 0) { if (ndev == MAXDEV) { loc_close(h); return -12; } dv = ndev; }
     Dev& d = devs[dv];
     u8 *btx = d.btx, *brx = d.brx, *stx = d.stx, *srx = d.srx;
     memset(&d, 0, sizeof d);
     d.btx = btx ? btx : (u8*)phys_try_alloc(MSIZE); d.brx = brx ? brx : (u8*)phys_try_alloc(MSIZE);
     d.stx = stx ? stx : (u8*)phys_try_alloc(NSLOT * SLOT); d.srx = srx ? srx : (u8*)phys_try_alloc(NSLOT * SLOT);
-    if (!d.btx || !d.brx || !d.stx || !d.srx) { lx9p_close(h); return -5; }
+    if (!d.btx || !d.brx || !d.stx || !d.srx) { loc_close(h); return -5; }
     d.local = true;
     d.lxh = h;
     d.lxn = n;
@@ -2407,7 +2430,7 @@ int lx_dev(int n, bool want_rw, int letter, bool* rw)
     d.tag[sizeof d.tag - 1] = 0;
     if (dv == ndev) ndev++;
     if (!dev_attach(d)) {
-        lx9p_close(h);
+        loc_close(h);
         d.gone = true;
         return -4;
     }

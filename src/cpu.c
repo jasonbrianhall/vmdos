@@ -723,6 +723,7 @@ void reboot(void)
 {
     fs9p_flush_all();
     lx9p_quiesce();
+    xf9p_quiesce();
     kh_ext4_down(1);
     disk_flush();
     cli();
