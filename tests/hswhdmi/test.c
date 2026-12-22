@@ -340,6 +340,7 @@ int main(void)
     /* past 2x on the HDMI pipe (1438/640): refused, nothing touched; drawn
        at 960x600 it fits both pipes */
     nw = 0;
+    max_scale = 200; max_scale_b = 200;                              /* the limits, when asked for */
     CHECK(scaler_got->show(0, 0, 640, 400, 171, 0, 1024, 768) != 0 && !sc_on && R(PF_CTL(0)) == 0, "2.25x refused");
     max_scale_b = 150;
     CHECK(scaler_got->show(0, 0, 960, 600, 171, 0, 1024, 768) != 0 && !sc_on, "960x600: 1.8x on pipe B refused at 1.5");
@@ -393,6 +394,14 @@ int main(void)
 
     /* lid closed: the firmware's pipe A feeds HDMI through its own fitter
        (1366x768 -> 1920x1080); the 4:3 box maps through that window */
+    /* the lid closed after boot: the firmware switched the panel's pipe off;
+       by default (no limits) scaling is still taken, never refused for it */
+    max_scale = 800; max_scale_b = 800;
+    scaler_got->show(0, 0, 1366, 768, 0, 0, 1366, 768);
+    W(PIPECONF_EDP, R(PIPECONF_EDP) & ~PIPECONF_ENABLE);
+    CHECK(scaler_got->show(0, 0, 640, 400, 171, 0, 1024, 768) == 0 && sc_on, "panel pipe off: still scaled");
+    CHECK(!(R(PIPECONF_EDP) & PIPECONF_ENABLE), "the panel's pipe left off");
+    scaler_got->show(0, 0, 1366, 768, 0, 0, 1366, 768);
     lit = 0; adopted = 0; lport = lpipe = lpll = -1; lp_saved = 0; sc_on = 0; src_pipe = -1; full_w = 0;
     make_chip();
     W(DDI_FUNC_CTL_EDP, 0); W(PIPECONF_EDP, 0);

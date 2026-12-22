@@ -39,8 +39,9 @@
    VMMOD hswhdmi off        HDMI off (the low-power watermarks back)
    VMMOD hswhdmi regs       the registers it set, as they read now
    VMMOD hswhdmi on maxscale=250   GPU scaling stretches up to 2.5x (200)
-                            on pipe A; maxscaleb= on pipes B/C (200;
-                            150 keeps the lid-open HDMI mirror straight)
+                            on pipe A (no limit unless asked); maxscaleb= on
+                            pipes B/C (150 keeps a lid-open HDMI mirror
+                            straight: vmdos scales what's past it)
 
    It also offers vmdos its panel fitter for scaling (vmd_kapi.video_scaler):
    with scale=gpu, or Ctrl+Shift+F8's "GPU scaling" step, vmdos draws the
@@ -230,13 +231,13 @@ static u32 o_pf_ctl, o_pf_pos, o_pf_sz, o_off, o_edp, o_ips;   /* the panel pipe
 /* The most the fitter stretches, in hundredths: past about 2x the HDMI
    picture came out of step (2.25x/2.7x broke, 1.92x and 1.4x were fine);
    vmdos then draws the picture larger. VMMOD hswhdmi maxscale=n */
-static u32 max_scale = 200;
+static u32 max_scale = 800;                                        /* off unless asked (maxscale=) */
 /* Pipes B and C have a smaller fitter (Ivy Bridge on: 3x3 only): the HDMI
    mirror on pipe B came out sheared at 1.8x-2.25x, right at 1.4x; pipe A
    was right at 2x on either screen. Same limit as pipe A by default (GPU
    scaling stays on; close the lid for a clean HDMI picture, on pipe A);
    VMMOD hswhdmi on maxscaleb=150 to have vmdos scale the mirror instead. */
-static u32 max_scale_b = 200;
+static u32 max_scale_b = 800;                                      /* off unless asked (maxscaleb=) */
 static struct mode cur;
 static u32 saved_lp[3];
 static int lp_saved;
@@ -1197,16 +1198,21 @@ static int scale_set(void)
         DDI_FUNC_EDP_INPUT(rd(DDI_FUNC_CTL_EDP)) == 0) {
         /* A_ON -> A_ONOFF with the eDP pipe stopped, as Linux sets it only
            with the pipe off (live, the panel scans out of step) */
+        int was = !!(rd(PIPECONF_EDP) & PIPECONF_ENABLE);           /* off with the lid closed: left off */
         edp_pipe(0);
         wrp(DDI_FUNC_CTL_EDP, (o_edp & ~(7u << 12)) | (4u << 12));
         pipe_window_(p, x, y, w, h);
-        edp_pipe(1);
+        if (was) edp_pipe(1);
     } else {
         pipe_window(p, x, y, w, h);
     }
-    u32 dsl = rd(PIPEDSL(p)) & 0x1FFF, moving = 0;
-    for (int i = 0; i < 2000 && !moving; i++) { udelay(10); moving = (rd(PIPEDSL(p)) & 0x1FFF) != dsl; }
-    if (!moving) { say("GPU scaling: pipe %c stopped: back to vmdos's scaling", 'A' + p); return -1; }
+    /* A pipe the firmware switched off (the lid closed: the panel off) is
+       set up all the same, for when it comes back; only logged */
+    if (rd(conf_of(p)) & PIPECONF_ENABLE) {
+        u32 dsl = rd(PIPEDSL(p)) & 0x1FFF, moving = 0;
+        for (int i = 0; i < 2000 && !moving; i++) { udelay(10); moving = (rd(PIPEDSL(p)) & 0x1FFF) != dsl; }
+        if (!moving) say("GPU scaling: pipe %c's scanline doesn't move", 'A' + p);
+    }
     if (hd) pipe_window(lpipe, hx, hy, hww, hh);
     if (!sc_on) say("GPU scaling on: %ux%u -> %ux%u at %u,%u (pipe %c%s)", sc_a[2], sc_a[3], w, h, x, y, 'A' + p,
                     lit && !adopted ? ", HDMI too" : "");
