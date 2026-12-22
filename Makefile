@@ -417,11 +417,12 @@ C_ONLY_MAP   += $(if $(LYNX_EXE),$(LYNX_EXE)=VMDOS/NET/LYNX.EXE third_party/lynx
 # loadable modules (VMMOD LOAD name) in C:\LIB\MODULES, a folder for each kind
 # (NIC, WIFI, VIDEO, ...: VMMOD looks in every folder there), firmware for
 # them in C:\LIB\FIRMWARE
-C_ONLY_DEPS  += $(BUILD)/modules/ATH9K.VMD $(BUILD)/modules/RTLWIFI.VMD $(BUILD)/modules/HSWHDMI.VMD $(BUILD)/modules/NVHDMI.VMD dos/lib/FIRMWARE.TXT
+C_ONLY_DEPS  += $(BUILD)/modules/ATH9K.VMD $(BUILD)/modules/RTLWIFI.VMD $(BUILD)/modules/HSWHDMI.VMD $(BUILD)/modules/NVHDMI.VMD $(BUILD)/modules/RADHDMI.VMD dos/lib/FIRMWARE.TXT
 C_ONLY_MAP   += $(BUILD)/modules/ATH9K.VMD=LIB/MODULES/WIFI/ATH9K.VMD dos/lib/FIRMWARE.TXT=LIB/FIRMWARE/README.TXT \
                 $(BUILD)/modules/RTLWIFI.VMD=LIB/MODULES/WIFI/RTLWIFI.VMD \
                 $(BUILD)/modules/HSWHDMI.VMD=LIB/MODULES/VIDEO/HSWHDMI.VMD \
-                $(BUILD)/modules/NVHDMI.VMD=LIB/MODULES/VIDEO/NVHDMI.VMD
+                $(BUILD)/modules/NVHDMI.VMD=LIB/MODULES/VIDEO/NVHDMI.VMD \
+                $(BUILD)/modules/RADHDMI.VMD=LIB/MODULES/VIDEO/RADHDMI.VMD
 # Firmware put on C: as it is: dos/lib/firmware/<Linux path>, uncompressed
 # (e.g. dos/lib/firmware/rtlwifi/rtl8723befw_36.bin -> C:\LIB\FIRMWARE\rtlwifi\...)
 FIRMWARE_FILES := $(shell find dos/lib/firmware -type f 2>/dev/null)
@@ -941,6 +942,12 @@ modules: $(BUILD)/modules/HSWHDMI.VMD
 $(BUILD)/modules/NVHDMI.VMD: $(BUILD)/modules/nvhdmi/nvhdmi.o $(BUILD)/modules/vmdlib.o
 	ld -m elf_i386 -r -o $@ $^ $(LIBGCC)
 modules: $(BUILD)/modules/NVHDMI.VMD
+
+# RADHDMI.VMD: the same for AMD Radeons (Ryzen graphics, RX 5000 on):
+# modules/radhdmi, from Linux amdgpu.
+$(BUILD)/modules/RADHDMI.VMD: $(BUILD)/modules/radhdmi/radhdmi.o $(BUILD)/modules/vmdlib.o
+	ld -m elf_i386 -r -o $@ $^ $(LIBGCC)
+modules: $(BUILD)/modules/RADHDMI.VMD
 
 # WIFISIM.VMD: ATH9K.VMD's 802.11 side tested on a pretend card and access
 # point (modules/wifisim), for QEMU with -device pcnet. Not put on C:.

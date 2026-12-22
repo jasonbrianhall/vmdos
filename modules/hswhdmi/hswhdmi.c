@@ -136,6 +136,8 @@ typedef uint64_t u64;
 #define DSPSTRIDE(p)            (0x70188u + 0x1000u * (p))
 #define DSPSURF(p)              (0x7019Cu + 0x1000u * (p))
 #define DSPOFFSET(p)            (0x701A4u + 0x1000u * (p))
+#define IPS_CTL                 0x43408             /* Haswell ULT: pipe A's pixel store (Intermediate Pixel Storage) */
+#define  IPS_ENABLE             (1u << 31)
 #define PF_CTL(p)               (0x68080u + 0x800u * (p))
 #define  PF_ENABLE              (1u << 31)
 #define  PF_PIPE_SEL(p)         ((u32)(p) << 29)
@@ -221,7 +223,7 @@ static int hfit;                        /* ... through its panel fitter */
 static int sc_on;
 static u32 sc_a[8];                     /* what video.c asked: sx sy sw sh dx dy dw dh */
 static u32 full_w, full_h;              /* the framebuffer: the panel pipe's source before scaling */
-static u32 o_pf_ctl, o_pf_pos, o_pf_sz, o_off, o_edp;   /* the panel pipe as it was */
+static u32 o_pf_ctl, o_pf_pos, o_pf_sz, o_off, o_edp, o_ips;   /* the panel pipe as it was */
 static struct mode cur;
 static u32 saved_lp[3];
 static int lp_saved;
@@ -1097,26 +1099,39 @@ static int hdmi_on(void)
    Haswell's eDP on pipe A has a fitter only on the power well's path
    (TRANS_DDI_EDP_INPUT_A_ONOFF; Linux: intel_ddi_transcoder_func_reg_val):
    switched to it while scaling, back after. */
-/* The eDP transcoder's pipe stopped (0) or started (1); the port and its
-   link stay up meanwhile (the panel shows a frame of nothing) */
-static void edp_pipe(int on)
+/* The transcoder a pipe feeds (its PIPECONF): the eDP one for pipe A when
+   eDP takes pipe A's picture, else the pipe's own */
+static u32 conf_of(int p)
 {
-    u32 v = rd(PIPECONF_EDP);
+    u32 e = rd(DDI_FUNC_CTL_EDP);
+    if (p == 0 && (e & DDI_FUNC_ENABLE) && (rd(PIPECONF_EDP) & PIPECONF_ENABLE) &&
+        (DDI_FUNC_EDP_INPUT(e) == 0 || DDI_FUNC_EDP_INPUT(e) == 4)) return PIPECONF_EDP;
+    return PIPECONF(p);
+}
+/* A pipe stopped (0) or started (1) around a change of its source size or
+   fitter: Linux changes those only in a modeset, with the pipe off (live,
+   the screen scans out of step). The port and its link stay up meanwhile:
+   a frame of nothing. */
+static void pipe_run(u32 conf, int on)
+{
+    u32 v = rd(conf) & ~PIPECONF_ACTIVE;                            /* (read-only) */
     if (on) {
-        wrp(PIPECONF_EDP, v | PIPECONF_ENABLE);
-        if (wait_bits(PIPECONF_EDP, PIPECONF_ACTIVE, PIPECONF_ACTIVE, 100000)) say("eDP pipe won't start (%08x)", rd(PIPECONF_EDP));
+        wrp(conf, v | PIPECONF_ENABLE);
+        if (wait_bits(conf, PIPECONF_ACTIVE, PIPECONF_ACTIVE, 100000)) say("pipe (%05x) won't start (%08x)", conf, rd(conf));
     } else {
-        wrp(PIPECONF_EDP, v & ~PIPECONF_ENABLE);
-        if (wait_bits(PIPECONF_EDP, PIPECONF_ACTIVE, 0, 100000)) say("eDP pipe won't stop (%08x)", rd(PIPECONF_EDP));
+        if (!(v & PIPECONF_ENABLE)) return;
+        wrp(conf, v & ~PIPECONF_ENABLE);
+        if (wait_bits(conf, PIPECONF_ACTIVE, 0, 100000)) say("pipe (%05x) won't stop (%08x)", conf, rd(conf));
     }
 }
+static void edp_pipe(int on) { pipe_run(PIPECONF_EDP, on); }
 static void fit_window(u32 bx, u32 by, u32 bw, u32 bh, u32 *x, u32 *y, u32 *w, u32 *h)
 {
     /* the box (framebuffer pixels) in an output whose whole-framebuffer window is bx,by,bw,bh */
     *x = bx + sc_a[4] * bw / full_w;  *y = by + sc_a[5] * bh / full_h;
     *w = (sc_a[6] * bw / full_w) & ~1u; *h = (sc_a[7] * bh / full_h) & ~1u;
 }
-static void pipe_window(int p, u32 x, u32 y, u32 w, u32 h)
+static void pipe_window_(int p, u32 x, u32 y, u32 w, u32 h)
 {
     wr(TR(p, PIPESRC), (sc_a[2] - 1) << 16 | (sc_a[3] - 1));
     wr(DSPOFFSET(p), sc_a[1] << 16 | sc_a[0]);
@@ -1127,11 +1142,23 @@ static void pipe_window(int p, u32 x, u32 y, u32 w, u32 h)
     wrp(PF_WIN_SZ(p), w << 16 | h);
     wrp(DSPSURF(p), rd(DSPSURF(p)));                                /* the plane's registers take effect */
 }
+static void pipe_window(int p, u32 x, u32 y, u32 w, u32 h)
+{
+    u32 conf = conf_of(p);
+    int was = !!(rd(conf) & PIPECONF_ENABLE);
+    pipe_run(conf, 0);
+    pipe_window_(p, x, y, w, h);
+    if (was) pipe_run(conf, 1);
+}
 static int scale_set(void)
 {
     int p = src_pipe;
     if (!sc_on) { o_pf_ctl = rd(PF_CTL(p)); o_pf_pos = rd(PF_WIN_POS(p)); o_pf_sz = rd(PF_WIN_SZ(p));
-                  o_off = rd(DSPOFFSET(p)); o_edp = rd(DDI_FUNC_CTL_EDP); }
+                  o_off = rd(DSPOFFSET(p)); o_edp = rd(DDI_FUNC_CTL_EDP); o_ips = p == 0 ? rd(IPS_CTL) : 0; }
+    if (p == 0 && (rd(IPS_CTL) & IPS_ENABLE)) {                     /* Linux: hsw_disable_ips before changing pipe A */
+        wrp(IPS_CTL, 0);
+        mdelay(20);                                                 /* a frame */
+    }
     if (power_well_on()) return -1;                                 /* pipe A's fitter is in it */
     u32 bx = 0, by = 0, bw = full_w, bh = full_h;                   /* its output: the framebuffer as is, */
     if (o_pf_ctl & PF_ENABLE) {                                     /* or through the firmware's fitter */
@@ -1145,7 +1172,7 @@ static int scale_set(void)
            with the pipe off (live, the panel scans out of step) */
         edp_pipe(0);
         wrp(DDI_FUNC_CTL_EDP, (o_edp & ~(7u << 12)) | (4u << 12));
-        pipe_window(p, x, y, w, h);
+        pipe_window_(p, x, y, w, h);
         edp_pipe(1);
     } else {
         pipe_window(p, x, y, w, h);
@@ -1167,21 +1194,31 @@ static int scale_set(void)
 static void scale_off(void)
 {
     int p = src_pipe;
+    u32 conf = conf_of(p);
+    int was = !!(rd(conf) & PIPECONF_ENABLE);
+    pipe_run(conf, 0);                                              /* stopped while it changes back */
     wr(TR(p, PIPESRC), (full_w - 1) << 16 | (full_h - 1));
     wr(DSPOFFSET(p), o_off);
-    int sw_edp = p == 0 && (o_edp & DDI_FUNC_ENABLE) && rd(DDI_FUNC_CTL_EDP) != o_edp;
-    if (sw_edp) edp_pipe(0);                                        /* back to A_ON, stopped as going */
     wr(PF_CTL(p), o_pf_ctl);                                        /* size last: it takes them */
     wr(PF_WIN_POS(p), o_pf_pos); wrp(PF_WIN_SZ(p), o_pf_sz);
-    if (sw_edp) { wrp(DDI_FUNC_CTL_EDP, o_edp); edp_pipe(1); }
+    if (p == 0 && (o_edp & DDI_FUNC_ENABLE) && rd(DDI_FUNC_CTL_EDP) != o_edp) wrp(DDI_FUNC_CTL_EDP, o_edp);
     wrp(DSPSURF(p), rd(DSPSURF(p)));
+    if (was) pipe_run(conf, 1);
     if (lit && !adopted && lpipe >= 0 && lpipe != p) {
+        u32 hc = conf_of(lpipe);
+        pipe_run(hc, 0);
         wr(TR(lpipe, PIPESRC), (full_w - 1) << 16 | (full_h - 1));
         wr(DSPOFFSET(lpipe), o_off);
         if (hfit) { wr(PF_CTL(lpipe), PF_ENABLE | PF_FILTER_MED_3x3 | PF_PIPE_SEL(lpipe));
                     wr(PF_WIN_POS(lpipe), hw_x << 16 | hw_y); wrp(PF_WIN_SZ(lpipe), hw_w << 16 | hw_h); }
         else { wr(PF_CTL(lpipe), 0); wr(PF_WIN_POS(lpipe), 0); wrp(PF_WIN_SZ(lpipe), 0); }
         wrp(DSPSURF(lpipe), rd(DSPSURF(lpipe)));
+        pipe_run(hc, 1);
+    }
+    if (p == 0 && (o_ips & IPS_ENABLE)) {                           /* Linux: hsw_enable_ips, a frame later */
+        mdelay(20);
+        wrp(IPS_CTL, IPS_ENABLE);
+        wait_bits(IPS_CTL, IPS_ENABLE, IPS_ENABLE, 50000);
     }
     if (sc_on) say("GPU scaling off");
     sc_on = 0;
@@ -1300,13 +1337,16 @@ static int control(int op, void *vbuf, unsigned len)
                  "DDI_FUNC_CTL %08x PIPECONF %08x PIPESRC %08x PIPEDSL %04x\r\n"
                  "HTOTAL %08x VTOTAL %08x PF_CTL %08x PF_SZ %08x\r\n"
                  "DSPCNTR %08x DSPSURF %08x DIP_CTL %08x WM0 %08x WM_LP %08x %08x %08x\r\n"
-                 "AUD_PIN_ELD_CP_VLD %08x AUD_CFG %08x  eDP FUNC %08x",
+                 "AUD_PIN_ELD_CP_VLD %08x AUD_CFG %08x  eDP FUNC %08x\r\n"
+                 "pipe A: PIPECONF_EDP %08x PIPESRC %08x PF %08x %08x %08x DSPCNTR %08x OFFSET %08x STRIDE %u IPS %08x%s",
                  rd(PWR_WELL_CTL2), rd(LCPLL_CTL), rd(WRPLL_CTL(0)), rd(WRPLL_CTL(1)),
                  rd(PORT_CLK_SEL(port)), rd(DDI_BUF_CTL(port)), rd(TRANS_CLK_SEL(p)),
                  rd(TR(p, DDI_FUNC_CTL)), rd(PIPECONF(p)), rd(TR(p, PIPESRC)), rd(PIPEDSL(p)) & 0x1FFF,
                  rd(TR(p, HTOTAL)), rd(TR(p, VTOTAL)), rd(PF_CTL(p)), rd(PF_WIN_SZ(p)),
                  rd(DSPCNTR(p)), rd(DSPSURF(p)), rd(TR(p, DIP_CTL)), rd(WM0_PIPE(p)), rd(WM_LP(1)), rd(WM_LP(2)), rd(WM_LP(3)),
-                 rd(AUD_PIN_ELD_CP_VLD), rd(AUD_CFG(p)), rd(DDI_FUNC_CTL_EDP));
+                 rd(AUD_PIN_ELD_CP_VLD), rd(AUD_CFG(p)), rd(DDI_FUNC_CTL_EDP),
+                 rd(PIPECONF_EDP), rd(TR(0, PIPESRC)), rd(PF_CTL(0)), rd(PF_WIN_POS(0)), rd(PF_WIN_SZ(0)), rd(DSPCNTR(0)),
+                 rd(DSPOFFSET(0)), rd(DSPSTRIDE(0)), rd(IPS_CTL), sc_on ? " (GPU scaling on)" : "");
         return 0;
     }
     parse_args(!strncmp(cmd, "on", 2) ? cmd + 2 : cmd);

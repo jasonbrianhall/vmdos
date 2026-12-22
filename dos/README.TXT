@@ -73,6 +73,9 @@ DOS COMMANDS (in C:\VMDOS, on the PATH)
   VMMOD LOAD NVHDMI     NVIDIA cards (GeForce 600 to RTX 40): sound on the HDMI
                           monitor (Ctrl+Shift+F2 picks it); VMMOD NVHDMI shows
                           what it did, VMMOD NVHDMI OFF, VMMOD NVHDMI ON FORCE
+  VMMOD LOAD RADHDMI    AMD Radeons (Ryzen graphics, RX 5000 to RX 7000): the
+                          same; VMMOD RADHDMI, VMMOD RADHDMI OFF. Both can be
+                          loaded, for a machine with one of each
   VMWIFI                Pick a wireless network and join it (any wireless driver):
                           VMWIFI "name" passphrase, /L lists, /S status, /D leaves
   VMSB 16 | PRO         Sound Blaster 16 or Pro (VMSB alone shows which)

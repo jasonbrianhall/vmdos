@@ -50,7 +50,8 @@ uint32_t test_rd(uint32_t r)
     if (r == GMBUS2) return gm_pin == monitor_pin ? GMBUS_HW_RDY | GMBUS_HW_WAIT_PHASE : GMBUS_SATOER;
     if (r == GMBUS3) { uint32_t v = 0; for (int k = 0; k < 4; k++) v |= (uint32_t)fake_edid[(gm_pos + k) & 255] << (8 * k); gm_pos += 4; return v; }
     if (r == PIPEDSL(0) || r == PIPEDSL(1) || r == PIPEDSL(2)) { static uint32_t n; return n++ & 0x1FFF; }
-    if ((r == PIPECONF(1) || r == PIPECONF(2) || r == PIPECONF_EDP) && (R(r) & PIPECONF_ENABLE)) return R(r) | PIPECONF_ACTIVE;
+    if ((r == PIPECONF(0) || r == PIPECONF(1) || r == PIPECONF(2) || r == PIPECONF_EDP) && (R(r) & PIPECONF_ENABLE)) return R(r) | PIPECONF_ACTIVE;
+    if (r == PIPECONF(0)) return R(r) & ~PIPECONF_ACTIVE;
     if (r == PIPECONF_EDP) return R(r) & ~PIPECONF_ACTIVE;
     if (r == DDI_BUF_CTL(1) && !(R(r) & DDI_BUF_ENABLE)) return R(r) | DDI_BUF_IS_IDLE;
     return R(r);
@@ -60,6 +61,7 @@ void test_wr(uint32_t r, uint32_t v)
     if (nw < 8192) { wlog[nw][0] = r; wlog[nw][1] = v; nw++; }
     if (r == GMBUS0) gm_pin = (int)(v & 0xFF);
     if (r == GMBUS1 && (v & GMBUS_SW_RDY) && (v & GMBUS_CYCLE_INDEX)) gm_pos = (int)((v >> 8) & 0xFF);
+    if (r == PIPECONF(0) || r == PIPECONF(1) || r == PIPECONF(2) || r == PIPECONF_EDP) v &= ~PIPECONF_ACTIVE;   /* read-only */
     if (r == PWR_WELL_CTL2) v = (v & PWR_WELL_REQ) ? v | PWR_WELL_STATE : v & ~PWR_WELL_STATE;
     W(r, v);
 }
@@ -389,10 +391,20 @@ int main(void)
     W(PF_CTL(0), PF_ENABLE | PF_FILTER_MED_3x3); W(PF_WIN_POS(0), 0); W(PF_WIN_SZ(0), 1920u << 16 | 1080u);
     strcpy(buf, "on auto"); ctl_fn(VMD_CTL_SET, buf, sizeof buf);
     CHECK(adopted, "adopted");
+    nw = 0;
     r = scaler_got->show(0, 0, 640, 400, 171, 0, 1024, 768);
     CHECK(r == 0 && R(PF_WIN_SZ(0)) == ((1024u * 1920 / 1366 & ~1u) << 16 | 1080u) && (R(PF_WIN_POS(0)) >> 16) == 171u * 1920 / 1366,
           "through the firmware's window: %08x %08x", R(PF_WIN_POS(0)), R(PF_WIN_SZ(0)));
     CHECK(R(DDI_FUNC_CTL_EDP) == 0, "no eDP to switch");
+    {   /* lid closed too: pipe A stopped around the change, running after */
+        int off = -1, sz = -1, on = -1;
+        for (int i = 0; i < nw; i++) {
+            if (wlog[i][0] == PIPECONF(0) && !(wlog[i][1] & PIPECONF_ENABLE) && off < 0) off = i;
+            if (wlog[i][0] == PF_WIN_SZ(0) && off >= 0 && sz < 0) sz = i;
+            if (wlog[i][0] == PIPECONF(0) && (wlog[i][1] & PIPECONF_ENABLE) && sz >= 0 && on < 0) on = i;
+        }
+        CHECK(off >= 0 && off < sz && sz < on && (R(PIPECONF(0)) & PIPECONF_ENABLE), "pipe A: stop %d, fitter %d, start %d", off, sz, on);
+    }
     scaler_got->show(0, 0, 1366, 768, 0, 0, 1366, 768);
     CHECK(R(PF_WIN_SZ(0)) == (1920u << 16 | 1080u) && R(PF_CTL(0)) == (PF_ENABLE | PF_FILTER_MED_3x3), "the firmware's fitter back");
 
