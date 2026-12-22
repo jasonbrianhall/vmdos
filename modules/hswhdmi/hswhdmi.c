@@ -39,9 +39,9 @@
    VMMOD hswhdmi off        HDMI off (the low-power watermarks back)
    VMMOD hswhdmi regs       the registers it set, as they read now
    VMMOD hswhdmi on maxscale=250   GPU scaling stretches up to 2.5x (200)
-                            on pipe A (no limit unless asked); maxscaleb= on
-                            pipes B/C (150 keeps a lid-open HDMI mirror
-                            straight: vmdos scales what's past it)
+                            on pipe A (200: past it the picture shears, so
+                            vmdos draws it larger); maxscaleb= on pipes B/C
+                            (200, as pipe A)
 
    It also offers vmdos its panel fitter for scaling (vmd_kapi.video_scaler):
    with scale=gpu, or Ctrl+Shift+F8's "GPU scaling" step, vmdos draws the
@@ -231,13 +231,13 @@ static u32 o_pf_ctl, o_pf_pos, o_pf_sz, o_off, o_edp, o_ips;   /* the panel pipe
 /* The most the fitter stretches, in hundredths: past about 2x the HDMI
    picture came out of step (2.25x/2.7x broke, 1.92x and 1.4x were fine);
    vmdos then draws the picture larger. VMMOD hswhdmi maxscale=n */
-static u32 max_scale = 800;                                        /* off unless asked (maxscale=) */
+static u32 max_scale = 200;                                        /* past it pipe A shears too: drawn larger */
 /* Pipes B and C have a smaller fitter (Ivy Bridge on: 3x3 only): the HDMI
    mirror on pipe B came out sheared at 1.8x-2.25x, right at 1.4x; pipe A
    was right at 2x on either screen. Same limit as pipe A by default (GPU
    scaling stays on; close the lid for a clean HDMI picture, on pipe A);
    VMMOD hswhdmi on maxscaleb=150 to have vmdos scale the mirror instead. */
-static u32 max_scale_b = 800;                                      /* off unless asked (maxscaleb=) */
+static u32 max_scale_b = 200;                                      /* as pipe A: GPU scaling stays the card's */
 static struct mode cur;
 static u32 saved_lp[3];
 static int lp_saved;

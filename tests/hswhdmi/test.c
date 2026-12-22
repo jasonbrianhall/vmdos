@@ -395,11 +395,11 @@ int main(void)
     /* lid closed: the firmware's pipe A feeds HDMI through its own fitter
        (1366x768 -> 1920x1080); the 4:3 box maps through that window */
     /* the lid closed after boot: the firmware switched the panel's pipe off;
-       by default (no limits) scaling is still taken, never refused for it */
-    max_scale = 800; max_scale_b = 800;
+       not a reason to refuse (1280x720 to the screen: pipe B at 1.5x, in its limit) */
+    max_scale = 200; max_scale_b = 200;                              /* the defaults */
     scaler_got->show(0, 0, 1366, 768, 0, 0, 1366, 768);
     W(PIPECONF_EDP, R(PIPECONF_EDP) & ~PIPECONF_ENABLE);
-    CHECK(scaler_got->show(0, 0, 640, 400, 171, 0, 1024, 768) == 0 && sc_on, "panel pipe off: still scaled");
+    CHECK(scaler_got->show(0, 0, 1280, 720, 0, 0, 1366, 768) == 0 && sc_on, "panel pipe off: still scaled");
     CHECK(!(R(PIPECONF_EDP) & PIPECONF_ENABLE), "the panel's pipe left off");
     scaler_got->show(0, 0, 1366, 768, 0, 0, 1366, 768);
     lit = 0; adopted = 0; lport = lpipe = lpll = -1; lp_saved = 0; sc_on = 0; src_pipe = -1; full_w = 0;
@@ -411,6 +411,10 @@ int main(void)
     W(PF_CTL(0), PF_ENABLE | PF_FILTER_MED_3x3); W(PF_WIN_POS(0), 0); W(PF_WIN_SZ(0), 1920u << 16 | 1080u);
     strcpy(buf, "on auto"); ctl_fn(VMD_CTL_SET, buf, sizeof buf);
     CHECK(adopted, "adopted");
+    CHECK(scaler_got->show(0, 0, 640, 400, 171, 0, 1024, 768) != 0, "lid closed: 2.25x on pipe A refused by default (drawn larger)");
+    CHECK(scaler_got->show(0, 0, 960, 600, 171, 0, 1024, 768) == 0 && sc_on, "lid closed: 960x600 (1.5x/1.8x) taken");
+    scaler_got->show(0, 0, 1366, 768, 0, 0, 1366, 768);
+    max_scale = 300;                                                 /* the mapping below at 640x400 */
     nw = 0;
     r = scaler_got->show(0, 0, 640, 400, 171, 0, 1024, 768);
     CHECK(r == 0 && R(PF_WIN_SZ(0)) == ((1024u * 1920 / 1366 & ~1u) << 16 | 1080u) && (R(PF_WIN_POS(0)) >> 16) == 171u * 1920 / 1366,
