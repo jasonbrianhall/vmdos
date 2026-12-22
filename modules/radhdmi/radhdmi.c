@@ -165,7 +165,7 @@ struct link {                                       /* a DIG lit with TMDS */
     struct sink s;
     int ep, on;                                     /* audio endpoint; sound on, by us */
     int our_avi;
-    u32 fw_be, fw_hdmi, fw_gen0, fw_gen1, fw_vbi, fw_db, fw_apkt, fw_acrp;    /* as the firmware left them */
+    u32 fw_be, fw_hdmi, fw_gen0, fw_gen1, fw_vbi, fw_db, fw_apkt, fw_acrp, fw_info0;    /* as the firmware left them */
 };
 static struct link links[6];
 static int nlinks;
@@ -472,7 +472,7 @@ static void find_links(void)
         if (mode != MODE_HDMI && mode != MODE_DVI) continue;
         l->dvi = mode == MODE_DVI;
         l->fw_be = be; l->fw_hdmi = rd(DIG(fe, hdmi)); l->fw_vbi = rd(DIG(fe, vbi)); l->fw_db = rd(DIG(fe, db));
-        l->fw_apkt = rd(DIG(fe, apkt)); l->fw_acrp = rd(DIG(fe, acrp));
+        l->fw_apkt = rd(DIG(fe, apkt)); l->fw_acrp = rd(DIG(fe, acrp)); l->fw_info0 = rd(DIG(fe, info0));
         l->fw_gen0 = rd(DIG(fe, gen0)); l->fw_gen1 = rd(DIG(fe, gen1));
         nlinks++;
     }
@@ -572,9 +572,12 @@ static void hdmi_mode(struct link *l)
     }
     mask(DIG(fe, vbi), 0x1000, 0x31);               /* General Control every frame, null packets; no ACP */
     mask(DIG(fe, gc), 1, 0);                        /* AVMute off */
-    mask(DIG(fe, info0), 0x10, 0x10);               /* the audio InfoFrame, on line 2 */
+/* the audio InfoFrame, in every frame (bit 5), not once: a TV stays
+       silent without it. Firmware that set the port up for HDMI has that
+       bit on, as Linux's amdgpu counts on; for DVI not */
+    mask(DIG(fe, info0), 0x30, 0x30);               /* on line 2 */
     mask(DIG(fe, info1), 0x3F00, 2u << 8);
-    mask(DIG(fe, ainfo), 0x80, 0x80);
+    mask(DIG(fe, ainfo), 0xC0, 0x80);               /* its contents from the audio endpoint, kept up to date */
 
     /* audio packets a line: as many as Linux's radeon and older amdgpu set
        (a port the firmware set up for DVI can have none: silence) */
@@ -663,7 +666,7 @@ static void link_off(struct link *l)                /* sound off, HDMI mode as t
     int fe = l->fe;
     mask(DIG(fe, pkt), 1, 0);
     az_wr(l->ep, AZI_HOT_PLUG, az_rd(l->ep, AZI_HOT_PLUG) & ~(HP_AUDIO_ENABLED | HP_CLOCK_ON));
-    mask(DIG(fe, info0), 0x10, 0);
+    wr(DIG(fe, info0), l->fw_info0);
     mask(DIG(fe, acrp), 1u << 12, 0);
     if (l->our_avi) { wr(DIG(fe, gen0), l->fw_gen0); wr(DIG(fe, gen1), l->fw_gen1); wr(DIG(fe, db), l->fw_db & 0x1000); }
     wr(DIG(fe, vbi), l->fw_vbi);
@@ -722,6 +725,30 @@ static int live(const struct link *l, char *b, unsigned len)
                     rd(DIG(f, acr) + 6) >> 12, rd(DIG(f, acr) + 7) & 0xFFFFF, l->m.clock, rd(DIG(f, pkt) - 1), rd(DIG(f, hdmi) + 1),
                     rd(DIG(l->be, be)), rd(DIG(f, apkt)), l->fw_apkt, rd(DIG(f, acrp)), l->fw_acrp);
 }
+/* Do the samples carry sound? The formatter's CRC over 480 of them, three
+   times: all the same is silence (or nothing), different is sound */
+static void sample_crc(const struct link *l, u32 *c)
+{
+    u32 r = DIG(l->fe, pkt) - 8;                    /* AFMT_AUDIO_CRC_CONTROL; the result is 6 on */
+    for (int k = 0; k < 3; k++) {
+        wr(r, 0);
+        udelay(50);
+        wr(r, 480u << 16 | 1);
+        for (int i = 0; i < 300 && !(rd(r + 6) & 1); i++) udelay(100);
+        c[k] = rd(r + 6);
+    }
+    wr(r, 0);
+}
+/* The encoder's HDMI and audio registers, all of them, once: for the log */
+static void block_log(const struct link *l)
+{
+    static int done;
+    if (done++) return;
+    for (u32 i = 0x2068; i < 0x20E8; i += 8) {
+        u32 a = DIGX(l->fe, i);
+        printf("radhdmi: %04x: %08x %08x %08x %08x %08x %08x %08x %08x\n", i, rd(a), rd(a + 1), rd(a + 2), rd(a + 3), rd(a + 4), rd(a + 5), rd(a + 6), rd(a + 7));
+    }
+}
 static void started(const struct vmd_pci *a)        /* vmdos plays through an HDMI output now */
 {
     if (a->bus != gpu.bus || a->dev != gpu.dev) return;
@@ -738,6 +765,7 @@ static void started(const struct vmd_pci *a)        /* vmdos plays through an HD
         char b[180];
         live(l, b, sizeof b);
         say("DIG %c plays: %s", 'A' + l->be, b);
+        block_log(l);
     }
 }
 static const struct vmd_hda_quirk quirk = { 0, codec };
@@ -1143,6 +1171,12 @@ static int control(int op, void *vbuf, unsigned len)
             if (!links[i].on) continue;
             live(&links[i], b, sizeof b);
             n += snprintf(buf + n, len - (unsigned)n, "now: %s\r\n", b);
+            u32 c[3], f = (u32)links[i].fe;
+            sample_crc(&links[i], c);
+            if (n + 2 < (int)len)
+                n += snprintf(buf + n, len - (unsigned)n, "samples: %s (%08x %08x %08x), InfoFrame %08x: %08x %08x, status %08x %08x\r\n",
+                              !((c[0] | c[1] | c[2]) & 1) ? "none counted" : c[0] == c[1] && c[1] == c[2] ? "silence" : "sound", c[0], c[1], c[2],
+                              rd(DIG(f, info0)), rd(DIG(f, pkt) - 12), rd(DIG(f, pkt) - 11), rd(DIG(f, cs0)), rd(DIG(f, cs1)));
         }
         for (const char *s = logbuf; *s && n + 3 < (int)len; s++) {
             if (*s == '\n') buf[n++] = '\r';

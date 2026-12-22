@@ -311,7 +311,7 @@ int main(void)
         CHECK(R(D->be) == (1u << 28 | 3u << 16 | 0x200), "BE %08x", R(D->be));
         CHECK((R(D->hdmi) & 0x3100001F) == 0x19, "HDMI_CONTROL %08x", R(D->hdmi));
         check_avi(1, 16);
-        CHECK((R(D->vbi) & 0x1031) == 0x31 && (R(D->info0) & 0x10) && (R(D->info1) & 0x3F00) == 0x200 && (R(D->ainfo) & 0x80) && !(R(D->gc) & 1), "packets");
+        CHECK((R(D->vbi) & 0x1031) == 0x31 && (R(D->info0) & 0x30) == 0x30 && (R(D->info1) & 0x3F00) == 0x200 && (R(D->ainfo) & 0x80) && !(R(D->gc) & 1), "packets");
         CHECK((R(D->apkt) & 0x30) == 0x10 && (R(D->acrp) & 0x80001100) == 0x1000 && R(D->acr48_0) == 148500u << 12 && R(D->acr48_1) == 6144, "ACR %08x %08x", R(D->acr48_0), R(D->acr48_1));
         CHECK((R(D->afmt) & 1) && R(D->src) == 1 && (R(D->pkt) & 0x04000001) == 0x04000001 && (R(D->pkt2) & 0x1000FF01) == 0x300, "AFMT %08x %08x %08x", R(D->src), R(D->pkt), R(D->pkt2));
         CHECK((R(X->dtosrc) & 0x37) == 1 && R(X->phase) == 240000 && R(X->module) == 1485000, "DTO %08x %u %u", R(X->dtosrc), R(X->phase), R(X->module));
@@ -417,7 +417,8 @@ int main(void)
     /* ---- samples restarted once the stream runs */
     monitor(1, "TV", 2, 1, 1); R(X->d[1].apkt) = 0; CHECK(set("on") == 0 && (R(X->d[1].apkt) & 0x1F0030) == 0x30010, "audio packets a line %08x", R(X->d[1].apkt));
     { struct vmd_pci nv = { 1, 0, 1 }, us = { 8, 0, 1 }; int w = nw; start_fn(&nv); CHECK(nw == w, "another card's stream"); start_fn(&us); CHECK(nw > w && (R(X->d[1].pkt) & 0x800801) == 0x801, "samples on"); }
-    set("off"); CHECK(!R(X->d[1].apkt), "as it was");
+    ctl_fn(VMD_CTL_STATUS, buf, sizeof buf); CHECK(strstr(buf, "samples: none counted") && !R(X->d[1].pkt - 32), "the sample check, off after"); printf("--- %s\n", buf);
+    set("off"); CHECK(!R(X->d[1].apkt) && !R(X->d[1].info0), "as it was");
     /* ---- surfaces it can't use: tiled, 10 bits a color, out of the CPU's reach; nothing lit */
     for (int k = 0; k < 4; k++) {
         card("2.1.0", 0x1638); if (k < 3) { light(1, 1, 1, 2, 1); plane(1, 1920, 1080, 1920, k == 2 ? 0x10000000 : 0); }
