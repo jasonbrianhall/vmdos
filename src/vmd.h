@@ -153,8 +153,8 @@ struct vmd_screen {
    list(): the modes the monitor on vmdos's screen takes, the monitor's own
    first: how many (0: none it can set, or the screen is another card's).
    set(): one of them; vmdos then draws at that size (the driver calls
-   video_screen). 0: done; else the picture is as it was, as far as the
-   driver could. Both from ordinary code, not an interrupt. */
+   video_screen); 0, 0, 0: all as it was before the first set(). 0: done;
+   else the picture is as it was, as far as the driver could. Both from ordinary code, not an interrupt. */
 struct vmd_mode {
     uint16_t w, h, hz;
     uint16_t flags;                 /* 1: set now; 2: the monitor's own */

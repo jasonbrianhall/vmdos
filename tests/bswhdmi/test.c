@@ -206,7 +206,7 @@ static void fresh(void)                              /* the module as just loade
     lit = adopted = 0; lport = lpipe = src_pipe = -1; sc_on = 0; mem_taken = 0; phy_ctl_made = 0; phy_ctl = 0; sb_bad = 0; gpu_now = 0;
     want_port = -1; want_w = want_h = want_hz = 0; want_dvi = want_noaudio = 0; max_scale = 800; loglen = 0; logbuf[0] = 0;
     nw = 0; rescans = 0; relayouts = 0; no_lock = sb_dead = 0;
-    mon_port = -1; mem_keep = 0; dark = 0; home.w = 0; big = 0; memset(gtt, 0, sizeof gtt);
+    mon_port = -1; mem_keep = 0; dark = 0; home_known = home_had = 0; home.w = 0; big = 0; memset(gtt, 0, sizeof gtt);
 }
 /* A lit pipe: mode, source size, the framebuffer on its plane */
 static void light_pipe(int p, const struct mode *m, uint32_t w, uint32_t h)
@@ -408,6 +408,8 @@ static void test_res(void)
     CHECK((R(PFIT_CONTROL) & (PFIT_ENABLE | PFIT_PIPE(3))) == PFIT_ENABLE, "the fitter is the panel's now: %08x", R(PFIT_CONTROL));
     CHECK(R(PRIMSIZE_B) == (1079u << 16 | 1919u), "plane B's size");
     CHECK(!strncmp(listing(), "1920x1080@60*+ ", 15), "it is the one now: %s", listing());
+    CHECK(moder_got->set(0, 0, 0) == 0 && screen.w == 1366 && cur.clock == 148500 && (R(PFIT_CONTROL) & PFIT_ENABLE) && (int)PFIT_PIPE_OF(R(PFIT_CONTROL)) == 1 &&
+          R(TR(0, PIPESRC)) == (1365u << 16 | 767u) && !strchr(listing(), '*'), "as the firmware had it, the fitter HDMI's: %08x", R(PFIT_CONTROL));
     CHECK(moder_got->set(1024, 768, 70) == 0 && screen.w == 1024 && screen.phys == 0x80000000u && screen.pitch == 5504 && cur.clock == 75000 &&
           R(PI(1, DSPSURF)) == 0 && R(PI(1, DSPSTRIDE)) == 5504, "1024x768@70 in the firmware's framebuffer");
     no_lock = 1;
@@ -442,6 +444,7 @@ static void test_res(void)
         monitor_pin = 9;
         CHECK(moder_got->set(1920, 1080, 60) != 0 && screen.w == 1280 && (R(PI(1, PIPECONF)) & PIPE_ENABLE), "the monitor doesn't answer: as it was");
         monitor_pin = 5;
+        CHECK(moder_got->set(0, 0, 0) == 0 && screen.w == 1024 && cur.clock == 65000, "back to the firmware's");
         CHECK(moder_got->set(1920, 1080, 60) == 0, "there again");
         cmd("off", 0);
         CHECK(!lit && (R(PI(1, PIPECONF)) & PIPE_ENABLE) && (R(HDMI_PORT(1)) & (PORT_ENABLE | PORT_AUDIO)) == PORT_ENABLE, "off: only the sound");

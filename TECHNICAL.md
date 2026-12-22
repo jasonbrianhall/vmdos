@@ -422,6 +422,13 @@ HSWHDMI and BSWHDMI have it, for a monitor on HDMI: the modes are its EDID's
 vmdos's memory through the GPU's address table (GGTT). A laptop's panel keeps
 its one mode and shows the new size through its scaler.
 
+With the boot option `monitor=match`, or DESK's setting (BL=7), the monitor
+follows the mode the game has set, through the BIOS or the registers
+(`video_match_tick`): 720x400 at 70 Hz for a VGA's modes, the size itself or
+the next bigger one for others. Only on the whole screen (the desktop and DOS
+in a window have the monitor as it was set), and once a mode has stayed for
+0.7 s; changes in the middle of a game are followed too.
+
 `voodoo3` on the kernel command line (the boot menu's last entry, "with Voodoo 3"; off otherwise) makes the PC's video card an emulated
 3dfx Voodoo 3 3000 (16 MB, PCI): 86Box's card (its Voodoo, Banshee and SVGA
 code) running the card's own BIOS, as 86Box does. The BIOS is built into

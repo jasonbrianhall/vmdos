@@ -383,12 +383,14 @@ static int vbe_setting;                    /* vbe_set is setting up the VGA stat
 static int reg_mode;                       /* graphics turned on through the registers, not the BIOS */
 static void video_set_mode_(int mode, int clear);
 static int win_state;                      /* DOS in a window (below) */
+static int desk_on;                        /* the VESA mode is DESK's (it calls BL=0 before it sets it) */
 void video_set_mode(int mode, int clear) { rlock_take(&video_lock); video_set_mode_(mode, clear); rlock_drop(&video_lock); }
 static void video_set_mode_(int mode, int clear)
 {
     mode &= 0x7F;
     if (v3_on || vga_native) return;              /* voodoo3, video=vbe: the card's own BIOS sets its modes */
     vbe_off();
+    if (!vbe_setting) desk_on = 0;
     if (win_state == 2) win_state = 3;            /* the desktop has left its mode */
     vr_period = VR_PERIOD_VGA; vr_len = VR_LEN_VGA;   /* a BIOS mode's own timing: 70 Hz */
     vbe_interlace = 0;
@@ -1033,6 +1035,8 @@ static u16 win_text[80 * 50];
 static int win_tc, win_tr, win_tcur;            /* its size, the cursor */
 static int win_back;                            /* a prompt is being brought back: its text, once it waits for a key */
 static volatile int win_free;                   /* graphics: the mouse is the arrow's, not the program's */
+static int match_moving;                        /* video_screen: the monitor follows the game (video_match_tick): the window is kept */
+static u32 win_pw;                              /* the screen win_pic is of: win_pw x win_rows */
 static int win_try;                             /* the window has just been asked for */
 static int win_moving;                          /* layout() for that alone */
 static void win_drop(void)
@@ -1322,9 +1326,13 @@ static void layout(void)
     }
     if (w == fb_w && h == fb_h) { g_w = w; g_h = h; }   /* the screen's own size: as is, whatever its shape */
     else if (text && !unscaled && w <= fb_w && h <= fb_h && fb_w - w < 16 && fb_h - h < 16) { g_w = w; g_h = h; }   /* 1920x1072 text on 1080 lines: 1:1 */
+    /* 720x400 and 720x480 are 4:3 on a monitor, as a VGA's modes: the
+       whole screen; text its own pixels, in the middle */
+    int vga = fb_w == 720 && (fb_h == 400 || fb_h == 480);
+    if (vga && !unscaled) { g_w = text && w <= fb_w && h <= fb_h ? w : fb_w; g_h = text && w <= fb_w && h <= fb_h ? h : fb_h; }
     if (g_w > 4096) g_w = 4096;
     g_x = (fb_w - g_w) / 2; g_y = (fb_h - g_h) / 2;
-    int win = win_state == 3 && !win_full && !console_on && !vd_on && win_box(w, h);
+    int win = win_state == 3 && !win_full && !console_on && !vd_on && fb_w == win_pw && fb_h == win_rows && win_box(w, h);
     ptr_hide();
     win_shown = win;
     if (win) win_draw(); else clear_fb();
@@ -1355,6 +1363,7 @@ static void layout(void)
     for (u32 x = 0; x < g_w; x++) txmap[x] = (u16)(x * tw / g_w);
     int so = smooth_opt;
     if (win && (g_w % win_ow || g_h % win_oh)) smooth_opt = 1;   /* resized to between whole pixels */
+    if (vga && !text && g_w % (w < 400 ? w * 2 : w)) smooth_opt = 1;       /* 640 to 720 */
     if (gpu_now) smooth_opt = 0;                 /* the card smooths it: whole pixels to it */
     smooth_setup(w, h);
     smooth_opt = so;
@@ -3433,9 +3442,88 @@ int video_modes(const struct vmd_modes *m)
     moders[n_moders++] = m;
     return 0;
 }
+/* The monitor in the mode the game asked the virtual video BIOS (or the
+   registers) for: monitor=match, or DESK's setting (BL=7). On the whole
+   screen only: the desktop, and DOS in a window, have the monitor as it was
+   set. A VGA's modes are the 720x400 at 70 Hz it puts out for them, where
+   the monitor has it; others their own size, else the next bigger one.
+   Looked at all the time, so changes in the middle of a game count, once
+   they have stayed for a moment (a game may go through several). From the
+   timer interrupt when it hit the guest, and where vmdos waits for the guest's
+   next interrupt: it is in the middle of nothing then (v86.c). */
+static int match_opt = -1;
+static struct vmd_mode match_base, match_cur;   /* before (w 0: as the driver found it); w 0: it is that now */
+static int match_dw, match_dh;                  /* the size last seen to */
+static int match_set(const struct vmd_modes *d, struct vmd_mode to)
+{
+    struct vmd_mode set = to.w ? to : match_base;
+    match_moving = 1;
+    int e = d->set(set.w, set.h, set.hz);
+    match_moving = 0;
+    if (set.w) kprintf("video: the monitor for %dx%d: %ux%u@%u: %s (%s)\n", match_dw, match_dh, set.w, set.h, set.hz, e ? "not set" : "set", d->name);
+    else kprintf("video: the monitor as it was: %s (%s)\n", e ? "not set" : "set", d->name);
+    if (!e) match_cur = to;
+    else video_osd("The monitor didn't change its resolution");
+    return e;
+}
+static const struct vmd_modes *match_by;        /* who set it */
+static void match_back(void)                    /* DESK starts: the monitor as it was, now */
+{
+    match_dw = match_dh = 0;
+    if (match_cur.w && match_by) match_set(match_by, (struct vmd_mode){ 0, 0, 0, 0 });
+}
+static int match_want(int *pw, int *ph)         /* 0: the monitor as it was */
+{
+    if (!match_opt || desk_on || win_state == 1 || win_state == 2 || (win_state && !win_full)) return 0;
+    int text = is_text(video_mode) && !vd_on && !vbe_on;
+    int w = vd_on ? (int)vd_w : vbe_on ? (int)vbe_w : text ? (int)text_pixels_w() : gfx_w();
+    int h = vd_on ? (int)vd_h : vbe_on ? (int)vbe_h : text ? text_rows * text_ch : gfx_h();
+    if (w <= 400) w *= 2;
+    if (h <= 300) h *= 2;
+    if (w <= 720 && h <= 400) { w = 720; h = 400; }
+    *pw = w; *ph = h;
+    return 1;
+}
+void video_match_tick(void)
+{
+    static struct vmd_mode m[32];
+    static int lw = -1, lh;                     /* wanted, and since when */
+    static u32 since;
+    if (match_opt < 0) match_opt = strstr(cmdline, "monitor=match") != 0;
+    if (!n_moders || (!match_opt && !match_cur.w) || !fb || vga_native || text_fallback) return;
+    int w = 0, h = 0, n = 0, best = -1;
+    match_want(&w, &h);
+    if (w != lw || h != lh) { lw = w; lh = h; since = ticks; return; }
+    if ((w == match_dw && h == match_dh) || ticks - since < (w ? 700u : 50u)) return;
+    match_dw = w; match_dh = h;
+    const struct vmd_modes *d = 0;
+    if (w || match_cur.w)
+        for (int i = n_moders - 1; i >= 0 && n <= 0; i--) n = (d = moders[i])->list(m, 32);
+    if (n <= 0) return;
+    if (w) {
+        for (int pass = 0; pass < 2 && best < 0; pass++)
+            for (int i = 0; i < n; i++) {
+                if (pass ? m[i].w < w || m[i].h < h : m[i].w != w || m[i].h != h) continue;
+                if (best < 0 || m[i].w * m[i].h < m[best].w * m[best].h || (m[i].w == m[best].w && m[i].h == m[best].h && m[best].hz != 60 && m[i].hz == 60)) best = i;
+            }
+    }
+    struct vmd_mode to = { 0, 0, 0, 0 };
+    if (best >= 0) to = m[best];                /* (none that big: as it was) */
+    if (to.w == match_cur.w && to.h == match_cur.h && to.hz == match_cur.hz) return;
+    if (!match_cur.w) {
+        match_base = (struct vmd_mode){ 0, 0, 0, 0 };
+        for (int i = 0; i < n; i++) if (m[i].flags & 1) match_base = m[i];
+        if (to.w == match_base.w && to.h == match_base.h) return;                /* it is in that size already */
+    }
+    match_by = d;
+    match_set(d, to);
+}
+
 /* INT 2Fh AX=5656h, BL=5: mode SI of the monitor's: CX x DX at DI Hz, SI = 1
    set now | 2 the monitor's own; AX = how many there are (0: no driver can
-   change it). BL=6: set CX x DX at DI Hz: AX = 1 done. */
+   change it). BL=6: set CX x DX at DI Hz (0, 0, 0: as before the first
+   set): AX = 1 done. BL=7: the monitor follows the game's mode (CX = 1) or
+   not (0); AX = 1. */
 static void video_modes_api(struct regs *r)
 {
     static struct vmd_mode m[32];
@@ -3445,6 +3533,7 @@ static void video_modes_api(struct regs *r)
     if (BL(r) == 6) {
         int ok = n && !d->set(w, h, hz);
         kprintf("video: %dx%d@%d: %s (%s)\n", w, h, hz, ok ? "set" : "not set", d ? d->name : "no driver");
+        if (ok) match_cur.w = 0;                 /* (chosen: that's what the next game comes back to) */
         AX(r) = (u16)ok; BX(r) = 0x564D;
         return;
     }
@@ -3485,7 +3574,8 @@ int video_screen(struct vmd_screen *now, const struct vmd_screen *to)
     draw_late = 0;
     if (gpu_now) gpu_unscale();
     gpu_now = 0;
-    win_drop();                                  /* its picture is the old screen's */
+    if (match_moving) { ptr_hide(); win_shown = 0; }
+    else win_drop();                             /* its picture is the old screen's */
     clear_fb();
     phys = to->phys;
     video_framebuffer((u32)(uintptr_t)lin, to->pitch, to->w, to->h, 32, to->rpos, 8, to->gpos, 8, to->bpos, 8);
@@ -3602,8 +3692,9 @@ static void video_refresh_(void)
     }
     layout();
     win_moving = 0;
-    if (win_try && !win_shown) { win_full = 1; video_osd_("This screen is too big for a window"); }
-    win_try = 0;
+    if (win_try && !win_shown && win_state == 3 && !win_full && (fb_w != win_pw || fb_h != win_rows)) ;    /* the monitor is on its way back to the window's size */
+    else if (win_try && !win_shown) { win_full = 1; video_osd_("This screen is too big for a window"); }
+    if (win_shown || win_full) win_try = 0;
     if (palette_dirty) {
         palette_dirty = 0;                       /* first: the DAC is written without video_lock */
         __asm__ volatile("" ::: "memory");
@@ -3662,7 +3753,7 @@ static void video_refresh_(void)
    Ctrl+Shift+Enter. BL=3: why the window's program
    ended: AL = 0 by itself, 1 for the desktop (CX, DX = the click, as BL=2's;
    CX = FFFFh none), 2 closed; AH = 1: it was a prompt that can come back.
-   BL=4: CX, DX = the real screen's size. BL=5, 6: video_modes_api. AX = 1 done, 0 can't; BX = 'VM'. */
+   BL=4: CX, DX = the real screen's size. BL=5, 6, 7: video_modes_api. AX = 1 done, 0 can't; BX = 'VM'. */
 void video_window_api(struct regs *r)
 {
     int on = BL(r) == 1;
@@ -3685,17 +3776,19 @@ void video_window_api(struct regs *r)
         win_ask = 0;
         return;
     }
+    if (BL(r) == 7) { match_opt = CX(r) == 1; AX(r) = 1; BX(r) = 0x564D; return; }
     if (BL(r) == 5 || BL(r) == 6) { video_modes_api(r); return; }
     if (BL(r) == 4) { CX(r) = (u16)fb_w; DX(r) = (u16)fb_h; AX(r) = fb && !vga_native; BX(r) = 0x564D; return; }
     int back = on && (BH(r) & 1) && win_kept, full = on && (BH(r) & 2);
     u32 sda = LIN(CX(r), DX(r));
     AX(r) = !on;
     BX(r) = 0x564D;
+    if (!on) { desk_on = 1; match_back(); }
     if (!on && !win_state) return;
     rlock_take(&video_lock);
     win_drop();
     if (on && fb && !vga_native && !text_fallback && !v3_on && !logov_on && !media_on() && fb_w <= 4096) {
-        win_row = fb_w * ((fb_bpp + 7) / 8); win_rows = fb_h; win_len = win_row * win_rows;
+        win_row = fb_w * ((fb_bpp + 7) / 8); win_rows = fb_h; win_pw = fb_w; win_len = win_row * win_rows;
         if ((win_pic = phys_try_alloc(win_len)) != 0) {
             const char *t = (const char *)gptr(LIN(r->v86_es, DI(r)));
             int n = 0;

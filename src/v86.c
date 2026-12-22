@@ -146,8 +146,10 @@ static void raw_pm(struct regs *r, const char *insn)
    mean it is just spinning: halt the real CPU until the next interrupt
    (at most a millisecond, the timer), so an idle DOS doesn't keep a core
    busy. A game that polls once a frame never comes near the threshold. */
+void video_match_tick(void);                     /* video.c: the monitor's mode follows the game's */
 void guest_idle_poll(void)
 {
+    video_match_tick();
     static u32 last, polls;
     if (ticks != last) { last = ticks; polls = 0; fs9p_idle(); }
     if (++polls > 4) { disk_idle(); idle_wait(); polls = 0; }
@@ -159,6 +161,7 @@ void wait_for_irq(void)
     for (;;) {
         vkbd_refill();
         if (vif && vpic_pending() >= 0) return;
+        video_match_tick();                        /* (here the guest waits in vmdos, not in its own code) */
         idle_wait();
     }
 }
@@ -886,6 +889,7 @@ static struct regs *isr_dispatch_inner(struct regs *r)
             if (from_pm) { void dpmi_dump_code(u32, u32, int); dpmi_dump_code(r->cs, r->eip - 0x30, 0x60); }
             { void dpmi_timer_report(void); dpmi_timer_report(); }
         }
+        if (irq == 0 && (from_v86 || from_pm) && !in_usb && usb_quiet()) video_match_tick();
         if (irq == 0) video_tlb_tick();
         if (irq == 0) v3_tick();                                         /* the Voodoo 3: retraces, its FIFO's wake-up */
         if (irq == 0 && ++refresh_div >= TICK_HZ / 60) {

@@ -177,7 +177,7 @@ static uint32_t last_write_index(uint32_t reg) { uint32_t k = 0xFFFFFFFF; for (i
 static void fresh(void)
 {
     lit = adopted = 0; lport = lpipe = lpll = -1; lp_saved = lp_keep = 0; sc_on = 0; src_pipe = -1; full_w = 0; show_sel = 0;
-    want_port = -1; want_w = want_h = want_hz = 0; want_dvi = want_noaudio = 0; mon_port = -1; dark = 0; home.w = 0; big = 0;
+    want_port = -1; want_w = want_h = want_hz = 0; want_dvi = want_noaudio = 0; mon_port = -1; dark = 0; home_known = home_had = 0; home.w = 0; big = 0;
     screen.phys = 0xE0800000u; screen.w = 1366; screen.h = 768; screen.pitch = 5504; screen_moves = 0;
     memset(gtt, 0, sizeof gtt);
     nw = 0;
@@ -233,6 +233,8 @@ static void test_res(void)
     CHECK(scaler_got->show(0, 0, 960, 600, 240, 0, 1440, 1080) == 0 && sc_on && R(TR(0, PIPESRC)) == (959u << 16 | 599u) && R(PF_WIN_SZ(0)) == (1440u << 16 | 1080u) &&
           R(PF_WIN_POS(0)) == 240u << 16, "scaled at 1080p: %08x", R(PF_WIN_SZ(0)));
     scaler_got->show(0, 0, 1920, 1080, 0, 0, 1920, 1080);
+    CHECK(moder_got->set(0, 0, 0) == 0 && screen.w == 1366 && screen.phys == 0xE0800000u && cur.clock == 148500 && R(TR(0, PIPESRC)) == (1365u << 16 | 767u) &&
+          (R(PF_CTL(0)) & PF_ENABLE) && R(TR(1, PIPESRC)) == (1365u << 16 | 767u) && !(R(PF_CTL(1)) & PF_ENABLE) && !strchr(listing(), '*'), "as the firmware had it: %08x", R(TR(0, PIPESRC)));
     /* 70 Hz at 1024x768: in the firmware's framebuffer's corner */
     CHECK(moder_got->set(1024, 768, 70) == 0 && screen.phys == 0xE0800000u && screen.w == 1024 && screen.h == 768 && screen.pitch == 5504, "1024x768 in the old one");
     CHECK(R(DSPSURF(0)) == 0x00800000 && R(DSPSTRIDE(0)) == 5504 && cur.clock == 75000 && cur.vtot == 806, "70 Hz: %u", cur.clock);
@@ -290,6 +292,8 @@ static void test_res(void)
         CHECK(moder_got->set(1920, 1080, 60) != 0 && screen.w != 1920 && !busy, "the monitor gone: not changed (%ux%u)", screen.w, screen.h);
         monitor_pin = 5;
         CHECK(moder_got->set(1920, 1080, 60) == 0 && screen.w == 1920, "there again: it works");
+        CHECK(moder_got->set(0, 0, 0) == 0 && screen.w == 1024 && screen.h == 768 && cur.clock > 64900 && cur.clock < 65100 && R(DSPSURF(0)) == 0x00800000, "back to the firmware's: %ux%u %u %08x", screen.w, screen.h, cur.clock, R(DSPSURF(0)));
+        moder_got->set(1920, 1080, 60);
         strcpy(buf, "off"); ctl_fn(VMD_CTL_SET, buf, sizeof buf);
         CHECK(!lit && (R(PIPECONF(0)) & PIPECONF_ENABLE) && (R(DSPCNTR(0)) & DSP_ENABLE) && !R(AUD_PIN_ELD_CP_VLD), "off: only the sound, it's the only screen");
         strcpy(buf, "on"); ctl_fn(VMD_CTL_SET, buf, sizeof buf);
@@ -297,6 +301,7 @@ static void test_res(void)
         CHECK(scaler_got->show(0, 0, 960, 600, 240, 0, 1440, 1080) == 0 && sc_on, "scaling after it");
         CHECK(moder_got->set(1280, 720, 60) == 0 && !sc_on && R(TR(0, PIPESRC)) == (1279u << 16 | 719u), "changed while scaled");
     }
+    fresh();
     /* vmdos on another card's screen: none of our business */
     screen.phys = 0xC0000000u;
     CHECK(!*listing() && moder_got->set(1280, 720, 60) != 0, "another card's screen");

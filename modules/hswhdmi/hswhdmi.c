@@ -1503,19 +1503,24 @@ static int res_try(const struct mode *m, const struct picture *q)
     exact = 0; remode = 0;
     return e;
 }
+static struct mode home_mode;                                       /* before the first change: with the firmware's framebuffer */
+static int home_had, home_known;
 static int res_set(int w, int h, int hz)
 {
     struct vmd_screen was, to;
     struct picture q, old;
     struct mode m, om;
     if (!res_list()) { say("the resolution can't be changed here"); return -1; }
-    const struct mode *f = mode_find((u32)w, (u32)h, (u32)hz);
+    const struct mode *f = w || h ? mode_find((u32)w, (u32)h, (u32)hz) : home_had ? &home_mode : 0;
+    if (!w && !h && !home_known) return 0;                          /* it is as it was */
     if (!f) { say("%dx%d@%d isn't one of the monitor's modes", w, h, hz); return -1; }
     m = *f;
     int had = !dark && !mode_now(&om);
     if (rd(DSPCNTR(src_pipe)) & DSP_ENABLE) pic_cntr = rd(DSPCNTR(src_pipe));      /* (off: a change failed before; as it was then) */
     K->video_screen(&was, 0);
-    if (picture_for(m.hdisp, m.vdisp, &q)) return -1;
+    if (!home_known) { home_known = 1; home_had = had; if (had) home_mode = om; }
+    if (!w && !h) q = home;
+    else if (picture_for(m.hdisp, m.vdisp, &q)) return -1;
     old = home; old.w = was.w; old.h = was.h;
     if (on_big(&was)) { old.phys = was.phys; old.pitch = was.pitch; old.surf = BIG_GTT; }
     busy = 1;

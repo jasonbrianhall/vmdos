@@ -254,8 +254,10 @@ static int exists(const char *p) { return access(p, 0) == 0; }
 /* The monitor's real resolution, where one of vmdos's video drivers can set
    it (INT 2Fh AX=5656h, BL=5, 6: video.c) */
 #define MAXMON 20
-static struct { int w, h, hz, own; char t[28]; } mon[MAXMON]; static int nmon, mon_now = -1;
+static struct { int w, h, hz, own; char t[28]; } mon[MAXMON + 1]; static int nmon, mon_now = -1;
 static int mon_w, mon_h, mon_hz;                /* DESK.INI's; 0: as it is */
+static int set_match;                           /* the monitor in each game's own mode (BL=7; video.c: video_match_tick) */
+static void match(void) { union REGS r; memset(&r, 0, sizeof r); r.x.eax = 0x5656; r.x.ebx = 7; r.x.ecx = set_match; int386(0x2F, &r, &r); }
 static int new_mon = -1, mon_back = -1;         /* one to set; the one before it, till it's kept */
 static u32 keep_t;                              /* when it was set */
 static void mon_list(void)
@@ -270,6 +272,7 @@ static void mon_list(void)
         if (r.w.si & 1) mon_now = nmon;
         sprintf(mon[nmon].t, "%d x %d, %d Hz%s", r.w.cx, r.w.dx, r.w.di, r.w.si & 2 ? " (its own)" : "");
         nmon++;
+        memset(&mon[nmon], 0, sizeof mon[0]); strcpy(mon[nmon].t, "as the firmware set it");       /* after the last: 0, 0, 0 */
     }
 }
 static int mon_set(int i)                       /* 0: done */
@@ -295,6 +298,7 @@ static void load(void)
             if (!stricmp(l, "color")) set_color = atoi(v); else if (!stricmp(l, "paper")) set_paper = atoi(v);
             else if (!stricmp(l, "clock24")) set_24 = atoi(v); else if (!stricmp(l, "list")) set_list = atoi(v);
             else if (!stricmp(l, "screen")) set_res = MAX(0, MIN(atoi(v), 3));
+            else if (!stricmp(l, "match")) set_match = atoi(v);
             else if (!stricmp(l, "monitor") && sscanf(v, "%dx%d@%d", &mon_w, &mon_h, &mon_hz) != 3) mon_w = 0;
         } else if (!stricmp(l, "name")) cpy(g->name, v, sizeof g->name);
         else if (!stricmp(l, "path")) cpy(g->path, v, sizeof g->path);
@@ -312,6 +316,7 @@ static int save(void)
     sprintf(p, "%sDESK.INI", dir);
     if (!(f = fopen(p, "w"))) return -1;
     fprintf(f, "color=%d\npaper=%d\nclock24=%d\nlist=%d\nscreen=%d\n", set_color, set_paper, set_24, set_list, set_res);
+    if (set_match) fputs("match=1\n", f);
     if (mon_w) fprintf(f, "monitor=%dx%d@%d\n", mon_w, mon_h, mon_hz);
     for (i = 0; i < nG; i++)
         fprintf(f, "\n[game]\nname=%s\npath=%s\nargs=%s\ncd=%s\nspeed=%d\nsb16=%d\npause=%d\nicon=%d\n", G[i].name, G[i].path, G[i].args, G[i].cd, G[i].speed, G[i].sb16, G[i].pause, G[i].icon);
@@ -1020,14 +1025,15 @@ static void inside(int x, int y, int w, int h)              /* the current windo
         if (nmon) {
             sprintf(b, "Monitor: %s", mon_now >= 0 ? mon[mon_now].t : "as the firmware set it"); text(x + 8, y + 211, b, BLACK);
             if (button(id + 60, x + w - 88, y + 206, 80, 23, "Change...", 0)) { menu(0, M_MON, x + w - 88, y + 230, 0); press = 0; }
+            if (check(id + 61, x + 8, y + 234, "A game's own resolution, when it has the whole screen", &set_match, 0)) { match(); save(); }
         } else gray(x + 8, y + 211, "Monitor: fixed (no video driver that can change it)");
-        y += 108;
+        y += 122;
         bold = 1; text(x + 8, y + 140, "Clock", BLACK); bold = 0;
-        if (check(id + 20, x + 8, y + 160, "24 hours", &set_24, 0)) save();
-        bold = 1; text(x + 8, y + 194, "Sound volume", BLACK); bold = 0;
+        if (check(id + 20, x + 70, y + 139, "24 hours", &set_24, 0)) save();
+        bold = 1; text(x + 8, y + 170, "Sound volume", BLACK); bold = 0;
         k = volume(-1);
-        if (k < 0) gray(x + 8, y + 214, "Only under vmdos"); else { i = slider(id + 30, x + 16, y + 214, 240, k); if (i != k) volume(i); sprintf(b, "%d%%", i); text(x + 276, y + 218, b, BLACK); }
-        y -= 108;
+        if (k < 0) gray(x + 8, y + 190, "Only under vmdos"); else { i = slider(id + 30, x + 16, y + 190, 240, k); if (i != k) volume(i); sprintf(b, "%d%%", i); text(x + 276, y + 194, b, BLACK); }
+        y -= 122;
         if (button(id + 40, x + w - 88, y + h - 28, 80, 23, "Close", 0)) close_win(t);
         break;
     case W_ABOUT: {
@@ -1298,10 +1304,9 @@ int main(int argc, char **argv)
     lowseg = r.w.ax;
     window_ended();
     dos_window(0);
-    load();
+    load(); match(); mon_list();
     if (mon_w) {                                /* the monitor as it was left */
-        mon_list();
-        for (i = 0; i < nmon; i++) if (i != mon_now && mon[i].w == mon_w && mon[i].h == mon_h && mon[i].hz == mon_hz) { if (mon_set(i)) mon_w = 0; break; }
+        for (i = 0; i < nmon; i++) if (i != mon_now && mon[i].w == mon_w && mon[i].h == mon_h && mon[i].hz == mon_hz) { if (mon_set(i)) mon_w = 0; mon_list(); break; }
     }
     if ((k = set_screen()) == -1) { r.x.eax = 3; int386(0x10, &r, &r); puts("VMDESK: the desktop needs a VESA 2.0 card (640x480, 256 colors, linear)"); return 0; }
     if (k) { r.x.eax = 3; int386(0x10, &r, &r); puts("VMDESK: not enough memory"); return 0; }
@@ -1319,10 +1324,10 @@ int main(int argc, char **argv)
             new_mon = mon_back = -1; nP = 0; held = -1;
             if (top() && top()->type == W_KEEP) close_win(W_KEEP);
             if (to != was) {
-                for (i = 0; was < 0 && i < nmon; i++) if (mon[i].own) was = i;      /* (as the firmware had it isn't one of them) */
+                if (was < 0) was = nmon;        /* as the firmware had it: not one of them */
                 e = mon_set(to); mon_list(); new_res = 1;
                 if (e) msg(back ? "The monitor didn't go back. VMMOD, with the driver's name, shows why." : "The monitor couldn't be set to that. It is as it was.");
-                else if (!back) { mon_back = was >= 0 ? was : to; keep_t = ticks(); open_win(W_KEEP, "Resolution", 400, 130, I_HELP); }
+                else if (!back) { mon_back = was; keep_t = ticks(); open_win(W_KEEP, "Resolution", 400, 130, I_HELP); }
             }
         }
         if (new_res) {

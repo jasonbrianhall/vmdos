@@ -1598,16 +1598,20 @@ static int res_try(const struct mode *m, const struct picture *q, int panel)
     exact = 0; remode = 0;
     return e;
 }
+static struct mode home_mode;                                       /* before the first change: with the firmware's framebuffer */
+static int home_had, home_known;
 static int res_set(int w, int h, int hz)
 {
     struct vmd_screen was, to;
     struct picture q, old;
     struct mode m, om;
     if (!res_list(&was)) { say("the resolution can't be changed here"); return -1; }
-    const struct mode *f = mode_find((u32)w, (u32)h, (u32)hz);
+    const struct mode *f = w || h ? mode_find((u32)w, (u32)h, (u32)hz) : home_had ? &home_mode : 0;
+    if (!w && !h && !home_known) return 0;                          /* it is as it was */
     if (!f) { say("%dx%d@%d isn't one of the monitor's modes", w, h, hz); return -1; }
     m = *f;
-    if (picture_for(m.hdisp, m.vdisp, &q)) return -1;
+    if (!w && !h) q = home;
+    else if (picture_for(m.hdisp, m.vdisp, &q)) return -1;
     old = home; old.w = was.w; old.h = was.h;
     if (on_big(&was)) { old.phys = was.phys; old.pitch = was.pitch; old.surf = BIG_GTT; }
     busy = 1;
@@ -1615,6 +1619,7 @@ static int res_set(int w, int h, int hz)
     rescale();                                                      /* the picture unscaled first */
     scale_off();
     int had = !dark && !mode_now(&om), panel = is_panel();
+    if (!home_known) { home_known = 1; home_had = had; if (had) home_mode = om; }
     if (rd(PI(src_pipe, DSPCNTR)) & DSP_ENABLE) pic_cntr = rd(PI(src_pipe, DSPCNTR));      /* (off: a change failed before; as it was then) */
     to = was;
     to.phys = q.phys; to.w = q.w; to.h = q.h; to.pitch = q.pitch;
