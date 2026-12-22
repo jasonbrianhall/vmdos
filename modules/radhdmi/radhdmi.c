@@ -711,22 +711,35 @@ static void endpoints_check(void)
         mask(DIG(l->fe, pkt), 1, 1);
     }
 }
+/* Ways to send the samples, the next one each time the output is chosen
+   (Ctrl+Shift+F2 around to it), until it's known which these cards want */
+static const struct { const char *name; u8 paired, layout, all, swcts; } ways[] = {
+    { "stereo packets, CTS measured", 0, 1, 0, 0 },
+    { "stereo packets, CTS given",    0, 1, 0, 1 },         /* as amdgpu's older code at 8 bits a color */
+    { "slots in pairs, CTS given",    1, 1, 0, 1 },
+    { "all channels, layout by the hardware", 0, 0, 1, 1 },
+};
+#define NWAYS ((int)(sizeof ways / sizeof ways[0]))
+static int way = -1;
 static void codec(u32 id, int nid, u32 (*verb)(int nid, u32 verb, u32 payload))
 {
     if (id >> 16 != 0x1002) return;
     endpoints_check();
     if (!nid) return;
-    int rev3 = (id & 0xFFFF) == 0xAA01 && (verb(0, 0xF00, 0x02) & 0xFF00) >= 0x0300;
+    way = (way + 1) % NWAYS;                        /* the output chosen again: the next way */
+    int rev3 = (id & 0xFFFF) == 0xAA01 && (verb(0, 0xF00, 0x02) & 0xFF00) >= 0x0300, single = rev3 && !ways[way].paired;
     verb(nid, 0x771, 0);                            /* channel allocation: front left, right */
     verb(nid, 0x772, 0);                            /* no downmix information */
-    if (rev3) {                                     /* each channel its own slot, as Linux */
-        verb(nid, 0x789, 1);
-        verb(nid, 0x777, 0x01);                     /* slot 0: channel 0, on */
-        verb(nid, 0x785, 0x11);                     /* slot 1: channel 1, on */
-    } else {
-        verb(nid, 0x789, 0);                        /* channels in pairs */
-        verb(nid, 0x777, 0x01);                     /* slots 0, 1: channels 0, 1, on */
+    verb(nid, 0x789, (u32)single);                  /* each channel its own slot, or in pairs */
+    /* Every slot, as Linux (hdmi_std_setup_channel_mapping): 0 and 1 take
+       channels 0 and 1, the other six are off. Left on (they are, after a
+       reset), what goes out isn't the stereo the InfoFrame announces */
+    for (u32 s = 0; s < 8; s++) {
+        if ((s & 1) && !single) continue;           /* a pair: its even slot's verb */
+        verb(nid, 0x777 + s / 2 + (s & 1) * 0x0E, s > 1 ? 0 : s << 4 | 1);
     }
+    say("codec %08x revision %08x: slots %02x %02x %02x %02x, mode %x", id, verb(0, 0xF00, 0x02), verb(nid, 0xF77, 0) & 0xFF, verb(nid, 0xF85, 0) & 0xFF,
+        verb(nid, 0xF78, 0) & 0xFF, verb(nid, 0xF86, 0) & 0xFF, verb(nid, 0xF89, 0) & 0xFF);
 }
 /* What the card makes of the samples: the clock regeneration it measures
    (at 48 kHz: N 6144, CTS the pixel clock in kHz; CTS 0: no audio clock or
@@ -773,7 +786,17 @@ static void started(const struct vmd_pci *a)        /* vmdos plays through an HD
         mask(p, 1u << 23, 1u << 23);
         udelay(100);
         mask(p, 1u << 23, 0);
+        int w = way < 0 ? 0 : way;
+        /* the packets' layout: two channels, or what the codec says */
+        mask(DIG(l->fe, pkt2), 0xFF03, (ways[w].all ? 0xFF00u : 0x0300u) | ways[w].layout);
+        mask(DIG(l->fe, acrp), 1u << 8, (u32)ways[w].swcts << 8);
+        /* (Linux's dce_v10_0_afmt_setmode, "fglrx sets" these) */
+        wr(p - 7, 0x00FFFFFF); wr(p - 6, 0x007FFFFF); wr(p - 5, 1); wr(p - 4, 1);
+        /* channel status and InfoFrame taken anew, from the stream there is now */
+        mask(p, 1u << 26, 1u << 26);
+        mask(DIG(l->fe, ainfo), 0x80, 0x80);
         mask(p, 1, 1);
+        say("way %d of %d: %s", w + 1, NWAYS, ways[w].name);
         mdelay(20);
         char b[180];
         live(l, b, sizeof b);

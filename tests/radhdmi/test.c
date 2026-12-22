@@ -233,7 +233,7 @@ static void card(const char *dcn, uint16_t dev)
     for (unsigned i = 0; i < sizeof refs / sizeof refs[0]; i++) if (!strcmp(refs[i].dcn, dcn)) X = &refs[i];
     Y = 0;
     for (unsigned i = 0; i < sizeof prefs / sizeof prefs[0]; i++) if (!strcmp(prefs[i].dcn, dcn)) Y = &prefs[i];
-    nuse = 0; memset(&used, 0, sizeof used); scr = nv_screen; sc = 0; moved = sc_on = nsc = npipes = 0;
+    way = -1; nuse = 0; memset(&used, 0, sizeof used); scr = nv_screen; sc = 0; moved = sc_on = nsc = npipes = 0;
     memset(reg, 0, sizeof reg); memset(mon, 0, sizeof mon); memset(ep, 0, sizeof ep); memset(gsp, 0, sizeof gsp); memset(frame_us, 0, sizeof frame_us);
     for (int e = 0; e < 8; e++) ep[e][0x56] = e < 4 ? 0x185600F0 : 0x585600F0;
     gpu_id = (uint32_t)dev << 16 | 0x1002;
@@ -292,8 +292,8 @@ static void check_avi(int i, int vic)
     else CHECK((R(X->d[i].gen0) & 3) == 3 && (R(X->d[i].gen1) & 0xFFFF) == 2, "AVI sent %08x %08x", R(X->d[i].gen0), R(X->d[i].gen1));
 }
 static uint32_t verbs[8][3]; static int nverb;
-static uint32_t codec_rev;
-static uint32_t k_verb(int nid, uint32_t v, uint32_t p) { if (v == 0xF00) return codec_rev; if (nverb < 8) { verbs[nverb][0] = (uint32_t)nid; verbs[nverb][1] = v; verbs[nverb++][2] = p; } return 0; }
+static uint32_t codec_rev; static uint8_t slot[256];
+static uint32_t k_verb(int nid, uint32_t v, uint32_t p) { if (v == 0xF00) return codec_rev; if (v >= 0xF70) return slot[v & 0xFF]; if (v >= 0x770) slot[v & 0xFF] = (uint8_t)p; if (nverb < 8) { verbs[nverb][0] = (uint32_t)nid; verbs[nverb][1] = v; verbs[nverb++][2] = p; } return 0; }
 
 int main(void)
 {
@@ -333,9 +333,14 @@ int main(void)
             set("REGS");
             nverb = 0; quirk_got->codec(0x10DE009F, 4, k_verb); CHECK(!nverb, "NVIDIA's codec left alone");
             quirk_got->codec(0x1002AA01, 0, k_verb); CHECK(!nverb, "only pins");
-            quirk_got->codec(0x1002AA01, 5, k_verb); CHECK(nverb == 4 && verbs[3][0] == 5 && verbs[3][1] == 0x777 && verbs[3][2] == 1, "AMD's verbs");
-            nverb = 0; codec_rev = 0x100700; quirk_got->codec(0x1002AA01, 5, k_verb); codec_rev = 0;
-            CHECK(nverb == 5 && verbs[2][1] == 0x789 && verbs[2][2] == 1 && verbs[3][2] == 1 && verbs[4][1] == 0x785 && verbs[4][2] == 0x11, "a revision 3 codec's");
+            for (int rev = 0; rev < 2; rev++) for (int q = 0; q < 4; q++) {
+                memset(slot, 0xEE, sizeof slot); codec_rev = rev ? 0x100700 : 0x100200;
+                quirk_got->codec(0x1002AA01, 5, k_verb);
+                CHECK(slot[0x77] == 1 && !slot[0x78] && !slot[0x79] && !slot[0x7A], "even slots %02x %02x %02x %02x", slot[0x77], slot[0x78], slot[0x79], slot[0x7A]);
+                if (slot[0x89]) CHECK(rev && slot[0x85] == 0x11 && !slot[0x86] && !slot[0x87] && !slot[0x88], "odd slots");
+                else CHECK(slot[0x85] == 0xEE && (!rev || q == 2), "pairs only when asked, or on an old one (%d %d)", rev, q);
+            }
+            codec_rev = 0;
             ep[1][0x54] = ep[1][0x25] = 0; R(D->pkt) = 0;         /* a controller reset that takes it all */
             quirk_got->codec(0x1002AA01, 0, k_verb);
             CHECK(ep[1][0x54] == 0x80000000 && (ep[1][0x25] & 0x3007F) == 0x10001 && (R(D->pkt) & 0x04000001) == 0x04000001, "on again after a reset");
