@@ -586,6 +586,16 @@ it interrupts on). `serial=off` only turns the log off.
 Sound output: when vmdos finds more than one (speakers/headphones, HDMI or
 DisplayPort, a second card, AC'97, a Sound Blaster, the PC speaker),
 Ctrl+Shift+F2 switches to the next one; the new one is shown at the top right.
+`VMSB` (or `VMSB OUT`) shows a menu of them in DOS: press a number to switch,
+Esc to close (`VMSB OUT >file` writes a list). `VMSB OUT n` (or `HDMI`, `HDA`, `USB`,
+`AC97`, `SB`, `SPEAKER`) switches; in AUTOEXEC.BAT it does so every boot. The
+default is a monitor the codec senses (HDMI, then DisplayPort), then USB, the
+speakers/headphones, AC'97, a Sound Blaster and the PC speaker; `audio=` picks
+another (`audio=hda`: the speakers). An HDMI output that a video driver module
+turns on later is switched to as well, unless one was picked by hand. The API
+is INT 2Fh AX=5642h: BX=7 lists up to CX names of 64 bytes at ES:DI (AX = the
+one playing, DX = how many, CX = how the last switch went: 0 done, 1 not yet,
+2 failed); BX=8 asks for output CX (or 100h + a kind; AX = 1 if there is one).
 Ctrl+Shift+F3 / Ctrl+Shift+F4 turn the volume down / up 10% and
 Ctrl+Shift+F5 mutes and unmutes. `VMVOLUME 40` sets it from DOS (in
 AUTOEXEC.BAT: every boot; `VMVOLUME MUTE`, `VMVOLUME ON`, `VMVOLUME`
@@ -919,7 +929,8 @@ dos.img.gz and place it in one piece, or it stops with "out of memory". Ctrl+Alt
   audio, HD Audio, AC'97 or a real Sound Blaster (`audio=usb|hda|hdmi|ac97|sb|off`,
   `latency=ms`, as in baremetaldoom). `BLASTER=A220 I5 D1 T4 P330` is set.
   USB audio (headphones, headsets, DACs; USB Audio Class 1 or 2, on xHCI,
-  EHCI or UHCI controllers): plugged in, it's used first; plugged in later, sound switches
+  EHCI or UHCI controllers): there at boot, it's used if no HDMI/DisplayPort
+  monitor is; plugged in later, sound switches
   to it, and back when it's unplugged. 48 kHz 16-bit stereo when the device
   takes it, else converted (44.1 kHz, 24/32-bit, mono). On USB 2 boards a
   full-speed device plays through the UHCI or OHCI companion, or through split

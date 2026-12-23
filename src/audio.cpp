@@ -582,7 +582,8 @@ enum HdaMode { HDA_ANALOG, HDA_DIGITAL, HDA_LIST };
 static HdaMode hda_mode;
 static int want_cad, want_pin, want_dev;        // HDA_DIGITAL: the pin (and its device entry) to play through
 // HDA_LIST results: whether there's an analog output, and every HDMI/DP pin.
-struct HdaPin { uint8_t cad, nid, dev; bool dp, present; char name[32]; };
+// sure: 2 the monitor's ELD is valid, 1 the pin senses a monitor, 0 neither.
+struct HdaPin { uint8_t cad, nid, dev, sure; bool dp, present; char name[32]; };
 static HdaPin list_pins[16];
 static int list_npins;
 static bool list_analog;
@@ -842,6 +843,7 @@ static bool hda_setup_codec(int cad, uint8_t stream_tag, uint16_t fmt) {
                         }
                     }
                     if (ndev > 1) pin_dev_select(cad, n, p.dev);
+                    p.sure = (uint8_t)(best == 2 ? 2 : best == 1 && (pcaps & (1 << 2)) ? 1 : 0);
                     p.dp = type == 1 || (type < 0 && !(pcaps & (1 << 7)));
                 }
                 continue;
@@ -1641,11 +1643,13 @@ static bool arg_is(const char* cmdline, const char* want) {
 // monitor is on it), AC'97, a Sound Blaster, and the PC speaker. One plays
 // at a time; audio_select() switches.
 enum OutKind : uint8_t { OUT_SPEAKER, OUT_HDA_ANALOG, OUT_HDA_DIGITAL, OUT_AC97, OUT_SB, OUT_USB };
-struct AudioOut { OutKind kind; PciDevice d; uint8_t cad, pin, dev; bool monitor; char name[64]; };
+struct AudioOut { OutKind kind; PciDevice d; uint8_t cad, pin, dev, sure; bool monitor, dp; char name[64]; };
 #define MAX_OUTS 24
 static AudioOut outs[MAX_OUTS];
 static int nouts, cur_out = -1;
 static int latency_ms;
+static bool prefer_hdmi;         // no audio= picks something else: a monitor's sound comes first
+static bool chosen;              // the output was picked by hand (VMSB OUT, Ctrl+Shift+F2, plugging in USB): leave it
 
 static const char* hda_vendor(const PciDevice& d) {
     switch (pci_read(d, 0x00) & 0xFFFF) {
@@ -1709,10 +1713,31 @@ static bool start_out(int i) {
     return true;
 }
 
+// How good a guess an HDMI/DP output is: 4-5 the monitor's ELD is valid,
+// 2-3 a monitor is sensed, 0-1 the codec can't tell; HDMI before DisplayPort.
+static int hdmi_rank(const AudioOut& o) { return o.kind != OUT_HDA_DIGITAL ? -1 : o.sure * 2 + !o.dp; }
+static int best_hdmi(int least) {
+    int best = -1, r = least - 1;
+    for (int i = 0; i < nouts; i++) if (hdmi_rank(outs[i]) > r) { r = hdmi_rank(outs[i]); best = i; }
+    return best;
+}
+// The best output that starts, leaving out USB (and HDMI, if hdmi is false).
+static bool start_best(bool hdmi) {
+    if (hdmi)
+        for (int r = 5; r >= 2; r--)
+            for (int i = 0; i < nouts; i++) if (hdmi_rank(outs[i]) == r && start_out(i)) return true;
+    static const OutKind order[] = {OUT_HDA_ANALOG, OUT_HDA_DIGITAL, OUT_AC97, OUT_SB, OUT_SPEAKER};
+    for (OutKind kind : order)
+        for (int i = 0; i < nouts; i++)
+            if (outs[i].kind == kind && (hdmi || kind != OUT_HDA_DIGITAL) && start_out(i)) return true;
+    return false;
+}
+
 // USB audio comes and goes: one output for it, added the first time a
 // device shows up (and named after the latest one). Plugging one in
 // switches to it; unplugging it goes back to what played before.
 static int usb_out = -1, before_usb = -1;
+static bool before_chosen;
 static uint32_t usb_gen_seen;
 static void usb_sync() {
     uint32_t g = usb_audio_gen();
@@ -1728,18 +1753,13 @@ static void usb_sync() {
         snprintf(outs[usb_out].name, sizeof outs[usb_out].name, "%s", usb_audio_name());
         if (cur_out != usb_out) {
             int was = cur_out;
-            if (start_out(usb_out)) before_usb = was;
+            if (start_out(usb_out)) { before_usb = was; before_chosen = chosen; chosen = true; }
         }
     } else if (cur_out == usb_out) {
         int back = before_usb;
         before_usb = -1;
-        if (back < 0 || back == usb_out || !start_out(back)) {          // else the best of the rest
-            static const OutKind order[] = {OUT_HDA_ANALOG, OUT_HDA_DIGITAL, OUT_AC97, OUT_SB, OUT_SPEAKER};
-            bool done = false;
-            for (OutKind kind : order)
-                for (int i = 0; i < nouts && !done; i++)
-                    if (outs[i].kind == kind) done = start_out(i);
-        }
+        chosen = back >= 0 && before_chosen;
+        if (back < 0 || back == usb_out || !start_out(back)) { chosen = false; start_best(prefer_hdmi); }   // else the best of the rest
         printf("Audio: the USB audio device was unplugged\n");
     }
 }
@@ -1758,6 +1778,30 @@ bool audio_select(int i) {
     return false;
 }
 
+// VMSB OUT: output `sel` (from 0), or 100h + a kind: 0 PC speaker, 1 HD Audio
+// speakers/headphones, 2 HDMI/DP, 3 AC'97, 4 Sound Blaster, 5 USB. -1: none.
+extern "C" int audio_out_find(int sel) {
+    if (sel < 0x100) return sel >= 0 && sel < nouts ? sel : -1;
+    if (sel == 0x100 + OUT_HDA_DIGITAL) return best_hdmi(0);
+    if (sel == 0x100 + OUT_USB) return usb_out >= 0 && usb_audio_present() ? usb_out : -1;
+    for (int i = 0; i < nouts; i++) if (outs[i].kind == sel - 0x100) return i;
+    return -1;
+}
+// An output picked by hand: later rescans leave it alone.
+extern "C" int audio_out_pick(int i) {
+    if (i != cur_out && !audio_select(i)) return 0;
+    chosen = true;
+    return 1;
+}
+// VMSB OUT's list, from the guest's INT 2Fh: only looks (audio_output_count
+// may switch to a USB device, which is the sound tick's business).
+extern "C" int audio_out_list(char (*names)[64], int max, int* cur) {
+    int n = nouts < max ? nouts : max;
+    for (int i = 0; i < n; i++) memcpy(names[i], outs[i].name, 64);
+    *cur = cur_out;
+    return n;
+}
+
 AudioDriver audio_init(const char* cmdline) {
     boot_cmdline = cmdline;
     bool want_off = arg_is(cmdline, "off") || arg_is(cmdline, "speaker");
@@ -1768,6 +1812,7 @@ AudioDriver audio_init(const char* cmdline) {
     int hb = -1, hd = 0, hf = 0;
     if (hda_address(cmdline, &hb, &hd, &hf)) want_hda = true;
     bool any = !want_hda && !want_ac && !want_sb;
+    prefer_hdmi = !want_off && (any || want_hdmi);
 
     // Sound is topped up at 240 Hz (kernel.cpp), so a short cushion is enough:
     // 20 ms. A 386 can spend longer than that on one frame, so it gets 50 ms.
@@ -1826,7 +1871,7 @@ AudioDriver audio_init(const char* cmdline) {
             else snprintf(name, sizeof name, "%s %s %d%s (%02x:%02x.%x)", hda_vendor(d), hp.dp ? "DP" : "HDMI",
                           p + 1, hp.present ? "" : ", no monitor seen", d.bus, d.dev, d.fn);
             AudioOut* o = add_out(OUT_HDA_DIGITAL, &d, name);
-            if (o) { o->cad = hp.cad; o->pin = hp.nid; o->dev = hp.dev; o->monitor = true; }
+            if (o) { o->cad = hp.cad; o->pin = hp.nid; o->dev = hp.dev; o->sure = hp.sure; o->dp = hp.dp; o->monitor = true; }
         }
     }
     if (ac97_init()) { ac97_stop(); add_out(OUT_AC97, nullptr, "AC'97"); }
@@ -1840,14 +1885,20 @@ AudioDriver audio_init(const char* cmdline) {
     if (sb_init(cmdline)) { sb_stop(); add_out(OUT_SB, nullptr, "Sound Blaster"); }
     add_out(OUT_SPEAKER, nullptr, "PC speaker");
 
-    // The one to start with: what the boot options ask for, else the
-    // built-in speakers/headphones, else a monitor, else AC'97, else a
-    // Sound Blaster, else the PC speaker.
+    // The one to start with: what the boot options ask for, else a monitor
+    // (HDMI, then DisplayPort), else USB, else the built-in speakers or
+    // headphones, else AC'97, else a Sound Blaster, else the PC speaker.
     static const OutKind analog_first[] = {OUT_HDA_ANALOG, OUT_HDA_DIGITAL, OUT_AC97, OUT_SB};
     static const OutKind hdmi_first[]   = {OUT_HDA_DIGITAL, OUT_HDA_ANALOG, OUT_AC97, OUT_SB};
     const OutKind* order = want_hdmi ? hdmi_first : analog_first;
-    // USB audio first: plugged in, it's what's wanted (unless audio= says otherwise).
-    if (!want_off && usb_out >= 0 && (any || want_usb)) start_out(usb_out);
+    if (prefer_hdmi && !(want_usb && usb_out >= 0))
+        for (int r = 5; r >= 2 && cur_out < 0; r--)
+            for (int i = 0; i < nouts && cur_out < 0; i++) {
+                const AudioOut& o = outs[i];
+                if (hdmi_rank(o) != r || (hb >= 0 && (o.d.bus != hb || o.d.dev != hd || o.d.fn != hf))) continue;
+                start_out(i);
+            }
+    if (!want_off && cur_out < 0 && usb_out >= 0 && (any || want_usb)) start_out(usb_out);
     if (!want_off)
         for (int k = 0; k < 4 && cur_out < 0; k++) {
             OutKind kind = order[k];
@@ -1870,14 +1921,17 @@ AudioDriver audio_init(const char* cmdline) {
 
 // A graphics driver lit a port and turned its audio on (vmd_kapi.audio_rescan):
 // look at every HD Audio controller again, add the HDMI/DP outputs (and a
-// controller's speakers) that weren't there at boot, and keep playing what
-// played; with audio=hdmi, switch to a monitor that just appeared. From
+// controller's speakers) that weren't there at boot, and switch to the
+// monitor, unless the output was picked by hand or by audio=: then keep
+// playing what played. When the monitor's sound was turned off, back to the
+// speakers. From
 // sound_tick (sound.c), between two renders, as Ctrl+Shift+F2's switch is.
 // Returns whether something plays through a card now.
 extern "C" int audio_rescan_now(void) {
     int was = cur_out;
-    bool want_hdmi = arg_is(boot_cmdline, "hdmi");
+    bool had_eld = was >= 0 && hdmi_rank(outs[was]) >= 4;
     stop_current();                                   // hda_list resets the controllers
+    for (int k = 0; k < nouts; k++) outs[k].sure = 0;  // as they are now, below
     int first_new = -1;
     PciDevice d;
     for (int i = 0; i < 8 && hda_find(i, &d); i++) {
@@ -1906,20 +1960,27 @@ extern "C" int audio_rescan_now(void) {
             for (; k < nouts; k++)
                 if (outs[k].kind == OUT_HDA_DIGITAL && same(outs[k]) && outs[k].cad == hp.cad && outs[k].pin == hp.nid) break;
             if (k < nouts) {                          // known: its device entry and name may have changed
-                outs[k].dev = hp.dev; outs[k].monitor = true;
+                outs[k].dev = hp.dev; outs[k].sure = hp.sure; outs[k].dp = hp.dp; outs[k].monitor = true;
                 snprintf(outs[k].name, sizeof outs[k].name, "%s", name);
                 continue;
             }
             AudioOut* o = add_out(OUT_HDA_DIGITAL, &d, name);
             if (!o) break;
-            o->cad = hp.cad; o->pin = hp.nid; o->dev = hp.dev; o->monitor = true;
+            o->cad = hp.cad; o->pin = hp.nid; o->dev = hp.dev; o->sure = hp.sure; o->dp = hp.dp; o->monitor = true;
             if (first_new < 0) first_new = (int)(o - outs);
             printf("Audio: new output: %s\n", name);
         }
     }
     int pick = was;
-    if (first_new >= 0 && (want_hdmi || was < 0 || outs[was].kind == OUT_SPEAKER)) pick = first_new;
-    if (pick < 0 || !start_out(pick)) {
+    bool gone = false;
+    if (prefer_hdmi && !chosen) {
+        int h = best_hdmi(4);                         // the graphics driver gave it an ELD
+        if (h < 0) h = first_new;                     // AMD's codecs have none
+        if (h >= 0) pick = h;
+        else gone = had_eld;                          // its sound was turned off
+    } else if (first_new >= 0 && (was < 0 || (!chosen && outs[was].kind == OUT_SPEAKER))) pick = first_new;
+    if (gone && start_best(false)) {}
+    else if (pick < 0 || !start_out(pick)) {
         if (pick != was && was >= 0 && start_out(was)) {}
         else for (int k = 0; k < nouts && cur_out < 0; k++) if (outs[k].kind != OUT_SPEAKER) start_out(k);
         if (cur_out < 0) for (int k = 0; k < nouts; k++) if (outs[k].kind == OUT_SPEAKER) { start_out(k); break; }

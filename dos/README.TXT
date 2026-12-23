@@ -126,7 +126,13 @@ DOS COMMANDS (in C:\VMDOS, on the PATH)
                           works there
   VMWIFI                Pick a wireless network and join it (any wireless driver):
                           VMWIFI "name" passphrase, /L lists, /S status, /D leaves
-  VMSB 16 | PRO         Sound Blaster 16 or Pro (VMSB alone shows which)
+  VMSB                  Menu of sound outputs: press its number to switch
+                          (shows which Sound Blaster, too)
+  VMSB 16 | PRO         Sound Blaster 16 or Pro
+  VMSB OUT n            Play through output n without the menu, or
+                          VMSB OUT HDMI | HDA | USB | AC97 | SB | SPEAKER
+                          (HDMI is used by default when a monitor is found; put
+                          VMSB OUT HDA in AUTOEXEC.BAT to prefer the speakers)
   VMMIC [n | OFF | AUTO] List the microphones (each jack, and USB), or pick one
   VMSB MIC              Mic level meter (written for parrot but the parrot game doesn't
                           work because of the way it handles audio)

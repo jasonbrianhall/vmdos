@@ -170,7 +170,7 @@ more options are in [TECHNICAL.md → Build and run](TECHNICAL.md#build-and-run)
 | `Ctrl+Shift+F9` | Screenshot (save it afterwards with `VMSHOT`) |
 | `Ctrl+Shift+F10` | Show vmdos's log over the game (`Ctrl+Shift+S` saves it) |
 | `Ctrl+Shift+F11` / `F12` | Slower / faster CPU, for speed-sensitive games |
-| `Ctrl+Shift+F2` / `F3` / `F4` / `F5` | Next sound output / volume down / up / mute |
+| `Ctrl+Shift+F2` / `F3` / `F4` / `F5` | Next sound output (or `VMSB`'s menu in DOS) / volume down / up / mute |
 | `Ctrl+Shift+C` / `V` | Copy screen text / paste (shared with the host clipboard under QEMU) |
 | `Ctrl+Shift+PgUp` | Scrollback, or just use the mouse wheel |
 

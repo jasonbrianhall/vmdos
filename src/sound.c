@@ -142,7 +142,33 @@ int audio_out_count(void);
 int audio_out_current(void);
 const char *audio_out_name(int i);
 int audio_out_select(int i);
+int audio_out_find(int sel);
+int audio_out_pick(int i);
+int audio_out_list(char (*names)[64], int max, int *cur);
 static volatile int switch_req;
+
+/* VMSB OUT: INT 2Fh AX=5642h BX=8 asks the same way, and BX=7 (which lists
+   them too) says how it went: 0 done, 1 not yet, 2 it wouldn't start. */
+static volatile int pick_req, pick_state;            /* pick_req: the output + 1 */
+int sound_out_list(char (*names)[64], int max, int *cur, int *state)
+{
+    *state = pick_state;
+    return audio_out_list(names, max, cur);
+}
+int sound_out_pick(int sel)
+{
+    int i = audio_out_find(sel);
+    if (i < 0) return 0;
+    pick_state = 1;
+    pick_req = i + 1;
+    return 1;
+}
+static void pick_output(int i)
+{
+    int ok = audio_out_pick(i);
+    kprintf(ok ? "sound: output %d: %s (VMSB)\n" : "sound: output %d wouldn't start: %s (VMSB)\n", i + 1, audio_out_name(i));
+    pick_state = ok ? 0 : 2;
+}
 
 void sound_next_output(void) { switch_req = 1; }
 
@@ -209,7 +235,7 @@ static void switch_output(void)
     int cur = audio_out_current();
     for (int k = 1; k < n; k++) {                         /* the next one that starts */
         int i = (cur + k) % n;
-        if (audio_out_select(i)) {
+        if (audio_out_pick(i)) {
             snprintf(msg, sizeof msg, "%d/%d %s", i + 1, n, audio_out_name(i));
             video_osd(msg);
             kprintf("sound: output %d of %d: %s\n", i + 1, n, audio_out_name(i));
@@ -228,6 +254,7 @@ void sound_tick(void)
 {
     static u32 last;
     if (switch_req) { switch_req = 0; switch_output(); }
+    if (pick_req) { int p = pick_req; pick_req = 0; pick_output(p - 1); }
     if (rescan_req) {
         rescan_req = 0;
         if (sb_ready && !strstr(cmdline, "audio=off")) {

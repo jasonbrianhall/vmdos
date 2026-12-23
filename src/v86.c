@@ -391,6 +391,16 @@ static void do_int(struct regs *r, int n, u16 ip0)
             if (DX(r) != 0xFFFF) audio_mute_set(DX(r) != 0);
             AX(r) = (u16)audio_vol();
             CX(r) = (u16)audio_is_muted();
+        } else if (BX(r) == 7) {        /* VMSB OUT: up to CX output names of 64 bytes at ES:DI; AX = playing */
+            extern int sound_out_list(char (*names)[64], int max, int *cur, int *state);   /* (from 1; 0 none), */
+            int cur, state, max = CX(r) > 24 ? 24 : CX(r);                /* CX = how BX=8 went (0 done, */
+            char names[24][64];                                           /* 1 wait, 2 failed), DX = count */
+            int n = sound_out_list(names, max, &cur, &state);
+            memcpy(gptr(LIN(r->v86_es, DI(r))), names, (u32)n * 64);
+            AX(r) = (u16)(cur + 1); CX(r) = (u16)state; DX(r) = (u16)n;
+        } else if (BX(r) == 8) {        /* VMSB OUT: play through output CX (from 1, or 100h + kind: */
+            extern int sound_out_pick(int sel);                           /* audio_out_find); AX = 1 asked, */
+            AX(r) = (u16)sound_out_pick(CX(r) < 0x100 ? CX(r) - 1 : CX(r));   /* 0 no such output */
         } else AX(r) = (u16)sound_sb_api(BX(r));
         BX(r) = 0x564D;
         return;
