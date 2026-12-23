@@ -89,6 +89,22 @@ void ems_restart(void)
     for (int i = 1; i < MAX_HANDLES; i++) if (h[i].used) { free_pages(i); h[i].used = 0; }   /* the old DOS's pages back */
 }
 
+/* progend.c: the handles in use, a bit each; and those taken since freed. */
+void ems_mark(u32 *m)
+{
+    memset(m, 0, 32);
+    for (int i = 0; i < MAX_HANDLES; i++) if (h[i].used) m[i / 32] |= 1u << (i & 31);
+}
+void ems_free_since(const u32 *m)
+{
+    if (!total) return;
+    #define SINCE(i) (h[i].used && !(m[(i) / 32] >> ((i) & 31) & 1))
+    for (int p = 0; p < NPHYS; p++) if (cur[p][0] > 0 && SINCE(cur[p][0])) map_phys(p, -1, 0);
+    flush();
+    for (int i = 1; i < MAX_HANDLES; i++) if (SINCE(i)) { free_pages(i); h[i].used = 0; }
+    #undef SINCE
+}
+
 /* Handle hd's pages become n (more, or fewer: those past n go back),
    keeping the first ones; 0x88 when the RAM isn't there. */
 static int resize_pages(int hd, u32 n)

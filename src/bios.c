@@ -234,6 +234,7 @@ static int int16(struct regs *r)
 {
     u16 w;
     int video_window_int16(int take, u16 *w);
+    void prog_no_key(void);
     if ((AH(r) & 0xEE) == 0 && video_window_int16(!(AH(r) & 1), &w)) {   /* DOS in a window: EXIT, typed for the user (video.c) */
         AX(r) = w;
         set_zf(r, 0);
@@ -241,12 +242,12 @@ static int int16(struct regs *r)
     }
     switch (AH(r)) {
     case 0x00: case 0x10:
-        if (!kbuf_get(&w, 1)) return BIOS_RETRY;
+        if (!kbuf_get(&w, 1)) { prog_no_key(); return BIOS_RETRY; }
         if (AH(r) == 0x00 && (w & 0xFF) == 0xE0 && (w >> 8)) w &= 0xFF00;
         AX(r) = w;
         break;
     case 0x01: case 0x11:
-        if (!kbuf_get(&w, 0)) { guest_idle_poll(); set_zf(r, 1); break; }   /* no key: polling, maybe idle */
+        if (!kbuf_get(&w, 0)) { prog_no_key(); guest_idle_poll(); set_zf(r, 1); break; }   /* no key: polling, maybe idle */
         if (AH(r) == 0x01 && (w & 0xFF) == 0xE0 && (w >> 8)) w &= 0xFF00;
         AX(r) = w;
         set_zf(r, 0);
@@ -627,7 +628,7 @@ int bios_service(struct regs *r, int id, int via_stub)
         return video_int10(r) ? BIOS_CONT : BIOS_DONEF;
     case 0x11: AX(r) = rd16(BDA + 0x10); return BIOS_DONEF;
     case 0x12: AX(r) = rd16(BDA + 0x13); return BIOS_DONEF;
-    case 0x13: return int13(r);
+    case 0x13: { void prog_disk(void); prog_disk(); return int13(r); }
     case 0x14: serial_int14(r); return BIOS_DONEF;     /* serial=dos (serial.c); else time-out */
     case 0x15: return int15(r);
     case 0x16:

@@ -64,9 +64,20 @@ static u32 ptr_x, ptr_y, ptr_u;                 /* where; screen pixels per arro
 static u32 ptr_under[PTR_H][PTR_W];
 static u32 ptr_pix(u32 r, u32 c, u32 under);    /* the arrow's pixel there, or what's under it */
 
+/* The volume box of the desktop's taskbar, open while DOS is in a window
+   (vol_*, below): nothing else draws where it is. */
+static int vol_on, vol_drawing;
+static u32 vol_x, vol_y, vol_w, vol_h;
+
 static void put_row(const u32 *px, u32 n, u32 x, u32 y)
 {
     row_poll();
+    if (vol_on && !vol_drawing && y >= vol_y && y < vol_y + vol_h && x < vol_x + vol_w && x + n > vol_x) {
+        u32 e = vol_x + vol_w;
+        if (x + n > e) { u32 k = e - x; put_row(px + k, n - k, e, y); }
+        if (x >= vol_x) return;
+        n = vol_x - x;
+    }
     if (!ptr_on || y < ptr_y || y >= ptr_y + 16 * ptr_u || x >= ptr_x + 12 * ptr_u || x + n <= ptr_x) { put_raw(px, n, x, y); return; }
     u32 a = x > ptr_x ? x : ptr_x, b = x + n < ptr_x + 12 * ptr_u ? x + n : ptr_x + 12 * ptr_u;
     u32 mix[PTR_W], *un = ptr_under[y - ptr_y];
@@ -1030,7 +1041,7 @@ static int win_bx, win_by, win_bw, win_bh;      /* where the desktop's picture i
 static volatile int win_ask, win_askx, win_asky;   /* 1 to the desktop (clicked there; -1: minimized), 2 close; till DESK takes it (BL=3) */
 static volatile int win_typed;                  /* the keys that end the prompt given to it so far; -1 none to give */
 static int win_kept;                            /* it was a prompt: what it showed is in win_text */
-static volatile int win_note;                   /* say that a program is running */
+static volatile int win_note;                   /* say that a program is running; 2: that it can't be ended */
 static u16 win_text[80 * 50];
 static int win_tc, win_tr, win_tcur;            /* its size, the cursor */
 static int win_back;                            /* a prompt is being brought back: its text, once it waits for a key */
@@ -1039,11 +1050,16 @@ static int match_moving;                        /* video_screen: the monitor fol
 static u32 win_pw;                              /* the screen win_pic is of: win_pw x win_rows */
 static int win_try;                             /* the window has just been asked for */
 static int win_moving;                          /* layout() for that alone */
+static u32 win_dw, win_dh;                      /* the desktop's size, in its own pixels */
+static volatile int vol_open;                   /* the taskbar was clicked: 1 its speaker (vol_box), 2 Start (menu_*) */
+static int vol_shown = -1, vol_kind;            /* what it says: -1 to be drawn, -2 muted; for a menu, the item lit */
+static volatile int menu_hot;                   /* the item under the arrow, -1 none */
+static volatile int win_then;                   /* the menu's item to do once the program has been closed */
 static void win_drop(void)
 {
     while (draw_late && smp_active && !smp_on_ap()) __asm__ volatile("pause");   /* the helper's rows */
     ptr_hide();
-    win_shown = win_grab = win_move = win_free = wp_seen = win_back = 0; win_typed = -1;
+    win_shown = win_grab = win_move = win_free = wp_seen = win_back = vol_open = vol_on = 0; win_typed = -1;
     if (win_pic) phys_release(win_pic, win_len);
     win_pic = 0;
     if (win_state) last_layout_mode = -1;
@@ -1095,14 +1111,26 @@ static int win_shell(void)
 /* Minimize, close, or a click on the desktop: DOS runs one program at a
    time, so the desktop comes back when the window's ends. A prompt that
    waits for a command can: it's given EXIT, and DESK starts another in the
-   same directory, showing the same text, when it's wanted again. Any other
-   program has to be quit by its own keys. */
+   same directory, showing the same text, when it's wanted again. Closing
+   ends any other program too (progend.c), then the prompt; for the rest it
+   has to be quit by its own keys. (VMHV: always. What runs there is its
+   own, protected mode included.) */
 static void win_leave(int what, int x, int y)
 {
     if (win_ask) return;
-    if (!win_shell()) { win_note = 1; return; }
+    if (!win_shell() && (what != 2 || !win_sda || hv_active)) { win_note = 1; return; }
     win_askx = x; win_asky = y; win_kept = 0; win_typed = 0; win_ask = what;
 }
+/* For progend.c: is the window being closed? 1: and a program runs in it,
+   -1: its shell does, 0: no. */
+int video_window_ending(u32 *sda)
+{
+    if (win_ask != 2 || win_state != 3 || !win_sda) return 0;
+    *sda = win_sda;
+    return win_shell() ? -1 : 1;
+}
+u32 video_window_sda(void) { return win_state ? win_sda : 0; }
+void video_window_end_failed(void) { win_ask = win_then = 0; win_typed = -1; win_note = 2; }
 /* INT 16h (bios.c), a key wanted (take) or looked for: 1: *w is one. */
 int video_window_int16(int take, u16 *w)
 {
@@ -1123,7 +1151,8 @@ int video_window_int16(int take, u16 *w)
         return 0;
     }
     if (!win_ask || win_typed < 0) return 0;
-    int sh = win_shell();
+    int sh = win_shell(), prog_wants_key(void);
+    if (!sh && prog_wants_key()) { *w = 0x1C0D; return 1; }
     if (!sh || win_typed >= (int)(sizeof bye / sizeof bye[0])) return 0;
     if (sh == 1) { *w = 0x1C0D; if (take) win_typed = -1; return 1; }
     if (win_typed == 1 && win_ask == 1 && !win_kept) {                     /* Esc given: once the line is gone from the screen */
@@ -1152,6 +1181,80 @@ int video_window_int16(int take, u16 *w)
    picture (not on the screen), or the motion inside it, so that a driver's
    pointer (a count: a pixel of 640x400) stays under the arrow; pushing at
    an edge goes through, which lines them up again. */
+int audio_vol(void);
+int audio_is_muted(void);
+void audio_vol_set(int v);
+void audio_mute_set(int m);
+/* The speaker in the desktop's taskbar works while a program runs in the
+   window: vmdos shows DESK's volume box itself (desk.c vol_box: the same
+   place and size, in the desktop's pixels). */
+#define VOL_W 186
+#define VOL_H 60
+static int desk_x(int nx) { return (nx - win_bx) * (int)win_dw / win_bw - (nx < win_bx); }
+static int desk_y(int ny) { return (ny - win_by) * (int)win_dh / win_bh - (ny < win_by); }
+/* Start, while a program runs (at a prompt that waits, DESK's own opens:
+   win_leave): what can be done now, and what needs the desktop back, for
+   which the program is closed; DESK is then told what to open (BL=3). */
+enum { MI_FULL, MI_CLOSE, MI_LABEL, MI_START, MI_GAMES, MI_FILES, MI_SETTINGS, MI_RESTART, MI_OFF, MI_N };
+static const char *const menu_text[MI_N] = { "Full screen", "Close the program", "Close it, then:", "Start menu", "Games", "Files", "Settings", "Restart", "Shut down" };
+#define MENU_W 180
+#define MENU_IH 24
+#define MENU_H (MI_N * MENU_IH + 6)
+static int menu_item(int nx, int ny)
+{
+    int x = desk_x(nx) - 2, y = desk_y(ny) - ((int)win_dh - 28 - MENU_H) - 3;
+    if (x < 3 || x >= MENU_W - 3 || y < 0 || y >= MI_N * MENU_IH) return -1;
+    return y / MENU_IH == MI_LABEL ? -1 : y / MENU_IH;
+}
+static void menu_do(int i)
+{
+    vol_open = 0;
+    if (i == MI_FULL) { win_key_req = 1; return; }
+    if (win_ask) return;
+    win_then = i;
+    win_leave(2, 0, 0);
+}
+/* DESK is back (BL=3): what it's to open, 0 nothing. */
+static int menu_then(void)
+{
+    extern volatile int power_req;
+    int i = win_then;
+    win_then = 0;
+    if (i == MI_RESTART || i == MI_OFF) power_req = i == MI_OFF ? 1 : 2;   /* v86.c, at a quiet tick; the disks' caches go out */
+    return i >= MI_START && i <= MI_SETTINGS ? i - MI_START + 1 : 0;
+}
+/* A button went down at nx, ny. 1: it was for the volume, or Start. */
+static int vol_click(int nx, int ny)
+{
+    if (!win_dw || !win_dh || !win_bw || !win_bh) return 0;
+    int u = fb_h >= 900 ? 2 : 1, x = desk_x(nx), y = desk_y(ny), open = vol_open;
+    int bx = x - ((int)win_dw - 190), by = y - ((int)win_dh - 28 - 62);
+    if (open == 2 && x >= 2 && x < 2 + MENU_W && y >= (int)win_dh - 28 - MENU_H && y < (int)win_dh - 28) { win_grab = 8; return 1; }   /* on letting go */
+    if (open == 1 && bx >= 0 && bx < VOL_W && by >= 0 && by < VOL_H) {
+        win_grab = by >= 24 && by < 54 && bx >= 8 && bx < 151 ? 7 : 1;        /* 7: the slider */
+        return 1;
+    }
+    vol_open = 0;
+    if (nx >= (int)(g_x - win_side) && nx < (int)(g_x + g_w + win_side) && ny >= (int)g_y - 24 * u && ny < (int)g_y + (int)g_h + 4 * u) return 0;   /* the window's over it */
+    if (x >= 2 && x < 68 && y >= (int)win_dh - 28 && y < (int)win_dh && (open == 2 || (!win_shell() && !win_ask && win_sda && !hv_active))) {
+        vol_open = open == 2 ? 0 : 2;
+        menu_hot = -1;
+        win_grab = 8;
+        return 1;
+    }
+    if (x < (int)win_dw - 98 || x >= (int)win_dw - 76 || y < (int)win_dh - 24 || y >= (int)win_dh - 2) return 0;
+    vol_open = open != 1;
+    win_grab = 1;
+    return 1;
+}
+static void vol_slide(int nx)
+{
+    int v = (desk_x(nx) - ((int)win_dw - 190) - 14) * 100 / 130;
+    v = v < 0 ? 0 : v > 100 ? 100 : v;
+    if (v != audio_vol()) audio_vol_set(v);
+    if (audio_is_muted()) audio_mute_set(0);
+}
+
 static volatile int tab_x = -1, tab_y;          /* a tablet's last place on the screen, 0..32767; -1: a mouse moved last */
 int video_window_mouse(int abs, int *x, int *y, int b, int mods)
 {
@@ -1171,7 +1274,9 @@ int video_window_mouse(int abs, int *x, int *y, int b, int mods)
     ny = ny < 0 ? 0 : ny >= (int)fb_h ? (int)fb_h - 1 : ny;
     wp_x = nx; wp_y = ny; wp_seen = 1;
     int in = nx >= L && nx <= R && ny >= T && ny <= B;
-    if (pressed && !in) {
+    if (vol_open == 2) menu_hot = menu_item(nx, ny);
+    if (pressed && vol_click(nx, ny)) ;
+    else if (pressed && !in) {
         win_grab = 1;
         if (nx >= L && nx <= R && ny >= T - 21 * u && ny < T) {
             int r = (R + (int)win_side - nx) / u;
@@ -1186,10 +1291,12 @@ int video_window_mouse(int abs, int *x, int *y, int b, int mods)
         } else if ((b & 1) && nx >= win_bx && nx < win_bx + win_bw && ny >= win_by && ny < win_by + win_bh)
             win_leave(1, (nx - win_bx) * 32768 / win_bw, (ny - win_by) * 32768 / win_bh);
     }
-    if (pressed && in && !text) { win_free = 0; win_grab = 1; win_move = 1; }   /* the click itself isn't the program's */
+    if (pressed && in && !text && !win_grab) { win_free = 0; win_grab = 1; win_move = 1; }   /* the click itself isn't the program's */
     if (win_grab) {
+        if (win_grab == 7) vol_slide(nx);
+        if (win_grab == 8 && !(b & 7) && vol_open == 2 && menu_hot >= 0) menu_do(menu_hot);
         if (win_grab == 2 && (nx != ox || ny != oy)) { win_ax = nx - win_gx; win_ay = ny - win_gy; win_put = 1; win_move = 1; }
-        if (win_grab >= 4 && (nx != ox || ny != oy)) {
+        if (win_grab >= 4 && win_grab <= 6 && (nx != ox || ny != oy)) {
             int zx = (nx - win_gx - L + 1) * 256 / (int)win_ow, zy = (ny - win_gy - T + 1) * 256 / (int)win_oh;
             int z = win_grab == 4 ? zx : win_grab == 5 ? zy : zx > zy ? zx : zy;
             z = z < 128 ? 128 : z > 2048 ? 2048 : z;
@@ -1216,7 +1323,7 @@ int video_window_mouse(int abs, int *x, int *y, int b, int mods)
 int video_window_free(void)
 {
     if (!win_shown) return 0;
-    if (!is_text(video_mode) || vbe_on) { win_free = !win_free; win_move = 1; }
+    if (!is_text(video_mode) || vbe_on) { win_free = !win_free; win_move = 1; vol_open = 0; }
     return 1;
 }
 /* The end of a redraw: the arrow where it should be. */
@@ -1283,6 +1390,86 @@ static void win_draw(void)                      /* the desktop, and the window's
     }
 }
 
+/* Between redraws, with the arrow: the volume box put up, brought up to
+   date or taken away. */
+static void vol_text(u32 *line, int x, int y, int tx, int ty, const char *t, u32 color)
+{
+    int c = x - tx, g = y - ty;
+    if (g < 0 || g >= 16 || c < 0) return;
+    int n = 0;
+    while (t[n]) n++;
+    if (c >= n * 8) return;
+    if (font8x16[(u8)t[c / 8] * 16 + g] & (0x80 >> (c & 7))) *line = color;
+}
+#define RAISED(X, Y, W, H) (X == W - 1 || Y == H - 1 ? black : !X || !Y ? white : X == W - 2 || Y == H - 2 ? shadow : X == 1 || Y == 1 ? light : face)
+static void menu_draw(int hot)
+{
+    static u32 line[4096];
+    if (win_dh < 28 + MENU_H) return;
+    vol_x = (u32)win_bx + 2 * (u32)win_bw / win_dw;
+    vol_y = (u32)win_by + (win_dh - 28 - MENU_H) * (u32)win_bh / win_dh;
+    vol_w = MENU_W * (u32)win_bw / win_dw; vol_h = MENU_H * (u32)win_bh / win_dh;
+    if (!vol_w || !vol_h || vol_w > 4096) return;
+    u32 face = pack(48, 48, 48), white = pack(63, 63, 63), light = pack(55, 55, 55), shadow = pack(32, 32, 32), black = pack(0, 0, 0), navy = pack(0, 0, 32);
+    vol_on = vol_drawing = 1;
+    for (u32 j = 0; j < vol_h; j++) {
+        int y = (int)(j * MENU_H / vol_h), i = (y - 3) / MENU_IH, g = (y - 3) % MENU_IH;
+        for (u32 c = 0; c < vol_w; c++) {
+            int x = (int)(c * MENU_W / vol_w), lit = i == hot && x >= 3 && x < MENU_W - 3;
+            u32 p = RAISED(x, y, MENU_W, MENU_H);
+            if (y >= 3 && i < MI_N) {
+                if (lit) p = navy;
+                if (i == MI_LABEL && x >= 6 && x < MENU_W - 6 && g < 2) p = g ? white : shadow;
+                vol_text(&p, x, g, i > MI_LABEL ? 28 : 12, 4, menu_text[i], lit ? white : i == MI_LABEL ? shadow : black);
+            }
+            line[c] = p;
+        }
+        put_row(line, vol_w, vol_x, vol_y + j);
+    }
+    vol_drawing = 0;
+}
+static void vol_box(void)
+{
+    static u32 line[4096];
+    if (!vol_open || !win_shown || logov_on || media_on()) {
+        if (!vol_on) return;
+        vol_on = 0;
+        last_layout_mode = -1;                  /* what it covered: with the next frame */
+        return;
+    }
+    int kind = vol_open, v = audio_vol(), mute = audio_is_muted(), now = kind == 2 ? menu_hot + 1 : mute ? -2 : v;
+    if (vol_on && kind != vol_kind) { vol_on = 0; last_layout_mode = -1; return; }   /* (the other: with the next frame) */
+    if (vol_on && vol_shown == now) return;
+    vol_kind = kind;
+    if (kind == 2) { menu_draw(now - 1); vol_shown = now; return; }
+    vol_x = (u32)win_bx + (win_dw - 190) * (u32)win_bw / win_dw;
+    vol_y = (u32)win_by + (win_dh - 28 - 62) * (u32)win_bh / win_dh;
+    vol_w = VOL_W * (u32)win_bw / win_dw; vol_h = VOL_H * (u32)win_bh / win_dh;
+    if (!vol_w || !vol_h || vol_w > 4096) return;
+    vol_on = 1; vol_shown = now;
+    char t[8];
+    if (mute) snprintf(t, sizeof t, "mute"); else snprintf(t, sizeof t, "%d%%", v);
+    u32 face = pack(48, 48, 48), white = pack(63, 63, 63), light = pack(55, 55, 55), shadow = pack(32, 32, 32), black = pack(0, 0, 0);
+    int k = 14 + v * 130 / 100 - 5;             /* the knob: 11 x 21 */
+    vol_drawing = 1;
+    for (u32 j = 0; j < vol_h; j++) {
+        int y = (int)(j * VOL_H / vol_h);
+        for (u32 i = 0; i < vol_w; i++) {
+            int x = (int)(i * VOL_W / vol_w);
+            u32 p = RAISED(x, y, VOL_W, VOL_H);
+            if (x >= 14 && x < 144 && y >= 37 && y < 41) p = y == 37 || x == 14 ? shadow : white;
+            int kx = x - k, ky = y - 28;
+            if (kx >= 0 && kx < 11 && ky >= 0 && ky < 21) p = RAISED(kx, ky, 11, 21);
+            vol_text(&p, x, y, 10, 6, "Volume", black);
+            vol_text(&p, x, y, 151, 31, t, black);
+            line[i] = p;
+        }
+        put_row(line, vol_w, vol_x, vol_y + j);
+    }
+    vol_drawing = 0;
+}
+#undef RAISED
+
 static u32 text_pixels_w(void) { return text_cols == 40 ? 640 : (u32)text_cols * 8; }
 
 static void layout(void)
@@ -1335,6 +1522,7 @@ static void layout(void)
     int win = win_state == 3 && !win_full && !console_on && !vd_on && fb_w == win_pw && fb_h == win_rows && win_box(w, h);
     ptr_hide();
     win_shown = win;
+    vol_shown = -1;
     if (win) win_draw(); else clear_fb();
     s_x = g_x; s_y = g_y; s_w = g_w; s_h = g_h;
     /* scale=gpu: drawn at what a VGA card puts out (320x200 doubled to
@@ -3685,7 +3873,11 @@ static void video_refresh_(void)
         kprintf("video: %s\n", m);
     }
     if (win_key_req) { win_key_req = 0; if (win_state == 3) { win_full = !win_full; win_free = !win_full; last_layout_mode = -1; win_try = !win_full; } }
-    if (win_note) { win_note = 0; video_osd_("A program is running: quit it first"); }
+    if (win_note) {
+        const char *t = win_note == 2 ? "The program is busy: try again" : hv_active ? "A program is running: quit it first" : "A program is running: quit it, or close the window";
+        win_note = 0;
+        video_osd_(t);
+    }
     if (win_move) {
         win_move = 0;
         if (win_shown && last_layout_mode != -1) { win_moving = 1; last_layout_mode = -1; }
@@ -3735,6 +3927,7 @@ static void video_refresh_(void)
     if (shot_req && !draw_late) take_shot();       /* before the note goes on top (drawn later: then) */
     draw_log_overlay();
     draw_osd();
+    vol_box();
     win_pointer();
     tick_poll_end();
     refresh_done++; refresh_done_ms = ticks;
@@ -3752,7 +3945,8 @@ static void video_refresh_(void)
    a prompt put away before, its text back; 2: the whole screen until
    Ctrl+Shift+Enter. BL=3: why the window's program
    ended: AL = 0 by itself, 1 for the desktop (CX, DX = the click, as BL=2's;
-   CX = FFFFh none), 2 closed; AH = 1: it was a prompt that can come back.
+   CX = FFFFh none), 2 closed; AH = 1: it was a prompt that can come back; with AL = 2, what to
+   open: 1 the Start menu, 2 Games, 3 Files, 4 Settings (menu_do).
    BL=4: CX, DX = the real screen's size. BL=5, 6, 7: video_modes_api. AX = 1 done, 0 can't; BX = 'VM'. */
 void video_window_api(struct regs *r)
 {
@@ -3770,9 +3964,10 @@ void video_window_api(struct regs *r)
         return;
     }
     if (BL(r) == 3) {
-        AX(r) = (u16)(win_ask | (win_ask == 1 && win_kept) << 8);
+        AX(r) = (u16)(win_ask | (win_ask == 1 ? win_kept != 0 : win_ask == 2 ? menu_then() : 0) << 8);
         CX(r) = (u16)win_askx; DX(r) = (u16)win_asky;
         BX(r) = 0x564D;
+        win_then = 0;
         win_ask = 0;
         return;
     }
@@ -3803,10 +3998,12 @@ void video_window_api(struct regs *r)
                 for (u32 y = 0; y < win_rows; y++) { tick_poll(); memcpy(win_pic + y * win_row, fb + y * fb_pitch, win_row); }
                 win_state = 2;
                 win_full = win_quiet = full;
+                win_dw = vbe_on ? vbe_w : 0; win_dh = vbe_on ? vbe_h : 0;
                 win_bx = (int)s_x; win_by = (int)s_y; win_bw = (int)s_w; win_bh = (int)s_h;
                 win_sda = sda && sda < 0xA0000 ? sda : 0;
                 win_main = win_sda ? rd16(((u32)rd16(win_sda + 0x10) << 4) + 0x16) : 0;
-                win_ask = 0; win_back = back;
+                win_ask = win_then = 0; win_back = back;
+                { void prog_forget(void); prog_forget(); }
                 AX(r) = 1;
             }
         }

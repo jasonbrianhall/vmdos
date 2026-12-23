@@ -70,7 +70,7 @@ VOODOO_OBJS := $(addprefix voodoo/,vid_voodoo.o vid_voodoo_banshee_blitter.o vid
               v3card.o v3.o v3sched.o v3rom.o)
 OBJS     := $(addprefix $(BUILD)/,boot.o cpu.o bootcon.o lib.o v86.o vdev.o bios.o video.o biosblob.o bootblob.o disk.o fat.o blk_ahci.o blk_ide.o blk_virtio.o balloon_virtio.o acpi.o pvpanic.o agent.o clip.o remote.o blk_nvme.o blk_storvsc.o blk_usb.o virtio.o vmbus.o hd.o joy.o serial.o ems.o usb.o pci.o xms.o mouse.o dpmi.o mememu.o cd.o atapi.o net.o module.o ipxnet.o dhcpc.o nic_e1000.o nic_igb.o nic_igc.o nic_rtl8139.o nic_r8169.o nic_tg3.o nic_alx.o nic_atl1c.o nic_virtio.o nic_netvsc.o nic_tulip.o nic_ne2k.o fs9p.o xf9p.o nic_usb.o tcp9p.o ne2k.o sysinfo.o floppy.o hv.o hvvmx.o hvasm.o smp.o xbrz.o \
               audio.o sound.o gus.o sb/dsp.o sb/sbout.o sb/mpu.o sb/gmsynth.o sb/gmtables.o sb/fpmath.o \
-              sb/opl.o sb/dbopl.o vpci.o es1371.o vgabios.o media.o $(VOODOO_OBJS))
+              sb/opl.o sb/dbopl.o vpci.o es1371.o vgabios.o media.o progend.o $(VOODOO_OBJS))
 # kdos (shell=kernel): DOSBox-X's DOS kernel and shell in the monitor
 # (src/kdos, C++ with its own small libc; src/kdos_host.c is the monitor's
 # side). It uses std::string/map/vector with libstdc++'s headers: string's

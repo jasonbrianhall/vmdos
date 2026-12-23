@@ -1070,6 +1070,18 @@ void vdev_init(void)
     next_irq0 = pit_clock() + 65536;
 }
 
+/* progend.c: a program ended from outside. The IRQ masks as they were
+   before it, no interrupt in service, the timer at 18.2 Hz, the speaker off. */
+u16 vpic_masks(void) { return (u16)(pm.imr | ps.imr << 8); }
+int vpic_idle(void) { return !pm.isr && !ps.isr; }
+void vdev_prog_ended(u16 masks)
+{
+    vpic_reset();
+    pm.imr = (u8)masks; ps.imr = (u8)(masks >> 8);
+    port_out(0x43, 0x36, 1); port_out(0x40, 0, 1); port_out(0x40, 0, 1);
+    port_out(0x61, port_in(0x61, 1) & 0xFC, 1);
+}
+
 void vpic_debug(char *buf, int n)
 {
     snprintf(buf, n, "PIC irr %02x/%02x isr %02x/%02x imr %02x/%02x", pm.irr, ps.irr, pm.isr, ps.isr, pm.imr, ps.imr);

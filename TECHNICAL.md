@@ -409,9 +409,15 @@ the program's until Ctrl+Shift+F1 or coming back from the whole screen frees
 it; a click in the picture gives it back. DESK
 uses it for its DOS Prompt. What's around the window is a picture: the
 desktop has ended. Clicking it, minimizing or closing the window while a
-prompt waits for a command types EXIT to it (`video_window_int16`); DESK
+prompt waits for a command types EXIT to it (`video_window_int16`); closing it while
+a program runs ends the program first (`src/progend.c`: a DPMI client is
+dropped, its vectors, IRQ masks, XMS and EMS are put back, then INT 21h
+AH=4Ch), except in VMHV; DESK
 then starts, asks why (BL=3) and does that click, and later opens another
-prompt in the same directory, on which vmdos puts the old one's text back. The card's scaler (`scale=gpu`) isn't used while
+prompt in the same directory, on which vmdos puts the old one's text back. The
+taskbar's speaker works meanwhile: vmdos draws DESK's volume box itself (`vol_box`),
+and Start opens a small menu of vmdos's while a program runs (`menu_do`): full screen, close, or close and go to
+DESK's Start menu, Files or Settings, restart or shut down. The card's scaler (`scale=gpu`) isn't used while
 the window shows.
 
 A video driver can offer the monitor's real resolutions

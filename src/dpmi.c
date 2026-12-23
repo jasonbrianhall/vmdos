@@ -32,6 +32,7 @@ struct ctx {
 };
 
 static struct regs *switch_frame;
+struct regs *dpmi_switching(void) { return switch_frame; }
 struct regs *dpmi_take_switch(void) { struct regs *r = switch_frame; switch_frame = 0; return r; }
 
 static void get_ctx(struct regs *r, struct ctx *c)
@@ -601,6 +602,7 @@ static struct regs *terminate(struct ctx *c, u8 code, const char *why)
    the guest's memory is set up again). dpmi_resume_rm: the guest goes on
    at rm's real-mode registers; resume builds the V86 frame at the stack's
    top, wherever the interrupted one was (a client's PM frame too). */
+int dpmi_in_rm_call(void);
 int dpmi_client_active(void) { return client || nest; }
 void dpmi_forget(void)
 {
@@ -610,6 +612,19 @@ void dpmi_forget(void)
         nest_pop();
     }
     stepping = 0; step_tf = 0; late_armed = 0;
+}
+/* The program psp is about to be ended from outside (progend.c): if it's
+   the client, it's dropped, as terminate does. 0: not now, the CPU is in
+   another client (psp is a real-mode program it started). */
+int dpmi_end_client(u16 psp, int to_pm)
+{
+    if (!client) return 1;
+    if (psp_seg != psp) return !to_pm && (!xdepth || dpmi_in_rm_call());
+    kprintf("DPMI: client (PSP %04x) ended from outside\n", psp);
+    stepping = 0; step_tf = 0; late_armed = 0;
+    reset_client();
+    if (nest) nest_pop();
+    return 1;
 }
 struct regs *dpmi_resume_rm(struct regs *rm_regs)
 {

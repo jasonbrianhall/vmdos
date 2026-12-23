@@ -117,6 +117,7 @@ static kco *cur;                       /* the coroutine running, NULL: the trap 
 static uint32_t trap_sp;               /* the trap's stack while a coroutine runs */
 static kco *waiting[CO_MAX];           /* in DOSBOX_RunMachine, innermost last */
 static int nwait;
+extern "C" int kdos_waiting(void) { return nwait; }   /* progend.c */
 
 static void co_entry(void)
 {

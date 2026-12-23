@@ -338,6 +338,7 @@ static void do_int(struct regs *r, int n, u16 ip0)
         v3_vbe_bank(BX(r), DX(r))) { AX(r) = 0x004F; return; }                     /* the card's BIOS, done here */
     if (n == 0x2F && AX(r) == 0x1687) { dpmi_detect(r); return; }    /* DPMI host */
     if (n == 0x2F && AX(r) == 0x1680) { disk_idle(); idle_wait(); AL(r) = 0; return; }   /* release time slice: idle */
+    if (n == 0x21) { int prog_int21(struct regs *r); if (prog_int21(r)) return; }   /* closing DOS's window (progend.c) */
     if (n == 0x21 && AH(r) == 0x4B) hd_dos_up();                        /* a program runs: DOS has its drives */
     if (n == 0x21 && AX(r) == 0x4B03 && !xms_hidden) {                   /* overlay: see ovl_check_return */
         ovl_pending = 1; ovl_cs = (u16)r->cs; ovl_ip = IP(r); ovl_sp = SP(r);
@@ -975,6 +976,11 @@ static struct regs *isr_dispatch_inner(struct regs *r)
 out:
     if ((from_v86 || from_pm) && soft_boot_req && !hv_active && usb_quiet() && !disk_busy() && !hd_busy())
         soft_boot_now();                              /* Ctrl+Shift+F6 reboot, REBOOT /S: the new frame via dpmi_take_switch */
+    else if ((from_v86 || from_pm) && !hv_active && usb_quiet() && !disk_busy() && !hd_busy()) {
+        int prog_end_poll(int to_pm);                 /* DOS's window closed: its program ended, likewise */
+        struct regs *dpmi_switching(void), *to = dpmi_switching();
+        prog_end_poll(!((to ? to : r)->eflags & EFL_VM));
+    }
     {
         struct regs *sw = dpmi_take_switch();
         if (sw) r = sw;

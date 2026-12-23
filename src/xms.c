@@ -31,6 +31,18 @@ void xms_restart(void)
     set_a20(0);
 }
 
+/* progend.c: the handles in use, a bit each; and those taken since freed. */
+void xms_mark(u32 *m)
+{
+    m[0] = m[1] = 0;
+    for (int i = 1; i <= MAX_HANDLES; i++) if (h[i].used) m[(i - 1) / 32] |= 1u << ((i - 1) & 31);
+}
+void xms_free_since(const u32 *m)
+{
+    for (int i = 1; i <= MAX_HANDLES; i++)
+        if (h[i].used && !(m[(i - 1) / 32] >> ((i - 1) & 31) & 1)) { set_size((u16)i, 0); h[i].used = 0; h[i].locks = 0; }
+}
+
 /* What FreeDOS does (with DOS=HIGH) before it starts a program from
    INT 21h AX=4B00h: an XMS local disable, so the program runs with A20 off
    and EXEPACK's unpacker, loaded below 64 KiB, wraps around to low memory

@@ -413,10 +413,12 @@ static void dos_window(const char *title)
     if (title) strcpy((char *)LOW, title);
     rmint(0x2F);
 }
+static int then_open;                           /* closed from vmdos's own Start menu: what to open now */
 static void window_ended(void)                  /* why the last one did (BL=3) */
 {
     memset(&rm, 0, sizeof rm);
     rm.eax = 0x5656; rm.ebx = 3; rmint(0x2F);
+    if ((rm.ebx & 0xFFFF) == 0x564D && (rm.eax & 0xFF) == 2) then_open = rm.eax >> 8 & 0xFF;
     if ((rm.ebx & 0xFFFF) != 0x564D || (rm.eax & 0xFF) != 1) return;
     if (rm.eax & 0x100 && getcwd(kept_dir, sizeof kept_dir)) kept = 1;
     if ((rm.ecx & 0xFFFF) != 0xFFFF) { replay = 1; rep_x = rm.ecx & 0xFFFF; rep_y = rm.edx & 0xFFFF; }
@@ -1337,6 +1339,11 @@ int main(int argc, char **argv)
         }
         ev = input();
         wtitle[0] = 0; wfull = 0;                   /* (set by what is started in this round) */
+        if (then_open) {                        /* 1 the Start menu, 2 Games, 3 Files, 4 Settings */
+            if (then_open == 1) { menu(0, M_START, 2, SH - TASKH + 2, 1); dirty = 1; }
+            else command(then_open == 2 ? C_GAMES : then_open == 3 ? C_FILES : C_SETTINGS);
+            then_open = 0;
+        }
         if (replay == 1 && down) replay = 0;    /* the button is still down: that's the click */
         if (replay) {
             mx = rep_x * SW >> 15; my = rep_y * SH >> 15; dirty = 1;
