@@ -306,6 +306,29 @@ int link(const char* want_name)
     return 0;
 }
 
+// Start the linked module (BL=5, and the built-in ones). 0, or an error with
+// *n = init's code; else *n = its cards.
+int start_pending(int* n)
+{
+    if (!pending) return 6;
+    Module& m = *pending;
+    int e = m.m->init(&kapi);
+    if (e) {
+        kprintf("module: %s: init failed (%d)\n", m.name, e);
+        if (!m.cards) phys_release(m.mem, m.mem_len);   // (with cards started its code stays: they point into it)
+        else { m.started = true; nmods++; }
+        pending = 0;
+        *n = e;
+        return 9;
+    }
+    m.started = true;
+    nmods++;
+    pending = 0;
+    kprintf("module: %s started (%d card%s)\n", m.name, m.cards, m.cards == 1 ? "" : "s");
+    *n = m.cards;
+    return 0;
+}
+
 // text out to a DOS buffer
 struct Out { char* p; unsigned room, n; };
 void out(Out& o, const char* fmt, ...)
@@ -442,6 +465,24 @@ extern "C" void module_tick(void)
         if (mcards[i].vc.ops->tick && mcards[i].c->running) mcards[i].vc.ops->tick(&mcards[i].vc);
 }
 
+// Modules built into the kernel (make BUILTIN="ath9k hswhdmi"): whole .VMD
+// files in the image ($(BUILD)/builtin.S), linked and started as VMMOD LOAD
+// does, just before DOS. modules=off on the command line leaves them out.
+struct Builtin { const char* name; const uint8_t* data; uint32_t len; };
+extern "C" const Builtin builtin_modules[];              // ends with a 0 name
+extern "C" void module_builtin(void)
+{
+    if (!builtin_modules[0].name) return;
+    if (strstr(cmdline, "modules=off")) { kprintf("module: built-in modules left out (modules=off)\n"); return; }
+    for (const Builtin* b = builtin_modules; b->name; b++) {
+        img = (uint8_t*)b->data; img_len = img_got = b->len;     // (link only reads it)
+        int e = link(b->name), n = 0;
+        img = 0; img_len = img_got = 0;                 // the image's, not the heap's: not released
+        if (!e) e = start_pending(&n);
+        if (e) kprintf("module: built-in %s not loaded (error %d, %d)\n", b->name, e, n);
+    }
+}
+
 extern "C" void module_api(struct regs* r)
 {
     int fn = BL(r);
@@ -500,22 +541,9 @@ extern "C" void module_api(struct regs* r)
         AX(r) = 0;
         return; }
     case 5: {
-        if (!pending) { AX(r) = 6; return; }
-        Module& m = *pending;
-        int e = m.m->init(&kapi);
-        if (e) {
-            kprintf("module: %s: init failed (%d)\n", m.name, e);
-            if (!m.cards) phys_release(m.mem, m.mem_len);   // (with cards started its code stays: they point into it)
-            else { m.started = true; nmods++; }
-            pending = 0;
-            AX(r) = 9; CX(r) = (uint16_t)e;
-            return;
-        }
-        m.started = true;
-        nmods++;
-        pending = 0;
-        kprintf("module: %s started (%d card%s)\n", m.name, m.cards, m.cards == 1 ? "" : "s");
-        AX(r) = 0; CX(r) = (uint16_t)m.cards;
+        int n = 0, e = start_pending(&n);
+        AX(r) = (uint16_t)e;
+        if (e != 6) CX(r) = (uint16_t)n;
         return; }
     case 6: {
         Out o = { (char*)gptr(LIN(r->v86_es, DI(r))), CX(r), 0 };

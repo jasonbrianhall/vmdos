@@ -987,6 +987,7 @@ void kmain(u32 magic, struct mb_info *mb)
     smp_start(tramp);
     v3_mp_start();                                /* voodoo3: its triangles on the render helpers */
     perf_io_probe();
+    { void module_builtin(void); module_builtin(); }   /* make BUILTIN=...: as VMMOD LOAD would */
     kprintf("starting DOS\n");
     if (vga_native_logscreen()) bootcon_dos_started();   /* video=vbe on another card: the log stays here */
     else bootcon_stop();
