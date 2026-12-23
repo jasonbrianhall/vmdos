@@ -109,6 +109,18 @@ jobs:
           xz -T0 -6 out/vmdos-usb.img
           cp vmdos.efi out/
 
+      # Just the kernel, with every driver module that needs no firmware inside
+      # (BUILTIN=all): a zip with the stick's own paths, to unzip onto its root.
+      - name: Kernel with the drivers built in
+        run: |
+          make -j"$(nproc)" vmdos.elf vmdos.efi BUILTIN=all
+          nm build/builtin.o | sed -n 's/.* n_/built in: /p' | tee builtin.txt
+          grep -q 'ATH9K' builtin.txt && grep -q 'HSWHDMI' builtin.txt || { echo 'modules missing from the kernel'; exit 1; }
+          rm -rf drv && mkdir -p drv/boot drv/EFI/vmdos
+          cp vmdos.elf drv/boot/
+          cp vmdos.efi drv/EFI/vmdos/
+          (cd drv && zip -9 -X -D ../out/vmdos-drivers.zip boot/vmdos.elf EFI/vmdos/vmdos.efi)
+
       - name: Build esp.img for a 486 (CPU=486)
         run: |
           make -j"$(nproc)" esp CPU=486 FRESH=1 ESP_MB=$ESP_MB ESP_FAT=$ESP_FAT EXTRA= RAMDISK= ISO=
@@ -165,6 +177,16 @@ jobs:
           a fresh image if something new needs them.
 
           vmdos.efi alone: for an existing EFI system partition (see the README).
+
+          **Only the kernel, with the drivers built in: vmdos-drivers.zip.** Unzip it onto the root of an
+          existing vmdos stick (C:\\) and let it overwrite: it holds just boot/vmdos.elf (legacy BIOS) and
+          EFI/vmdos/vmdos.efi (UEFI), at the paths they have there. The same kernel with the HDMI/video
+          modules (HSWHDMI, BSWHDMI, SNBHDMI, SKLHDMI, NVHDMI, RADHDMI) and Atheros WiFi (ATH9K) inside;
+          the ones your PC has the hardware for start at boot, without VMMOD LOAD.
+
+          Nothing else on the stick changes. Take VMMOD LOAD lines for these modules out of AUTOEXEC.BAT.
+          \`modules=off\` on the kernel command line starts it without them. RTLWIFI isn't in it
+          (it needs its firmware from C:): VMMOD LOAD RTLWIFI as before.
 
           **vmdos-usb-486.img.xz**: the same image built for 486 CPUs (CPU=486), for old PCs with no
           Pentium Pro-class CPU; boot it from the legacy BIOS. Use vmdos-usb.img.xz on anything newer:

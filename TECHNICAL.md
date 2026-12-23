@@ -28,6 +28,7 @@ make            # vmdos.elf (first run fetches KERNEL.SYS/COMMAND.COM into freed
                 # make esp also builds bash and the Unix tools for C: into deps/ the first time:
                 # the DJGPP cross compiler (80 MB) and their sources are fetched; UNIX= skips them
 make efi        # vmdos.efi: a UEFI application, no GRUB needed
+make vmdos.elf vmdos.efi BUILTIN=all   # just the kernel, driver modules inside (not rtlwifi)
 make esp        # esp.img: the EFI disk, also C: (FreeDOS at its root, EFI/BOOT/BOOTX64.EFI); dd it to a disk
 make iso        # vmdos.iso (GRUB), hybrid BIOS/UEFI
 make run        # QEMU, BIOS (-kernel)

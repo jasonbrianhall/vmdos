@@ -30,6 +30,8 @@
 #   with no C: (no disk with KERNEL.SYS vmdos can drive, no RAM disk dos.img)
 #   vmdos boots it as A: rather than stopping.
 # VERSION: shown by vmdos.efi and the kernel (default: git describe)
+# BUILTIN=all (or "ath9k hswhdmi"): driver modules inside the kernel, started
+#   at boot without VMMOD LOAD (not rtlwifi: its firmware is on C:).
 # CPU=486: a kernel that runs on a 486 (no CMOV etc.; built in build-486/).
 #   Default 686 (Pentium Pro and later). The Voodoo 3 code is always 686:
 #   voodoo3 needs a P6 anyway.
@@ -198,9 +200,12 @@ $(BUILD)/bootblob.o: src/bootblob.S $(BUILD)/fat16.bin $(BUILD)/fat32lba.bin
 
 # BUILTIN="ath9k hswhdmi": those modules inside the kernel, started at boot
 # without VMMOD (module_builtin; modules=off skips them). Not ones that need
-# firmware: that is on C:, which DOS reads.
+# firmware: that is on C:, which DOS reads. BUILTIN=all: every other one in
+# modules/ (each looks for its hardware and stays out when it isn't there).
 BUILTIN      ?=
-BUILTIN_UP   := $(shell echo '$(BUILTIN)' | tr a-z A-Z)
+MODS_NOT_ALL := rtlwifi test wifisim            # firmware; for testing
+BUILTIN_LIST := $(if $(filter all,$(BUILTIN)),$(filter-out $(MODS_NOT_ALL),$(patsubst modules/%/,%,$(sort $(wildcard modules/*/)))),$(BUILTIN))
+BUILTIN_UP   := $(shell echo '$(BUILTIN_LIST)' | tr a-z A-Z)
 BUILTIN_VMDS := $(patsubst %,$(BUILD)/modules/%.VMD,$(BUILTIN_UP))
 ifneq ($(filter RTLWIFI,$(BUILTIN_UP)),)
 $(error BUILTIN: rtlwifi needs its firmware from C:, so VMMOD LOAD it instead)
