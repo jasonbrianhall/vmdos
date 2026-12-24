@@ -456,7 +456,7 @@ C_ONLY_MAP   += $(BUILD)/modules/ATH9K.VMD=LIB/MODULES/WIFI/ATH9K.VMD dos/lib/FI
                 $(BUILD)/modules/SNBHDMI.VMD=LIB/MODULES/VIDEO/SNBHDMI.VMD
 # Firmware put on C: as it is: dos/lib/firmware/<Linux path>, uncompressed
 # (e.g. dos/lib/firmware/rtlwifi/rtl8723befw_36.bin -> C:\LIB\FIRMWARE\rtlwifi\...)
-FIRMWARE_FILES := $(shell find dos/lib/firmware -type f 2>/dev/null)
+FIRMWARE_FILES := $(shell find dos/lib/firmware -type f ! -name '* *' 2>/dev/null)
 C_ONLY_DEPS  += $(FIRMWARE_FILES)
 C_ONLY_MAP   += $(foreach f,$(FIRMWARE_FILES),$(f)=LIB/FIRMWARE/$(patsubst dos/lib/firmware/%,%,$(f)))
 # UPGRADE: gets the newest release from GitHub (bash, so with UNIX only). It

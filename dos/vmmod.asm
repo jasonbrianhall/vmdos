@@ -415,8 +415,15 @@ fopen:  push si
         mov dx, 1                       ; open if it exists
         stc
         int 21h
-        jc .short
-        cmp ax, 7100h                   ; not supported
+        jnc .got
+        cmp ax, 2                       ; long names work and there's none by this one:
+        je .no                          ; not a try as 8.3, where the name cut short may be
+        cmp ax, 3                       ; another file (BRCMFMAC.BIN: some other chip's)
+        jne .short
+.no:    pop si
+        stc
+        ret
+.got:   cmp ax, 7100h                   ; not supported
         je .short
         pop si
         clc

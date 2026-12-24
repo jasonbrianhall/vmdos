@@ -156,6 +156,7 @@ def copy_files(out, files, update):
     # shows is a name to type (a ~1 tail only if two would clash)
     env = dict(os.environ, MTOOLS_SKIP_CHECK="1", MTOOLS_NAME_NUMERIC_TAIL="0")
     made = set()
+    shorts = set()              # the 8.3 names of what this run put there
     expanded = []
     user = set()
     for p in files:
@@ -180,11 +181,16 @@ def copy_files(out, files, update):
                     made.add(d)
             mode = keep if parts[-1].upper() in KEEP else ["-o"]
             short = short_name(parts[-1])
-            if short != parts[-1].upper() and mode == ["-o"]:
+            # (not one put there in this run, nor in LIB/FIRMWARE: many files
+            # there share their first 8 letters, brcmfmac4350-pcie.bin ...)
+            at = "/".join(parts[:-1] + [short]).upper()
+            if (short != parts[-1].upper() and mode == ["-o"] and at not in shorts and
+                    not at.startswith("LIB/FIRMWARE/")):
                 # a long name (resize2fs.exe) replaces an older image's
                 # 8.3 file of the name it truncates to (RESIZE2F.EXE)
                 subprocess.run(["mdel", "-i", img, "::/" + "/".join(parts[:-1] + [short])], env=env,
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            shorts.add(at)
             subprocess.run(["mcopy"] + mode + ["-i", img, src, "::/" + "/".join(parts)], check=mode == ["-o"], env=env)
         elif os.path.isdir(p):
             subprocess.run(["mcopy", "-s"] + keep + ["-i", img, p, "::/"], check=not update, env=env)
