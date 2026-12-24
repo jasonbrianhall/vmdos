@@ -3096,10 +3096,6 @@ void net80211_rx ( struct net80211_device *dev, struct io_buffer *iob,
 		     iob_len ( iob ) < IEEE80211_TYP_FRAME_HEADER_LEN + extra )
 			goto drop;		/* (4-address frames: not for us) */
 		qc = hdr->data[0] | ( hdr->data[1] << 8 );
-		if ( qc & IEEE80211_QOS_AMSDU ) {
-			dev->rx_amsdu++;	/* (never agreed to) */
-			goto drop;
-		}
 		dev->rx_qos++;
 		/* (unicast from the access point, on a TID with block ack) */
 		if ( ! ( hdr->addr1[0] & 1 ) && dev->reorder[qc & 7].active &&
@@ -3111,6 +3107,12 @@ void net80211_rx ( struct net80211_device *dev, struct io_buffer *iob,
 		iob_pull ( iob, extra );
 		hdr = iob->data;
 		hdr->fc &= ~( IEEE80211_STYPE_QOS | IEEE80211_FC_ORDER );
+		/* several packets in one (A-MSDU): net80211_rx_deliver takes it
+		   apart, in its turn; the Order bit, free now, says so */
+		if ( qc & IEEE80211_QOS_AMSDU )
+			hdr->fc |= IEEE80211_FC_ORDER;
+	} else if ( type == IEEE80211_TYPE_DATA ) {
+		hdr->fc &= ~IEEE80211_FC_ORDER;
 	}
 
 	/* vmdos: in sequence, when the access point aggregates (block ack) */
@@ -3128,6 +3130,55 @@ void net80211_rx ( struct net80211_device *dev, struct io_buffer *iob,
 		hdr->fc, hdr->seq );
 	free_iob ( iob );
 	return;
+}
+
+/**
+ * vmdos: an A-MSDU's packets, each onward as a frame of its own
+ *
+ * Every 802.11n station has to take these, though we never agree to them
+ * inside block ack; access points (802.11ac and ax ones above all) send
+ * them. Each packet: destination, source, length (big-endian), LLC/SNAP
+ * and data, padded to 4 bytes but for the last.
+ */
+static void net80211_rx_amsdu ( struct net80211_device *dev,
+				struct io_buffer *iob )
+{
+	static const u8 snap[6] = { 0xaa, 0xaa, 0x03, 0, 0, 0 };
+	struct ieee80211_frame *hdr = iob->data;
+	u8 *p = hdr->data;
+	size_t left = iob_len ( iob ) - IEEE80211_TYP_FRAME_HEADER_LEN;
+
+	dev->rx_amsdu++;
+	/* (a plain packet passed off as one of these, the mark for them not
+	   being protected, starts with LLC/SNAP: CVE-2020-24588) */
+	if ( left < 14 || memcmp ( p, snap, 6 ) == 0 )
+		goto done;
+	while ( left >= 14 && ( dev->state & NET80211_ASSOCIATED ) ) {
+		size_t len = ( p[12] << 8 ) | p[13], pad;
+		struct io_buffer *one;
+		struct ieee80211_frame *h;
+
+		if ( len > left - 14 )
+			break;
+		if ( len >= IEEE80211_LLC_HEADER_LEN &&
+		     ( ( p[0] & 1 ) || memcmp ( p, dev->netdev->ll_addr, ETH_ALEN ) == 0 ) &&
+		     ( one = alloc_iob ( IEEE80211_TYP_FRAME_HEADER_LEN + len ) ) ) {
+			h = iob_put ( one, IEEE80211_TYP_FRAME_HEADER_LEN );
+			memcpy ( h, hdr, IEEE80211_TYP_FRAME_HEADER_LEN );
+			h->fc &= ~IEEE80211_FC_ORDER;
+			memcpy ( h->addr1, p, ETH_ALEN );
+			memcpy ( h->addr3, p + ETH_ALEN, ETH_ALEN );
+			memcpy ( iob_put ( one, len ), p + 14, len );
+			netdev_rx ( dev->netdev, one );
+		}
+		pad = ( 4 - ( ( 14 + len ) & 3 ) ) & 3;
+		if ( left < 14 + len + pad )
+			break;
+		p += 14 + len + pad;
+		left -= 14 + len + pad;
+	}
+ done:
+	free_iob ( iob );
 }
 
 /**
@@ -3157,6 +3208,12 @@ static void net80211_rx_deliver ( struct net80211_device *dev,
 		extern unsigned long vmd_foreign;
 		vmd_foreign++;
 		goto drop;
+	}
+
+	/* vmdos: several packets in one */
+	if ( hdr->fc & IEEE80211_FC_ORDER ) {
+		net80211_rx_amsdu ( dev, iob );
+		return;
 	}
 
 	/* Data frames get dropped or sent to the net_device. */

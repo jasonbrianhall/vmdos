@@ -1185,7 +1185,7 @@ static int a_control ( struct vmd_card *c, int op, void *vbuf, unsigned len ) {
 					( unsigned long ) ( *K->ticks / 60000 ), rx_full );
 		}
 		n += snprintf ( buf + n, len - n, "\r\n  802.11n: %s; access point: HT %s (MCS mask %02x, short GI %s,"
-				" protection %d), WMM %s; in use: QoS %s, HT %s; QoS frames in %lu, A-MSDU dropped %lu;"
+				" protection %d), WMM %s; in use: QoS %s, HT %s; QoS frames in %lu, A-MSDUs %lu;"
 				" block ack %lu accepted, %lu refused%s; reordered %lu, old %lu, never came %lu",
 				dev->ht_allow ? "asked for" : ( dev->hw->flags & NET80211_HW_HT ) ? "off (ht=0)" : "not in this chip",
 				dev->ap_ht ? "yes" : "no", dev->ap_mcs,

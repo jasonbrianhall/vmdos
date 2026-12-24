@@ -30,10 +30,11 @@ extern const struct vmd_kapi *K;	/* (vmdlib) */
    to the chip as 9100 bytes, as Linux does (an 8 KB A-MSDU), and lies in
    its own 16 KB of pages, outside the module's heap: a frame the chip
    writes past what it should can't reach the heap's block headers. */
-#define RTL_RX_RING		32
+#define RTL_RX_RING		128		/* as many as memory allows, RTL_RX_MIN at least (Linux: 512) */
+#define RTL_RX_MIN		32
 #define RTL_RX_BUF		9100		/* (rtl_pci: rxbuffersize) */
 #define RTL_RX_ALLOC		16384
-#define RTL_TX_RING		16
+#define RTL_TX_RING		64
 enum rtl_queue {			/* the TX queues used (Linux has 9) */
 	RTL_Q_MGMT = 0,			/* management frames */
 	RTL_Q_BE,			/* data (best effort) */
@@ -119,6 +120,9 @@ struct rtl_chip {
 	void ( * set_link ) ( struct rtl_dev *rtl, const uint8_t *bssid );
 	/* the access point's signal, 0-100 (rate adaptation; 0: none) */
 	void ( * rssi_report ) ( struct rtl_dev *rtl, unsigned percent );
+	/* every 2 s with the radio on: adapt to the noise (percent: the
+	   access point's signal, 0: not joined) (0: none) */
+	void ( * adapt ) ( struct rtl_dev *rtl, unsigned percent );
 	void ( * set_slot ) ( struct rtl_dev *rtl, int short_slot );
 	void ( * set_mac ) ( struct rtl_dev *rtl, const uint8_t *mac );
 	/* use antenna 0 (main) or 1 (aux), now if the radio's on; -1: only
@@ -180,6 +184,7 @@ struct rtl_dev {
 	void *rx_ring;
 	uint32_t rx_dma;
 	uint8_t *rx_buf[RTL_RX_RING];
+	unsigned rx_n;				/* how many of them there are */
 	unsigned rx_idx;
 	struct rtl_txq tx[RTL_NQ];
 	unsigned long rx_frames, rx_errors, rx_reports, rx_nomem;
@@ -211,6 +216,7 @@ struct rtl_dev {
 	int ant_n[2], ant_sum[2];	/* beacons, their dBm: first antenna, second */
 	int ant_first;			/* which that was */
 	unsigned long rx_nosignal;
+	uint32_t adapt_time;
 	uint32_t rssi_sent;		/* when it was last told to the firmware (ms) */
 	unsigned long tx_fw_rate, tx_fixed_rate;
 	/* data frames from the access point: how many, how many sent again

@@ -528,6 +528,29 @@ static int sim_transmit ( struct net80211_device *dev, struct io_buffer *iob ) {
 				air ( s, r );
 			b->echoed++;
 		}
+		/* and as two packets in one frame (A-MSDU), as newer access points
+		   send them: both must arrive; and a third, not for us, must not */
+		if ( b->pairwise && b->sta_qos && ( r = dframe ( b, IEEE80211_FC_FROMDS, sim_sta, sim_peer, 3 * ( len + 20 ), 0 ) ) ) {
+			struct io_buffer *e;
+			int m;
+			( ( u8 * ) r->data )[24] |= 0x80;
+			for ( m = 0; m < 3; m++ ) {
+				size_t whole = 14 + len;
+				u8 *p = iob_put ( r, m < 2 ? ( whole + 3 ) & ~3 : whole );
+				memset ( p, 0, whole );
+				memcpy ( p, m == 1 ? bcast : hdr->addr2, ETH_ALEN );
+				if ( m == 2 )
+					p[5] ^= 0x55;
+				memcpy ( p + 6, sim_peer, ETH_ALEN );
+				p[12] = len >> 8; p[13] = len;
+				memcpy ( p + 14, body, len );
+			}
+			memcpy ( ( ( struct ieee80211_frame * ) r->data )->addr1, hdr->addr2, ETH_ALEN );
+			e = b->pairwise->encrypt ( b->pairwise, r );
+			free_iob ( r );
+			if ( e )
+				air ( s, e );
+		}
 		/* and as a broadcast from the peer too (group key, as IPv6
 		   router advertisements, ARP requests and the like come) */
 		if ( ( r = dframe ( b, IEEE80211_FC_FROMDS, bcast, sim_peer, len + 16, 0 ) ) ) {

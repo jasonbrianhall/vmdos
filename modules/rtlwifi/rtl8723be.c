@@ -61,6 +61,11 @@ struct rtl8723be {
 	uint32_t ra_mask;		/* the rates given the firmware */
 	unsigned rssi_pct;		/* the signal last told it */
 	unsigned bt_cal_waits;		/* for Bluetooth's calibration (50 ms each) */
+	/* the sensitivity (dig_t), adapted to the noise */
+	int dig_off;			/* dig=0: as the tables leave it */
+	int igi, igi_min, igi_max, igi_bad, fa_hits, fa_recover, dig_linked;
+	uint8_t cck_thresh;
+	unsigned fa_all;		/* false alarms in the last 2 s */
 	unsigned h2c_lost;		/* commands the firmware didn't take */
 	int btcoexist;			/* Bluetooth on the card: REG_MULTI_FUNC_CTRL bit 18 */
 	int ant_num;			/* ANT_X2 / ANT_X1 */
@@ -992,6 +997,90 @@ static void bb_counters ( struct rtl_dev *rtl, struct bb_counts *n ) {
 
 static void tx_ring_init ( struct rtl_dev *rtl, void *ring, unsigned n, uint32_t dma );
 
+/* rtl8723be_dm_dig: the receiver's initial gain (0xc50). Too sensitive, near
+   an access point or in a noisy place, and it's busy with noise when the
+   frames come; too deaf, and they're missed. By the access point's signal,
+   and the false alarms since the last time. Then
+   rtl8723be_dm_cck_packet_detection_thresh. */
+#define DIG_MIN		0x1e			/* (DM_DIG_MIN) */
+#define DIG_MAX		0x5a
+#define DIG_MAX_LINK	0x32			/* (DM_DIG_MAX_AP) */
+
+static void dig_reset ( struct rtl8723be *c ) {	/* rtl_dm_diginit */
+	c->igi = 0x20;				/* (table.c's 0xc50) */
+	c->igi_min = c->igi_bad = DIG_MIN;
+	c->igi_max = DIG_MAX;
+	c->fa_hits = c->fa_recover = c->dig_linked = 0;
+	c->cck_thresh = 0x83;
+}
+
+static void adapt ( struct rtl_dev *rtl, unsigned percent ) {
+	struct rtl8723be *c = rtl->chip_priv;
+	int rssi = percent, linked = percent != 0, low = DIG_MIN, igi = c->igi;
+	struct bb_counts n;
+	unsigned fa;
+	uint8_t cck;
+
+	bb_counters ( rtl, &n );
+	c->fa_all = fa = n.ofdm_fa + n.cck_fa;
+	if ( c->dig_off )
+		return;
+	c->igi_max = DIG_MAX;
+	if ( linked ) {
+		c->igi_max = rssi + 10 > DIG_MAX ? DIG_MAX : rssi + 10 < DIG_MIN ? DIG_MIN : rssi + 10;
+		low = rssi - 12 < DIG_MIN ? DIG_MIN : rssi - 12 > DIG_MAX_LINK ? DIG_MAX_LINK : rssi - 12;
+	}
+	if ( fa > 10000 ) {			/* this gain is no good here: not below it for a while */
+		if ( c->fa_hits != 3 )
+			c->fa_hits++;
+		if ( c->igi_bad < igi ) {
+			c->igi_bad = igi;
+			c->fa_hits = 1;
+		}
+		if ( c->fa_hits >= 3 ) {
+			c->igi_min = c->igi_bad + 1 > c->igi_max ? c->igi_max : c->igi_bad + 1;
+			c->fa_recover = 3600;
+		}
+	} else if ( c->fa_recover ) {
+		c->fa_recover--;
+	} else if ( c->fa_hits < 3 ) {
+		if ( c->igi_bad - 1 < low ) {
+			c->igi_bad = c->igi_min = low;
+		} else {
+			c->igi_bad--;
+			c->igi_min = c->igi_bad + 1;
+		}
+	} else {
+		c->fa_hits = 0;
+	}
+	if ( c->igi_min > c->igi_max )
+		c->igi_min = c->igi_max;
+
+	if ( linked && ! c->dig_linked ) {
+		igi = rssi <= DIG_MAX_LINK ? rssi : DIG_MAX_LINK;
+		c->fa_hits = 0;
+	} else if ( linked ) {
+		igi += fa > 0x400 ? 4 : fa > 0x300 ? 2 : fa < 0x200 ? -2 : 0;	/* (DM_DIG_FA_TH2, 1, 0) */
+	} else if ( c->dig_linked ) {
+		igi = c->igi_min;
+	} else {
+		igi += fa > 10000 ? 4 : fa > 8000 ? 2 : fa < 500 ? -2 : 0;
+	}
+	if ( igi > c->igi_max )
+		igi = c->igi_max;
+	if ( igi < c->igi_min )
+		igi = c->igi_min;
+	if ( igi != c->igi )
+		rtl_set_bbreg ( rtl, 0xc50, 0x7f, igi );
+	c->igi = igi;
+	c->dig_linked = linked;
+
+	cck = ( linked && rssi > 25 ) ? 0xcd : ( linked && rssi > 10 ) || n.cck_fa > 1000 ? 0x83 : 0x40;
+	if ( cck != c->cck_thresh )
+		rtl_set_bbreg ( rtl, RCCK0_CCA, 0x00ff0000, cck );
+	c->cck_thresh = cck;
+}
+
 #define RECEIVE_CONFIG	( RCR_APPFCS | RCR_APP_MIC | RCR_APP_ICV | RCR_APP_PHYST_RXFF | RCR_HTC_LOC_CTRL | \
 			  RCR_AMF | RCR_ACF | RCR_ADF | RCR_AICV | RCR_AB | RCR_AM | RCR_APM )	/* (sw.c) */
 #define TRANSMIT_CONFIG	( CFENDFORM | BIT ( 15 ) | BIT ( 24 ) | BIT ( 25 ) )
@@ -1071,6 +1160,7 @@ static int start ( struct rtl_dev *rtl ) {
 	rtl_wr8 ( rtl, REG_SYS_FUNC_EN, 0xe3 );
 	rtl_wr8 ( rtl, REG_TXPAUSE, 0x00 );
 
+	dig_reset ( c );
 	bb_counters ( rtl, NULL );			/* (counting from now) */
 	return 0;
 }
@@ -1346,6 +1436,17 @@ static int control ( struct rtl_dev *rtl, char *buf, unsigned len ) {
 			   rtl_rd8 ( rtl, 0x765 ), rtl_rd8 ( rtl, 0x67 ), rtl_rd8 ( rtl, 0x76e ) );
 		return 0;
 	}
+	if ( strcmp ( buf, "dig=0" ) == 0 || strcmp ( buf, "dig=1" ) == 0 ) {
+		struct rtl8723be *c = rtl->chip_priv;
+		c->dig_off = buf[4] == '0';
+		if ( rtl->open ) {
+			dig_reset ( c );
+			rtl_set_bbreg ( rtl, 0xc50, 0x7f, c->igi );
+			rtl_set_bbreg ( rtl, RCCK0_CCA, 0x00ff0000, c->cck_thresh );
+		}
+		snprintf ( buf, len, "Sensitivity: %s", c->dig_off ? "fixed." : "adapted to the noise." );
+		return 0;
+	}
 	if ( strcmp ( buf, "cca" ) == 0 ) {
 		struct bb_counts n;
 		bb_counters ( rtl, &n );
@@ -1355,7 +1456,7 @@ static int control ( struct rtl_dev *rtl, char *buf, unsigned len ) {
 	}
 	if ( strcmp ( buf, "help" ) == 0 ) {
 		snprintf ( buf, len, "rtlwifi (RTL8723BE): rd=ADDR, wr=ADDR,VAL, wr8=ADDR,VAL, rf=REG, rfw=REG,VAL,"
-			   " ant=wifi|bt|pta, cca (hex numbers), antenna=main|aux|auto" );
+			   " ant=wifi|bt|pta, cca (hex numbers), antenna=main|aux|auto, dig=0|1" );
 		return 0;
 	}
 	return -1;
@@ -1398,6 +1499,9 @@ static int status ( struct rtl_dev *rtl, char *buf, unsigned len ) {
 		      rtl_rd32 ( rtl, REG_RCR ), rtl_rd8 ( rtl, MSR ), c->rf_chnlval, rtl_rd32 ( rtl, 0x948 ),
 		      rtl_rd32 ( rtl, 0x92c ), rtl_rd8 ( rtl, 0x765 ), rtl_rd8 ( rtl, 0x67 ), rtl_rd8 ( rtl, 0x76e ),
 		      c->h2c_lost, c->bt_cal_waits );
+	if ( rtl->open )
+		ADD ( "\r\n  sensitivity: gain %02x%s, CCK threshold %02x; false alarms in the last 2 s: %u",
+		      rtl_rd32 ( rtl, 0xc50 ) & 0x7f, c->dig_off ? " (dig=0)" : "", c->cck_thresh, c->fa_all );
 	if ( rtl->linked )
 		ADD ( "\r\n  rate adaptation (firmware): rates %05x (set %u), signal told it %u%%",
 		      c->ra_mask, c->ratr_index, c->rssi_pct );
@@ -1433,6 +1537,7 @@ const struct rtl_chip rtl8723be_chip = {
 	.set_slot = set_slot,
 	.set_mac = set_mac,
 	.antenna = antenna,
+	.adapt = adapt,
 	.control = control,
 	.quiesce = quiesce,
 	.dma_hung = dma_hung,

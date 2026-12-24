@@ -305,7 +305,9 @@ static int rings_alloc ( struct rtl_dev *rtl ) {
 	rtl->rx_dma = rtl_bus ( rtl->rx_ring );
 	for ( i = 0; i < RTL_RX_RING; i++ )
 		if ( ! ( rtl->rx_buf[i] = rtl_pages ( RTL_RX_ALLOC ) ) )
-			return -ENOMEM;
+			break;
+	if ( ( rtl->rx_n = i ) < RTL_RX_MIN )
+		return -ENOMEM;
 	for ( q = 0; q < RTL_NQ; q++ ) {
 		rtl->tx[q].ring = rtl_pages ( chip->tx_desc_size * RTL_TX_RING );
 		if ( ! rtl->tx[q].ring )
@@ -321,9 +323,9 @@ static void rings_reset ( struct rtl_dev *rtl ) {
 	unsigned i, q;
 
 	memset ( rtl->rx_ring, 0, chip->rx_desc_size * RTL_RX_RING );
-	for ( i = 0; i < RTL_RX_RING; i++ )
+	for ( i = 0; i < rtl->rx_n; i++ )
 		chip->rx_desc_init ( rtl, ( uint8_t * ) rtl->rx_ring + i * chip->rx_desc_size,
-				     rtl_bus ( rtl->rx_buf[i] ), RTL_RX_BUF, i == RTL_RX_RING - 1 );
+				     rtl_bus ( rtl->rx_buf[i] ), RTL_RX_BUF, i == rtl->rx_n - 1 );
 	rtl->rx_idx = 0;
 	for ( q = 0; q < RTL_NQ; q++ ) {
 		memset ( rtl->tx[q].ring, 0, chip->tx_desc_size * RTL_TX_RING );
@@ -587,7 +589,7 @@ static void rx_poll ( struct rtl_dev *rtl ) {
 	const struct rtl_chip *chip = rtl->chip;
 	unsigned n;
 
-	for ( n = 0; n < RTL_RX_RING; n++ ) {
+	for ( n = 0; n < rtl->rx_n; n++ ) {
 		unsigned i = rtl->rx_idx;
 		void *desc = ( uint8_t * ) rtl->rx_ring + i * chip->rx_desc_size;
 		struct rtl_rx rx;
@@ -635,8 +637,8 @@ static void rx_poll ( struct rtl_dev *rtl ) {
 			net80211_rx ( rtl->dev, iob, rx.signal ? rx.signal : -70, rx.rate );
 		}
 		__asm__ __volatile__ ( "" : : : "memory" );
-		chip->rx_desc_init ( rtl, desc, rtl_bus ( rtl->rx_buf[i] ), RTL_RX_BUF, i == RTL_RX_RING - 1 );
-		rtl->rx_idx = ( i + 1 ) % RTL_RX_RING;
+		chip->rx_desc_init ( rtl, desc, rtl_bus ( rtl->rx_buf[i] ), RTL_RX_BUF, i == rtl->rx_n - 1 );
+		rtl->rx_idx = ( i + 1 ) % rtl->rx_n;
 	}
 }
 
@@ -715,7 +717,13 @@ static void rtl_poll ( struct net80211_device *dev ) {
 	watchdog ( rtl );
 	if ( ! rtl->open )
 		return;
-	/* (the watchdog's rtl8723be_dm_check_rssi_monitor: every 2 s) */
+	/* (rtl8723be_dm_watchdog, every 2 s: the sensitivity ...) */
+	if ( rtl->chip->adapt && ( uint32_t ) ( *K->ticks - rtl->adapt_time ) >= 2000 &&
+	     ( ! rtl->linked || rtl->ap_signal ) && ! rtl->ant_second ) {
+		rtl->adapt_time = *K->ticks;
+		rtl->chip->adapt ( rtl, rtl->linked ? rssi_percent ( rtl->ap_signal ) : 0 );
+	}
+	/* (... and rtl8723be_dm_check_rssi_monitor) */
 	if ( rtl->linked && rtl->ap_signal && rtl->chip->rssi_report &&
 	     ( uint32_t ) ( *K->ticks - rtl->rssi_sent ) >= 2000 ) {
 		rtl->rssi_sent = *K->ticks;
