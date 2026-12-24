@@ -14,3 +14,15 @@ C:\LIB\FIRMWARE\rtlwifi\rtl8723befw_36.bin (or the older rtl8723befw.bin).
 The vmdos build puts what's in dos/lib/firmware/ (in the source tree) here as
 it is: rtlwifi\rtl8723befw_36.bin comes with it (Realtek's licence:
 rtlwifi\LICENCE.rtlwifi_firmware.txt).
+
+BCM43XX.VMD (Broadcom BCM4350, 4356, 4358, 43570, 43602, 4366, 4371 ...:
+Linux's brcmfmac on PCIe) needs its chip's file from linux-firmware's brcm
+folder, uncompressed: C:\LIB\FIRMWARE\brcm\brcmfmac<chip>-pcie.bin, e.g.
+brcmfmac43602-pcie.bin. VMMOD brings only the file for the card that is there,
+so the whole brcm folder may be copied. (Some there are links to the cypress
+folder: copy with cp -L.) With them, when there are any:
+  brcmfmac<chip>-pcie.txt       the board's settings (NVRAM). Most laptops keep
+                                them on the card; Linux names the file after the
+                                PC (brcmfmac4356-pcie.gpd-win-pocket.txt):
+                                copy yours without that part.
+  brcmfmac<chip>-pcie.clm_blob  channels and power by country

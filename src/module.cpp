@@ -46,6 +46,7 @@ const int MAXMOD = 16, MAXFW = 16;
 struct Module {
     char name[16];
     const vmd_module* m;
+    const char* const* (*fw)(const vmd_kapi*);  // its vmd_firmware (vmd.h), 0: none
     uint8_t* mem; uint32_t mem_len;             // its sections
     bool started;
     int cards;
@@ -241,6 +242,7 @@ int link(const char* want_name)
     }
     uint32_t common_next = (([&] { uint32_t t = 0; for (int i = 0; i < n; i++) if ((sh[i].flags & SHF_ALLOC) && sh[i].size && at[i] + sh[i].size > t) t = at[i] + sh[i].size; return t; })() + 15) & ~15u;
     const vmd_module* mod = 0;
+    uint32_t fwfn = 0;
     for (uint32_t s = 1; s < nsyms; s++) {
         const Sym& y = syms[s];
         const char* nm = strs + y.name;
@@ -259,6 +261,7 @@ int link(const char* want_name)
         } else if (y.shndx < n) val[s] = (uint32_t)mem + at[y.shndx] + y.value;
         else val[s] = 0;
         if ((y.info >> 4) == 1 && !strcmp(nm, "vmd_module")) mod = (const vmd_module*)val[s];
+        if ((y.info >> 4) == 1 && !strcmp(nm, "vmd_firmware")) fwfn = val[s];
     }
 
     // relocations
@@ -300,6 +303,7 @@ int link(const char* want_name)
     Module& m = mods[nmods];
     memset(&m, 0, sizeof m);
     for (int i = 0; i < 15 && mod->name[i]; i++) m.name[i] = mod->name[i];
+    m.fw = (const char* const* (*)(const vmd_kapi*))fwfn;
     m.m = mod; m.mem = mem; m.mem_len = mem_len;
     pending = &m;
     kprintf("module: %s linked at %08x (%u KB)\n", m.name, (uint32_t)mem, mem_len >> 10);
@@ -514,8 +518,9 @@ extern "C" void module_api(struct regs* r)
         AX(r) = (uint16_t)e;
         char* o = (char*)gptr(LIN(r->v86_es, DI(r)));
         unsigned k = 0;
-        if (!e && pending->m->firmware)
-            for (const char* const* f = pending->m->firmware; *f; f++) {
+        const char* const* f = e ? 0 : pending->fw ? pending->fw(&kapi) : pending->m->firmware;
+        if (f)
+            for (; *f; f++) {
                 unsigned l = strlen(*f) + 1;
                 if (k + l + 1 > 1024) break;
                 memcpy(o + k, *f, l);

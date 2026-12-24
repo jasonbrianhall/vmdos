@@ -261,6 +261,12 @@ struct vmd_kapi {
 /* init's return values the kernel and VMMOD know (others: "failed") */
 #define VMD_ERR_NODEV 11            /* no device it drives was found */
 
+/* A module may also define this global: the firmware VMMOD should bring,
+   once the module has looked at the hardware (one driver for many chips with
+   a file each). Called when the module is linked, before init, instead of
+   using the fixed list below; 0-terminated, 0: none.
+     const char *const *vmd_firmware(const struct vmd_kapi *k); */
+
 struct vmd_module {
     uint32_t magic;                 /* VMD_MAGIC */
     uint32_t abi;                   /* VMD_ABI it was built for */

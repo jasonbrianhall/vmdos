@@ -31,7 +31,7 @@
 #   vmdos boots it as A: rather than stopping.
 # VERSION: shown by vmdos.efi and the kernel (default: git describe)
 # BUILTIN=all (or "ath9k hswhdmi"): driver modules inside the kernel, started
-#   at boot without VMMOD LOAD (not rtlwifi: its firmware is on C:).
+#   at boot without VMMOD LOAD (not rtlwifi, bcm43xx: their firmware is on C:).
 # CPU=486: a kernel that runs on a 486 (no CMOV etc.; built in build-486/).
 #   Default 686 (Pentium Pro and later). The Voodoo 3 code is always 686:
 #   voodoo3 needs a P6 anyway.
@@ -203,12 +203,12 @@ $(BUILD)/bootblob.o: src/bootblob.S $(BUILD)/fat16.bin $(BUILD)/fat32lba.bin
 # firmware: that is on C:, which DOS reads. BUILTIN=all: every other one in
 # modules/ (each looks for its hardware and stays out when it isn't there).
 BUILTIN      ?=
-MODS_NOT_ALL := rtlwifi test wifisim            # firmware; for testing
+MODS_NOT_ALL := rtlwifi bcm43xx test wifisim bcm43sim   # firmware; for testing
 BUILTIN_LIST := $(if $(filter all,$(BUILTIN)),$(filter-out $(MODS_NOT_ALL),$(patsubst modules/%/,%,$(sort $(wildcard modules/*/)))),$(BUILTIN))
 BUILTIN_UP   := $(shell echo '$(BUILTIN_LIST)' | tr a-z A-Z)
 BUILTIN_VMDS := $(patsubst %,$(BUILD)/modules/%.VMD,$(BUILTIN_UP))
-ifneq ($(filter RTLWIFI,$(BUILTIN_UP)),)
-$(error BUILTIN: rtlwifi needs its firmware from C:, so VMMOD LOAD it instead)
+ifneq ($(filter RTLWIFI BCM43XX,$(BUILTIN_UP)),)
+$(error BUILTIN: $(filter RTLWIFI BCM43XX,$(BUILTIN_UP)) needs its firmware from C:, so VMMOD LOAD it instead)
 endif
 $(BUILD)/builtin.S: FORCE | $(BUILD)
 	@{ echo '.section .rodata'; echo '.global builtin_modules'; echo '.balign 4'; echo 'builtin_modules:'; \
@@ -444,9 +444,10 @@ C_ONLY_MAP   += $(if $(LYNX_EXE),$(LYNX_EXE)=VMDOS/NET/LYNX.EXE third_party/lynx
 # loadable modules (VMMOD LOAD name) in C:\LIB\MODULES, a folder for each kind
 # (NIC, WIFI, VIDEO, ...: VMMOD looks in every folder there), firmware for
 # them in C:\LIB\FIRMWARE
-C_ONLY_DEPS  += $(BUILD)/modules/ATH9K.VMD $(BUILD)/modules/RTLWIFI.VMD $(BUILD)/modules/HSWHDMI.VMD $(BUILD)/modules/NVHDMI.VMD $(BUILD)/modules/RADHDMI.VMD $(BUILD)/modules/BSWHDMI.VMD $(BUILD)/modules/SKLHDMI.VMD $(BUILD)/modules/SNBHDMI.VMD dos/lib/FIRMWARE.TXT
+C_ONLY_DEPS  += $(BUILD)/modules/ATH9K.VMD $(BUILD)/modules/RTLWIFI.VMD $(BUILD)/modules/BCM43XX.VMD $(BUILD)/modules/HSWHDMI.VMD $(BUILD)/modules/NVHDMI.VMD $(BUILD)/modules/RADHDMI.VMD $(BUILD)/modules/BSWHDMI.VMD $(BUILD)/modules/SKLHDMI.VMD $(BUILD)/modules/SNBHDMI.VMD dos/lib/FIRMWARE.TXT
 C_ONLY_MAP   += $(BUILD)/modules/ATH9K.VMD=LIB/MODULES/WIFI/ATH9K.VMD dos/lib/FIRMWARE.TXT=LIB/FIRMWARE/README.TXT \
                 $(BUILD)/modules/RTLWIFI.VMD=LIB/MODULES/WIFI/RTLWIFI.VMD \
+                $(BUILD)/modules/BCM43XX.VMD=LIB/MODULES/WIFI/BCM43XX.VMD \
                 $(BUILD)/modules/HSWHDMI.VMD=LIB/MODULES/VIDEO/HSWHDMI.VMD \
                 $(BUILD)/modules/NVHDMI.VMD=LIB/MODULES/VIDEO/NVHDMI.VMD \
                 $(BUILD)/modules/RADHDMI.VMD=LIB/MODULES/VIDEO/RADHDMI.VMD \
@@ -979,6 +980,17 @@ $(BUILD)/modules/RTLWIFI.VMD: $(RTLWIFI_OBJS) $(filter-out $(BUILD)/ipxe/drivers
 	@if nm $@ | grep -q ' U '; then echo "$@: undefined symbols:"; nm $@ | grep ' U '; rm -f $@; exit 1; fi
 modules: $(BUILD)/modules/RTLWIFI.VMD
 
+# BCM43XX.VMD: Broadcom WiFi cards with their own firmware (Linux brcmfmac on
+# PCIe: BCM4350, 4356, 4358, 43570, 43602, 4366, 4371 ...), ported from it
+# (modules/bcm43xx; wants brcm/brcmfmac<chip>-pcie.bin in LIB\FIRMWARE). It
+# names the other Broadcom cards (b43, brcmsmac), which it doesn't drive.
+BCM_PARTS := bcm_chip bcm_msgbuf bcm_wifi bcm_wpa bcm_ident
+$(addprefix $(BUILD)/modules/bcm43xx/,$(BCM_PARTS:=.o)): modules/bcm43xx/bcm.h src/vmd.h modules/vmdlib.h
+$(BUILD)/modules/BCM43XX.VMD: $(addprefix $(BUILD)/modules/bcm43xx/,$(BCM_PARTS:=.o)) $(BUILD)/modules/vmdlib.o
+	ld -m elf_i386 -r -o $@ $^ $(LIBGCC)
+	@if nm $@ | grep -q ' U '; then echo "$@: undefined symbols:"; nm $@ | grep ' U '; rm -f $@; exit 1; fi
+modules: $(BUILD)/modules/BCM43XX.VMD
+
 # HSWHDMI.VMD: Intel Haswell and Broadwell graphics' HDMI port lit after boot (the
 # panel's picture on it, and its sound): modules/hswhdmi, from Linux i915.
 $(BUILD)/modules/HSWHDMI.VMD: $(BUILD)/modules/hswhdmi/hswhdmi.o $(BUILD)/modules/vmdlib.o
@@ -1014,6 +1026,19 @@ modules: $(BUILD)/modules/NVHDMI.VMD
 $(BUILD)/modules/RADHDMI.VMD: $(BUILD)/modules/radhdmi/radhdmi.o $(BUILD)/modules/vmdlib.o
 	ld -m elf_i386 -r -o $@ $^ $(LIBGCC)
 modules: $(BUILD)/modules/RADHDMI.VMD
+
+# BCM43SIM.VMD: BCM43XX.VMD's code on a pretend BCM4350 (modules/bcm43sim),
+# for QEMU with -device pcnet; tests/bcm43xx runs the same on the PC. Not put
+# on C:.
+$(BUILD)/modules/bcm43sim/%.o: modules/bcm43xx/%.c modules/bcm43xx/bcm.h src/vmd.h | $(BUILD)
+	@mkdir -p $(dir $@)
+	$(CC) $(MOD_CFLAGS) -DBCM_SIM -c $< -o $@
+$(BUILD)/modules/bcm43sim/bcm43sim.o: modules/bcm43sim/bcm43sim.c modules/bcm43xx/bcm.h | $(BUILD)
+	@mkdir -p $(dir $@)
+	$(CC) $(MOD_CFLAGS) -DBCM_SIM -c $< -o $@
+$(BUILD)/modules/BCM43SIM.VMD: $(addprefix $(BUILD)/modules/bcm43sim/,$(BCM_PARTS:=.o) bcm43sim.o) $(BUILD)/modules/vmdlib.o
+	ld -m elf_i386 -r -o $@ $^ $(LIBGCC)
+	@if nm $@ | grep -q ' U '; then echo "$@: undefined symbols:"; nm $@ | grep ' U '; rm -f $@; exit 1; fi
 
 # WIFISIM.VMD: ATH9K.VMD's 802.11 side tested on a pretend card and access
 # point (modules/wifisim), for QEMU with -device pcnet. Not put on C:.

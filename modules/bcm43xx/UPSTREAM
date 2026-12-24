@@ -1,0 +1,24 @@
+bcm_chip.c, bcm_msgbuf.c and bcm_wifi.c are ported from Linux's brcmfmac
+(drivers/net/wireless/broadcom/brcm80211/brcmfmac), rewritten for vmdos's
+modules; each function names the Linux one it comes from. Register layouts in
+bcm_ident.c are from drivers/ssb, drivers/bcma and b43. From
+
+  https://github.com/torvalds/linux  569b416e51045662d8990c9619fd7cc340ce06ce  (Dec 24 2026)
+
+bcm_wpa.c is vmdos's own.
+
+brcmfmac's licence (SPDX: ISC):
+
+Copyright (c) 2010, 2012, 2014 Broadcom Corporation
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY
+SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION
+OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN
+CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.

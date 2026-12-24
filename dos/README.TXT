@@ -90,7 +90,8 @@ DOS COMMANDS (in C:\VMDOS, on the PATH)
                           (VMDOSNET lists them; read-only without /RW). For every
                           start, put the line in C:\AUTOEXEC.BAT
   VMMOD LOAD ATH9K      Load a driver from C:\LIB\MODULES or a folder in it
-                          (NIC, WIFI, VIDEO, ...; ATH9K: Atheros WiFi;
+                          (NIC, WIFI, VIDEO, ...; ATH9K: Atheros WiFi,
+                          RTLWIFI: Realtek, BCM43XX: Broadcom;
                           VMMOD alone lists what's loaded)
   VMMOD LOAD HSWHDMI    Intel Haswell and Broadwell (HD 5xxx, 6000) graphics:
                           light the HDMI port (the panel's
