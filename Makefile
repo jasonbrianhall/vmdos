@@ -458,6 +458,17 @@ C_ONLY_MAP   += $(BUILD)/modules/ATH9K.VMD=LIB/MODULES/WIFI/ATH9K.VMD dos/lib/FI
 FIRMWARE_FILES := $(shell find dos/lib/firmware -type f 2>/dev/null)
 C_ONLY_DEPS  += $(FIRMWARE_FILES)
 C_ONLY_MAP   += $(foreach f,$(FIRMWARE_FILES),$(f)=LIB/FIRMWARE/$(patsubst dos/lib/firmware/%,%,$(f)))
+# UPGRADE: gets the newest release from GitHub (bash, so with UNIX only). It
+# tells the files you edited by VMDOS\DEFAULTS, a copy of each as released,
+# and a 486 build by CPU.TXT.
+DEFAULTS     := dos/AUTOEXEC.BAT=AUTOEXEC.DEF dos/KDOSEXEC.BAT=KDOSEXEC.DEF dos/FDCONFIG.SYS=FDCONFIG.DEF \
+                dos/STARTNET.BAT=STARTNET.DEF $(BUILD)/vmdos.cfg=VMDOSCFG.DEF third_party/vim/RT/_VIMRC=_VIMRC.DEF \
+                $(if $(LYNX_EXE),third_party/lynx/LYNX.CFG=LYNX.DEF) $(if $(OPENSSL_EXE),third_party/openssl/OPENSSL.CNF=OPENSSL.DEF)
+$(BUILD)/CPU.TXT: | $(BUILD)
+	@echo $(CPU) > $@
+C_ONLY_DEPS  += $(if $(UNIX),dos/UPGRADE.SH dos/UPGRADE.BAT) $(BUILD)/CPU.TXT $(BUILD)/vmdos.cfg
+C_ONLY_MAP   += $(if $(UNIX),dos/UPGRADE.SH=VMDOS/UPGRADE.SH dos/UPGRADE.BAT=VMDOS/UPGRADE.BAT) $(BUILD)/CPU.TXT=VMDOS/CPU.TXT \
+                $(foreach d,$(DEFAULTS),$(firstword $(subst =, ,$(d)))=VMDOS/DEFAULTS/$(lastword $(subst =, ,$(d))))
 # TCP/IP (IPv4 + IPv6) and the DOSBox IPX bridge, in C:\VMDOS\NET: built with
 # Open Watcom on mTCP (make net), committed prebuilt in net/bin.
 NET_FILES := net/bin/VMTCP.EXE net/bin/DHCP.EXE net/bin/PING.EXE net/bin/NSLOOKUP.EXE net/bin/NTPDATE.EXE net/bin/VMIPXBOX.EXE \

@@ -126,6 +126,10 @@ DOS COMMANDS (in C:\VMDOS, on the PATH)
                           works there
   VMWIFI                Pick a wireless network and join it (any wireless driver):
                           VMWIFI "name" passphrase, /L lists, /S status, /D leaves
+  UPGRADE               Get the newest vmdos from GitHub (after STARTNET): only the
+                          kernel, or everything. Files you edited (AUTOEXEC.BAT,
+                          ...) are kept unless you choose the new ones;
+                          UPGRADE /? lists its options
   VMSB                  Menu of sound outputs: press its number to switch
                           (shows which Sound Blaster, too)
   VMSB 16 | PRO         Sound Blaster 16 or Pro

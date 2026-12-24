@@ -1156,6 +1156,20 @@ vmdos's own TCP as ssh does (its socket layer), with nothing in the kernel
 and no packet driver. `tools/build-wget.sh` builds it (DJGPP);
 `third_party/wget/README.vmdos` has the rest.
 
+### UPGRADE
+
+`UPGRADE` (after STARTNET; `dos/UPGRADE.SH`, in bash) gets the newest release
+from GitHub, checks it against SHA256SUMS and installs it: the kernel only
+(vmdos-drivers.zip), everything (vmdos-update.zip), or both. `UPGRADE kernel`,
+`full` or `drivers` skips the menu; `-s` full releases only, `-y` no questions,
+`-f` again, `-d DIR` another drive (on Linux: a mounted stick). A 486 build
+(C:\VMDOS\CPU.TXT) gets the 486 files. C:\VMDOS\DEFAULTS has the files people
+edit as they were released (`DEFAULTS` in the Makefile, `FILES` in the script):
+one that wasn't edited is upgraded, an edited one is kept, and asked about only
+when the release has a newer one (replaced, yours is saved as .OLD). VMTCP.CFG
+is always kept, and /boot/grub/custom.cfg is never touched; grub.cfg is always
+replaced. The kernel before is `vmdos.old`, next to the new one.
+
 ### curl
 
 `CURL` (after STARTNET) is curl 8.23 for DOS: HTTP and HTTPS (mbedTLS,

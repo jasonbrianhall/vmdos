@@ -98,6 +98,7 @@ jobs:
           MTOOLS_SKIP_CHECK=1 mdir -b -i esp.img@@1M ::/EFI/BOOT ::/EFI/vmdos ::/boot ::/boot/grub
           MTOOLS_SKIP_CHECK=1 mdir -b -i esp.img@@1M ::/boot/vmdos.elf ::/EFI/vmdos/vmdos.efi   # both boot paths there
           MTOOLS_SKIP_CHECK=1 mdir -b -i esp.img@@1M ::/VMDOS/BASH.EXE ::/BIN/LS.EXE ::/BIN/GREP.EXE ::/BIN/AWK.EXE   # bash and its tools
+          MTOOLS_SKIP_CHECK=1 mdir -b -i esp.img@@1M ::/VMDOS/UPGRADE.SH ::/VMDOS/UPGRADE.BAT ::/VMDOS/DEFAULTS/AUTOEXEC.DEF
           head -c 440 esp.img | grep -aq GRUB || { echo 'no GRUB boot code in the MBR'; exit 1; }
           if MTOOLS_SKIP_CHECK=1 mdir -b -i esp.img@@1M ::/EFI/BOOT ::/EFI/vmdos | grep -qi dos.img; then echo 'dos.img on the image'; exit 1; fi
 
@@ -175,6 +176,9 @@ jobs:
           /boot/grub/custom.cfg), so your settings, games and other files stay as they are.
           Changes in the new release's own copies of those files are not applied; compare them with
           a fresh image if something new needs them.
+
+          Or, in DOS with the network up (STARTNET), type **UPGRADE**: it gets the newest release
+          itself, only the kernel or everything, and asks before replacing a file you edited.
 
           vmdos.efi alone: for an existing EFI system partition (see the README).
 
