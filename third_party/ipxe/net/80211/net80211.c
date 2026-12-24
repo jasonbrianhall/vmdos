@@ -2752,6 +2752,20 @@ static void net80211_handle_mgmt ( struct net80211_device *dev,
 		return;		/* only handle management frames */
 	}
 
+	/* vmdos: these mean us only from the access point we're with (or
+	   joining): not a neighbour's, which on a busy channel would end every
+	   scan and join; nor one we left, while we look for the next */
+	if ( ( stype == IEEE80211_STYPE_DEAUTH || stype == IEEE80211_STYPE_DISASSOC ||
+	       stype == IEEE80211_STYPE_AUTH || stype == IEEE80211_STYPE_ASSOC_RESP ||
+	       stype == IEEE80211_STYPE_REASSOC_RESP ) &&
+	     ( ! ( dev->state & NET80211_PROBED ) ||
+	       memcmp ( hdr->addr3, dev->bssid, ETH_ALEN ) != 0 ) ) {
+		extern unsigned long vmd_foreign;
+		vmd_foreign++;
+		free_iob ( iob );
+		return;
+	}
+
 	switch ( stype ) {
 		/* We reconnect on deauthentication and disassociation. */
 	case IEEE80211_STYPE_DEAUTH:
@@ -3114,6 +3128,13 @@ static void net80211_rx_deliver ( struct net80211_device *dev,
 	if ( type == IEEE80211_TYPE_MGMT ) {
 		net80211_handle_mgmt ( dev, iob, signal );
 		return;
+	}
+
+	/* vmdos: another access point's data (broadcasts): not our network's */
+	if ( memcmp ( hdr->addr2, dev->bssid, ETH_ALEN ) != 0 ) {
+		extern unsigned long vmd_foreign;
+		vmd_foreign++;
+		goto drop;
 	}
 
 	/* Data frames get dropped or sent to the net_device. */

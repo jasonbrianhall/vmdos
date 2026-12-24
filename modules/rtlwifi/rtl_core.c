@@ -412,14 +412,38 @@ static int is_eapol ( const uint8_t *frame, size_t len ) {
 	return len >= hdr + 8 && memcmp ( frame + hdr, snap, 8 ) == 0;
 }
 
-/* the frame's rate (rtl_get_tcb_desc): management, group and EAPOL frames
-   at the lowest basic rate (1 Mbps before joining); once joined, the rest
-   at the firmware's choice (0: its rate adaptation, with fallback), as
-   Linux does */
+/* ARP or DHCP in the clear (rtl_is_special_data; ports 67 and 68) */
+static int is_arp_dhcp ( const uint8_t *frame, size_t len ) {
+	const uint8_t *p = frame + ( ( frame[0] & 0x80 ) ? 26 : 24 );
+	size_t n = len - ( p - frame ), ihl;
+
+	if ( ( frame[1] & 0x40 ) || len < 26 + 8 + 20 )		/* (encrypted: can't tell) */
+		return 0;
+	if ( p[0] != 0xaa || p[1] != 0xaa || p[6] != 0x08 )
+		return 0;
+	if ( p[7] == 0x06 )
+		return 1;
+	ihl = ( p[8] & 0x0f ) * 4;
+	if ( p[7] != 0x00 || p[8 + 9] != 17 || n < 8 + ihl + 4 )
+		return 0;
+	p += 8 + ihl;
+	return p[0] == 0 && p[2] == 0 && ( ( p[1] == 68 && p[3] == 67 ) || ( p[1] == 67 && p[3] == 68 ) );
+}
+
+/* the frame's rate (rtl_get_tcb_desc): management, group, EAPOL, ARP and
+   DHCP frames at the lowest basic rate (1 Mbps before joining); once
+   joined, the rest at the firmware's choice (0: its rate adaptation, with
+   fallback), as Linux does. Everything in the first 3 s after joining goes
+   at the lowest too: an open network has no handshake first, so DHCP
+   starts before the firmware has heard the signal or tried a rate; and
+   with WPA the driver can't see which frames are ARP and DHCP (net80211
+   has encrypted them; Linux looks before the chip does). */
 static unsigned tx_rate ( struct rtl_dev *rtl, struct net80211_device *dev, const uint8_t *frame, size_t len ) {
 	unsigned i;
 
-	if ( ( frame[0] & 0x0c ) != 0x08 || ( frame[4] & 0x01 ) || is_eapol ( frame, len ) ) {
+	if ( ( frame[0] & 0x0c ) != 0x08 || ( frame[4] & 0x01 ) || is_eapol ( frame, len ) ||
+	     is_arp_dhcp ( frame, len ) ||
+	     ( rtl->linked && ( uint32_t ) ( *K->ticks - rtl->link_time ) < 3000 ) ) {
 		for ( i = 0; i < dev->nr_rates; i++ )
 			if ( dev->basic_rates & ( 1u << i ) )
 				return dev->rates[i];
@@ -535,7 +559,9 @@ static void rx_poll ( struct rtl_dev *rtl ) {
 					rtl->ap_rate[r]++;			/* (12: HT or unknown) */
 				}
 			}
-			net80211_rx ( rtl->dev, iob, rx.signal, rx.rate );
+			/* (no signal with it: the weakest, as 0 dBm would make it
+			   the best access point to join) */
+			net80211_rx ( rtl->dev, iob, rx.signal ? rx.signal : -100, rx.rate );
 		}
 		__asm__ __volatile__ ( "" : : : "memory" );
 		chip->rx_desc_init ( rtl, desc, rtl_bus ( rtl->rx_buf[i] ), RTL_RX_BUF, i == RTL_RX_RING - 1 );
@@ -637,6 +663,7 @@ static int rtl_config ( struct net80211_device *dev, int changed ) {
 		unsigned i, j;
 
 		rtl->linked = !! ( dev->state & NET80211_ASSOCIATED );
+		rtl->link_time = *K->ticks;
 		rtl->link_rates = 0;
 		rtl->ap_signal = 0;
 		rtl->ap_data = rtl->ap_retry = 0;

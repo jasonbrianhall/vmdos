@@ -196,6 +196,7 @@ struct rtl_dev {
 	int link_ht;			/* 802.11n in use (net80211's dev->ht) */
 	int link_sgi;			/* ... with the short guard interval (the AP can) */
 	int ap_signal;			/* its frames' signal, averaged, dBm (0: none yet) */
+	uint32_t link_time;		/* when it joined (ms) */
 	uint32_t rssi_sent;		/* when it was last told to the firmware (ms) */
 	unsigned long tx_fw_rate, tx_fixed_rate;
 	/* data frames from the access point: how many, how many sent again

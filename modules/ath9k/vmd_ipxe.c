@@ -643,6 +643,7 @@ static void note_progress ( struct net80211_device *dev );
 static unsigned mgmt_trimmed, mgmt_unstuck;
 unsigned long vmd_left;			/* (net80211: deauthentications and disassociations) */
 unsigned vmd_left_reason, vmd_left_deauth;
+unsigned long vmd_foreign;		/* (net80211: frames from other access points, ignored) */
 static unsigned long link_ups, link_downs;
 static int link_was;
 static struct net80211_probe_ctx *scan_ctx;
@@ -1136,6 +1137,7 @@ static int a_control ( struct vmd_card *c, int op, void *vbuf, unsigned len ) {
 			if ( vmd_left )
 				n += snprintf ( buf + n, len - n, " (last: %s, reason %u)",
 						vmd_left_deauth ? "deauthenticated" : "disassociated", vmd_left_reason );
+			n += snprintf ( buf + n, len - n, "; ignored from other access points %lu", vmd_foreign );
 			n += snprintf ( buf + n, len - n, "; up %lu min; lost for want of room in DOS's queue %lu",
 					( unsigned long ) ( *K->ticks / 60000 ), rx_full );
 		}

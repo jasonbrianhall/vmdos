@@ -1114,6 +1114,15 @@ static void set_link ( struct rtl_dev *rtl, const uint8_t *bssid ) {
 	if ( ! bssid )
 		return;
 
+	/* HW_VAR_BASIC_RATE: our ACKs at rates every access point hears well
+	   (1, 2, 5.5, 11, 6, 12, 24 Mbps, those it has), not up to 54 */
+	mask = ( rtl->link_rates & 0x15f ) | 0x01;
+	rtl_wr8 ( rtl, REG_RRSR, mask & 0xff );
+	rtl_wr8 ( rtl, REG_RRSR + 1, ( mask >> 8 ) & 0xff );
+	for ( i = 0; mask > 1; mask >>= 1 )
+		i++;
+	rtl_wr8 ( rtl, REG_INIRTS_RATE_SEL, i );
+
 	mask = rtl->link_rates;
 	if ( rtl->link_ht ) {			/* (WIRELESS_MODE_N_24G, one stream, 20 MHz) */
 		c->ratr_index = RATR_INX_WIRELESS_NGB;

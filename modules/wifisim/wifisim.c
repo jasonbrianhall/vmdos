@@ -11,7 +11,10 @@
    from iPXE's crypto, checked against the 802.11i test vectors at start)
    and then encrypts and decrypts with CCMP. Each echoes broadcast EtherType
    88B5h frames (PKTTEST.COM's) back from a peer (02:00:00:00:00:99) as
-   unicast. Everything above the card (iPXE's net80211 and WPA, vmd_ipxe.c,
+   unicast. On both channels a neighbour (02:..:ee), which nobody joins,
+   sends deauthentications and unencrypted broadcast data (type 88B6h) to
+   everyone: they aren't from the station's access point, and must neither
+   disconnect it nor reach DOS. Everything above the card (iPXE's net80211 and WPA, vmd_ipxe.c,
    the kernel's module and network code, VMPKT) is what ATH9K.VMD runs.
    Built with `make build/modules/WIFISIM.VMD`; not on C:. */
 
@@ -536,6 +539,28 @@ static int sim_transmit ( struct net80211_device *dev, struct io_buffer *iob ) {
 	return 0;
 }
 
+/* the neighbour: another access point on the same channel, sending its own
+   stations away and broadcasting in the clear */
+static void neighbour ( struct sim *s ) {
+	static const u8 other[ETH_ALEN] = { 0x02, 0x00, 0x00, 0x00, 0x00, 0xee };
+	struct io_buffer *iob = frame ( IEEE80211_TYPE_MGMT | IEEE80211_STYPE_DEAUTH, bcast, other, other, 2 );
+	u8 *p;
+
+	if ( iob ) {
+		p = iob_put ( iob, 2 );
+		p[0] = 3; p[1] = 0;			/* reason: it's leaving */
+		air ( s, iob );
+	}
+	iob = frame ( IEEE80211_TYPE_DATA | IEEE80211_STYPE_DATA | IEEE80211_FC_FROMDS, bcast, other, other, 8 + 46 );
+	if ( iob ) {
+		p = iob_put ( iob, 8 + 46 );
+		memcpy ( p, snap_eapol, 6 );
+		p[6] = 0x88; p[7] = 0xb6;
+		memset ( p + 8, 0xee, 46 );
+		air ( s, iob );
+	}
+}
+
 static void sim_poll ( struct net80211_device *dev ) {
 	struct sim *s = dev->priv;
 	struct io_buffer *iob, *tmp;
@@ -546,6 +571,8 @@ static void sim_poll ( struct net80211_device *dev ) {
 		for ( i = 0; i < NBSS; i++ )
 			if ( bsses[i].channel == s->channel )
 				beacon_or_probe ( s, &bsses[i], IEEE80211_STYPE_BEACON, bcast );
+		if ( s->channel == 6 || s->channel == 11 )
+			neighbour ( s );
 	}
 	list_for_each_entry_safe ( iob, tmp, &s->rxq, list ) {
 		list_del ( &iob->list );
