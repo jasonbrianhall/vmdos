@@ -25,3 +25,8 @@ tests/xf9p/*.img
 tests/xf9p/*.out
 tests/bcm43xx/t
 tests/bcm43xx/test.log
+tests/battery/t
+tests/battery/*.aml
+tests/battery/*.gen.dsl
+tests/battery/iasl.log
+tests/battery/battery_body.h

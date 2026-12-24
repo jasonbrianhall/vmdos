@@ -71,6 +71,18 @@ void acpi_init(void)
             have_button ? "on" : "not fixed (control method)", have_s5 ? "on" : "unknown", typ_a, typ_b, cnt_a);
 }
 
+/* The Global Lock, which the firmware's SMM code and the OS take around an
+   embedded controller they share (battery.c): in the FACS, FADT +36. */
+volatile u32 *acpi_glock(void)
+{
+    const u8 *f = acpi_find("FACP");
+    u32 at = f ? *(const u32 *)(f + 36) : 0;
+    if (f && !at && *(const u32 *)(f + 4) >= 140 && !*(const u32 *)(f + 136)) at = *(const u32 *)(f + 132);   /* X_FIRMWARE_CTRL */
+    u8 *s = at ? map_firmware(at, 64) : 0;
+    return s && !memcmp(s, "FACS", 4) ? (volatile u32 *)(s + 16) : 0;
+}
+void acpi_gbl_rls(void) { if (cnt_a) outw(cnt_a, inw(cnt_a) | 1u << 2); }   /* GBL_RLS */
+
 /* From the timer: the button pressed. */
 void acpi_tick(void)
 {

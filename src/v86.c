@@ -415,6 +415,7 @@ static void do_int(struct regs *r, int n, u16 ip0)
     if (n == 0x2F && AX(r) == 0x5643) { cache_api(r); return; }       /* VMCACHE */
     if (n == 0x2F && AX(r) == 0x564E) { net_api(r); return; }         /* VMPKT */
     if (n == 0x2F && AX(r) == 0x5649) { info_api(r); return; }        /* LSPCI / LSUSB */
+    if (n == 0x2F && AX(r) == 0x5655) { battery_api(r); return; }     /* VMPOWER */
     if (n == 0x2F && AX(r) == 0x5653) {                                 /* VMSPEED */
         if (CX(r) == 0x5450) r->eax = speed_api(r->ebx, 2);              /* CX = 'TP': EBX/EAX thousandths of a percent */
         else AX(r) = (u16)speed_api(BX(r), CX(r) == 0x4850);             /* CX = 'HP': hundredths of a percent */

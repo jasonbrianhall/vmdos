@@ -621,6 +621,7 @@ const u8 *acpi_find(const char *sig)
     return 0;
 }
 
+u32 acpi_rsdp(void) { return rsdp_find(); }
 const u8 *acpi_table_at(u32 phys) { return acpi_table(phys); }
 static const u8 *madt_find(void) { return acpi_find("APIC"); }
 

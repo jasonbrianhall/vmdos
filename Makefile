@@ -70,7 +70,7 @@ VOODOO_OBJS := $(addprefix voodoo/,vid_voodoo.o vid_voodoo_banshee_blitter.o vid
               vid_voodoo_display.o vid_voodoo_fb.o vid_voodoo_fifo.o vid_voodoo_reg.o vid_voodoo_render.o \
               vid_voodoo_setup.o vid_voodoo_texture.o vid_svga.o vid_svga_render.o timer.o \
               v3card.o v3.o v3sched.o v3rom.o)
-OBJS     := $(addprefix $(BUILD)/,boot.o cpu.o bootcon.o lib.o v86.o vdev.o bios.o video.o biosblob.o bootblob.o disk.o fat.o blk_ahci.o blk_ide.o blk_virtio.o balloon_virtio.o acpi.o pvpanic.o agent.o clip.o remote.o blk_nvme.o blk_storvsc.o blk_usb.o virtio.o vmbus.o hd.o joy.o serial.o ems.o usb.o pci.o xms.o mouse.o dpmi.o mememu.o cd.o atapi.o net.o module.o builtin.o ipxnet.o dhcpc.o nic_e1000.o nic_igb.o nic_igc.o nic_rtl8139.o nic_r8169.o nic_tg3.o nic_alx.o nic_atl1c.o nic_virtio.o nic_netvsc.o nic_tulip.o nic_ne2k.o fs9p.o xf9p.o nic_usb.o tcp9p.o ne2k.o sysinfo.o floppy.o hv.o hvvmx.o hvasm.o smp.o xbrz.o \
+OBJS     := $(addprefix $(BUILD)/,boot.o cpu.o bootcon.o lib.o v86.o vdev.o bios.o video.o biosblob.o bootblob.o disk.o fat.o blk_ahci.o blk_ide.o blk_virtio.o balloon_virtio.o acpi.o battery.o pvpanic.o agent.o clip.o remote.o blk_nvme.o blk_storvsc.o blk_usb.o virtio.o vmbus.o hd.o joy.o serial.o ems.o usb.o pci.o xms.o mouse.o dpmi.o mememu.o cd.o atapi.o net.o module.o builtin.o ipxnet.o dhcpc.o nic_e1000.o nic_igb.o nic_igc.o nic_rtl8139.o nic_r8169.o nic_tg3.o nic_alx.o nic_atl1c.o nic_virtio.o nic_netvsc.o nic_tulip.o nic_ne2k.o fs9p.o xf9p.o nic_usb.o tcp9p.o ne2k.o sysinfo.o floppy.o hv.o hvvmx.o hvasm.o smp.o xbrz.o \
               audio.o sound.o gus.o sb/dsp.o sb/sbout.o sb/mpu.o sb/gmsynth.o sb/gmtables.o sb/fpmath.o \
               sb/opl.o sb/dbopl.o vpci.o es1371.o vgabios.o media.o progend.o $(VOODOO_OBJS))
 # kdos (shell=kernel): DOSBox-X's DOS kernel and shell in the monitor
@@ -134,6 +134,17 @@ $(BUILD)/lx9p.o: $(BUILD)/lx9p/server.o $(LX9P_LW)
 	objcopy --keep-global-symbol=lx9p_open --keep-global-symbol=lx9p_close --keep-global-symbol=lx9p_serve \
 	        --keep-global-symbol=lx9p_quiesce $@
 OBJS += $(BUILD)/lx9p.o
+
+# uACPI (third_party/uacpi, MIT): the interpreter for the firmware's ACPI
+# code, for VMPOWER (src/battery.c, its host side). No interrupts, no GPEs,
+# no ACPI mode (UACPI_REDUCED_HARDWARE): the firmware stays in charge.
+UACPI_FLAGS := -Ithird_party/uacpi/include -DUACPI_REDUCED_HARDWARE -DUACPI_SIZED_FREES
+UACPI_OBJS  := $(patsubst third_party/uacpi/source/%.c,$(BUILD)/uacpi/%.o,$(wildcard third_party/uacpi/source/*.c))
+$(BUILD)/uacpi/%.o: third_party/uacpi/source/%.c | $(BUILD)
+	@mkdir -p $(BUILD)/uacpi
+	$(CC) $(filter-out -Wall -Wextra,$(CFLAGS)) $(UACPI_FLAGS) -Os -c $< -o $@
+$(BUILD)/battery.o: CFLAGS += $(UACPI_FLAGS)
+OBJS += $(UACPI_OBJS)
 
 # SBPRO's FM synth: dbopl's one-time table setup uses the x87 (opl_init saves
 # and restores the FPU around it); everything that runs later is integer.
@@ -258,6 +269,9 @@ $(BUILD)/LSPCI.COM: dos/lsdev.asm dos/vmapi.inc | $(BUILD)
 $(BUILD)/LSUSB.COM: dos/lsdev.asm dos/vmapi.inc | $(BUILD)
 	nasm -f bin -i dos/ -DLSUSB $< -o $@
 
+$(BUILD)/VMPOWER.COM: dos/vmpower.asm dos/vmapi.inc | $(BUILD)
+	nasm -f bin -i dos/ $< -o $@
+
 $(BUILD)/VMJOY.COM: dos/vmjoy.asm dos/vmapi.inc | $(BUILD)
 	nasm -f bin -i dos/ $< -o $@
 
@@ -334,7 +348,7 @@ $(BUILD)/VMEMS.SYS: dos/vmems.asm | $(BUILD)
 
 # C:\ root: FreeDOS and the two configuration files; vmdos's tools and
 # drivers go in C:\VMDOS (on the PATH).
-VMDOS_FILES := $(BUILD)/VMCACHE.COM $(BUILD)/VMXMS.SYS $(BUILD)/VMEMS.SYS $(BUILD)/VMCD.SYS $(BUILD)/VMCD.COM $(BUILD)/VMFD.COM $(BUILD)/VMHD.SYS $(BUILD)/VMHD.COM $(BUILD)/VMSPEED.COM $(BUILD)/VMVOLUME.COM $(BUILD)/VMJOY.COM $(BUILD)/VMSHOT.COM $(BUILD)/VMRES.COM $(BUILD)/VMSB.COM $(BUILD)/VMMIC.COM $(BUILD)/VMHV.COM $(BUILD)/DMESG.COM $(BUILD)/LSPCI.COM $(BUILD)/LSUSB.COM $(BUILD)/VMPKT.COM $(BUILD)/VMIPX.COM $(BUILD)/VMNIC.COM $(BUILD)/VMMOD.COM $(BUILD)/PKTTEST.COM $(BUILD)/IPXTEST.COM $(BUILD)/SERTEST.COM $(BUILD)/SHSUCDX.COM $(BUILD)/REBOOT.COM $(BUILD)/POWEROFF.COM \
+VMDOS_FILES := $(BUILD)/VMCACHE.COM $(BUILD)/VMXMS.SYS $(BUILD)/VMEMS.SYS $(BUILD)/VMCD.SYS $(BUILD)/VMCD.COM $(BUILD)/VMFD.COM $(BUILD)/VMHD.SYS $(BUILD)/VMHD.COM $(BUILD)/VMSPEED.COM $(BUILD)/VMVOLUME.COM $(BUILD)/VMPOWER.COM $(BUILD)/VMJOY.COM $(BUILD)/VMSHOT.COM $(BUILD)/VMRES.COM $(BUILD)/VMSB.COM $(BUILD)/VMMIC.COM $(BUILD)/VMHV.COM $(BUILD)/DMESG.COM $(BUILD)/LSPCI.COM $(BUILD)/LSUSB.COM $(BUILD)/VMPKT.COM $(BUILD)/VMIPX.COM $(BUILD)/VMNIC.COM $(BUILD)/VMMOD.COM $(BUILD)/PKTTEST.COM $(BUILD)/IPXTEST.COM $(BUILD)/SERTEST.COM $(BUILD)/SHSUCDX.COM $(BUILD)/REBOOT.COM $(BUILD)/POWEROFF.COM \
                third_party/ctmouse/CTMOUSE.COM third_party/himemx/HIMEMX.EXE third_party/jemm/JEMM386.EXE \
                third_party/doslfn/DOSLFN.COM third_party/doslfn/CP437UNI.TBL \
                dos/bin/EDIT.EXE dos/bin/TREE.EXE dos/bin/ZCOPY.EXE $(BUILD)/SUBST.COM \

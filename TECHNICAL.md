@@ -1245,6 +1245,15 @@ queue. QMP: `qom-set bal guest-stats-polling-interval 2`, then `qom-get bal gues
 libvirt: `virsh dommemstat`. Inflating isn't supported (the balloon stays empty);
 `balloon=off` skips the device.
 
+### Battery (VMPOWER)
+
+`VMPOWER` shows a laptop's charge, time left and AC adapter; `/V` adds capacity now and when new,
+power, voltage and cycles. ERRORLEVEL is 1 when no battery could be read. The first one runs the
+firmware's ACPI code with uACPI (`third_party/uacpi`), with vmdos's own embedded controller driver
+(`src/battery.c`); nothing of it runs at boot, and the firmware isn't switched to ACPI mode.
+Batteries behind I2C (Surface and some tablets) aren't supported. `acpi=off` turns it off.
+`make -C tests/battery` tests it on a made-up laptop.
+
 ### Shutdown, guest agent and pvpanic (QEMU/KVM, libvirt)
 
 - ACPI power button: virt-manager's Shut Down, `virsh shutdown` or QMP `system_powerdown` turn vmdos

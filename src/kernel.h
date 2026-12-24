@@ -165,6 +165,7 @@ void *isa_dma_buffer(u32 *phys);              /* 64 KiB of RAM below 16 MiB, 64 
 void idle_wait(void);                         /* sti; hlt; cli */
 void reboot(void) __attribute__((noreturn));
 void map_mmio(u32 phys, u32 len);
+void *map_firmware(u32 phys, u32 len);       /* cpu.c: firmware tables below 4 GiB, any alignment; 0: can't */
 void io_allow(u16 port, u32 n);               /* ports straight to the hardware for the guest (no trap) */
 int has_cpuid(void);                          /* cpu.c: 0 on a 386 or an early 486 (CPUID faults there) */
 u32 wc_flags(void);                           /* cpu.c: PTE bits for write-combining (PWT with the PAT), else PCD */
@@ -176,6 +177,11 @@ void usb_start(const char *cmdline);
 void hw_reset(void) __attribute__((noreturn));   /* cpu.c: reset now, nothing flushed */
 const unsigned char *acpi_find(const char *sig);  /* smp.c: an ACPI table by signature, or 0 */
 const unsigned char *acpi_table_at(u32 phys);     /* smp.c: the whole table at phys (checksum good), or 0 */
+u32 acpi_rsdp(void);                          /* smp.c: the RSDP's physical address, or 0 */
+void *map_acpi(u64 phys, u32 len);            /* cpu.c: memory the firmware's ACPI code names, page-aligned; 0: can't */
+volatile u32 *acpi_glock(void);               /* acpi.c: the FACS's Global Lock, or 0 */
+void acpi_gbl_rls(void);                      /* acpi.c: tell the firmware it's free */
+void battery_api(struct regs *r);             /* battery.c: INT 2Fh AX=5655h, VMPOWER.COM */
 void acpi_init(void);                         /* acpi.c: the power button, S5 */
 void acpi_tick(void);                         /* acpi.c: the power button pressed? */
 int  acpi_poweroff(void);                     /* acpi.c: flush, then off (returns: couldn't) */

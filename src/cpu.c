@@ -560,6 +560,34 @@ void *map_firmware(u32 phys, u32 len)
     return (void *)(uintptr_t)(lin + off);
 }
 
+/* Memory the firmware's own ACPI code reads and writes (battery.c): tables,
+   its NVS memory, device registers (uncached by the MTRRs). phys and len
+   are whole pages. In linear space nothing uses; a big region (PCI's
+   memory-mapped configuration space, 256 MiB) only where it can be
+   identity, the way devices are mapped, leaving pages already there. */
+void *map_acpi(u64 phys, u32 len)
+{
+    static u32 total;
+    if (phys + len <= GUEST_TOP) return phys_low((u32)phys);
+    if (phys_spare() < (1u << 20)) return 0;           /* page tables: pt_for doesn't take no */
+    if (len > (1u << 20)) {
+        if (phys < ram_top || phys + len > LOW_ALIAS) return 0;
+        u32 a = (u32)phys;
+        for (u32 i = 0; i < len; i += 4096) { u32 p = page_phys(a + i); if (p && p != a + i) return 0; }
+        for (u32 i = 0; i < len; i += 4096) if (!page_phys(a + i)) map_page64(a + i, a + i, 3 | 0x10);
+        flush_tlb();
+        return (void *)(uintptr_t)a;
+    }
+    if (phys + len > 0x100000000ull && !pae) return 0;
+    if (total + len > (24u << 20)) return 0;
+    u32 lin = linear_hole(len, 4096);
+    if (!lin) return 0;
+    total += len;
+    map_range(lin, phys, len, 3);
+    flush_tlb();
+    return (void *)(uintptr_t)lin;
+}
+
 /* ---------------- GDT, TSS, IDT ---------------- */
 struct __attribute__((packed)) tss {
     u32 prev, esp0, ss0, esp1, ss1, esp2, ss2, cr3, eip, eflags;

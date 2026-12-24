@@ -1,0 +1,12 @@
+uACPI, an ACPI/AML interpreter (MIT, LICENSE).
+Source: https://github.com/uACPI/uACPI, commit f685f42d5ca6619514b99dac85e9b21cae868d09,
+unchanged: include/ and source/ (its tests and build files left out).
+
+vmdos uses it for VMPOWER only (src/battery.c, which is also its host
+interface, uacpi_kernel_*): a laptop's battery is described by code in the
+firmware's tables. Built with UACPI_REDUCED_HARDWARE (Makefile): no ACPI
+interrupt, no GPEs, no switch to ACPI mode, so the firmware stays in charge
+as before and src/acpi.c keeps the power button.
+
+To update: copy the two folders over from a newer uACPI; the major version
+changing (include/uacpi/uacpi.h) may mean changes in src/battery.c.
