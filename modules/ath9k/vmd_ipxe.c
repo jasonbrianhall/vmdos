@@ -74,6 +74,9 @@ extern int vmd_driver_status ( struct net80211_device *dev, char *buf, unsigned 
 extern void vmd_driver_set_mac ( struct net80211_device *dev, const uint8_t *mac ) __attribute__ (( weak ));
 /* VMMOD name args the bridge doesn't know: buf has them, and gets the
    answer. 0 done, 1 failed, -1 not the driver's either. */
+/* joining failed for the nth time; no_answer: the access point was heard,
+   but answered nothing we sent */
+extern void vmd_driver_join_failed ( struct net80211_device *dev, unsigned n, int no_answer ) __attribute__ (( weak ));
 extern int vmd_driver_control ( struct net80211_device *dev, char *buf, unsigned len ) __attribute__ (( weak ));
 
 /* ---------------------------------------------------------------- the C library bits iPXE names its own way */
@@ -831,6 +834,15 @@ static int scan_ctx_requested;	/* VMMOD's scan: started by it */			/* a network 
 static unsigned progress;		/* how far this try got (NET80211_PROBED ... CRYPTO_SYNCED) */
 static unsigned fail_stage;		/* ... and the last failed one */
 static int fail_rc;
+static unsigned fails;			/* tries that failed since the join began */
+static unsigned fail_refused;		/* the last one: the access point's status code (0: it didn't refuse) */
+static int fail_signal;
+/* (the first few tries that get no further than authentication aren't
+   reported as failures: another access point or antenna may do) */
+#define QUIET_FAILS 3
+extern unsigned vmd_refused;		/* (net80211.c) */
+extern int vmd_tried_signal;
+extern u8 vmd_tried[ETH_ALEN], vmd_avoid[ETH_ALEN];
 
 #define STAGES ( NET80211_PROBED | NET80211_AUTHENTICATED | NET80211_ASSOCIATED | NET80211_CRYPTO_SYNCED )
 #define STAGE_JOINED 0x10000		/* (it was joined: a failure after is a dropped connection) */
@@ -859,6 +871,25 @@ static void note_failure ( struct net_device *netdev, int rc ) {
 	if ( rc == -ENOTCONN )
 		return;			/* (link down: the reason follows, if it's a failure) */
 	/* the furthest any try got since this join began: what went wrong */
+	if ( dev->state & NET80211_WORKING )
+		return;			/* (a refusal just came in: the try ends next, and is counted then) */
+	if ( ! ( ( progress | fail_stage ) & STAGE_JOINED ) ) {
+		int no_answer = ( progress & NET80211_PROBED ) &&
+				! ( progress & ( NET80211_AUTHENTICATED | NET80211_ASSOCIATED ) ) && ! vmd_refused;
+		if ( progress & NET80211_PROBED ) {
+			fail_refused = vmd_refused;
+			fail_signal = vmd_tried_signal;
+			if ( ! ( progress & NET80211_ASSOCIATED ) )
+				memcpy ( vmd_avoid, vmd_tried, ETH_ALEN );
+			LOG ( "try %u: access point %s, signal %d: %s%s %u\n", fails + 1, eth_ntoa ( vmd_tried ), vmd_tried_signal,
+			      ( progress & NET80211_ASSOCIATED ) ? "joined it, then failed" :
+			      ( progress & NET80211_AUTHENTICATED ) ? "authenticated, not associated" : "not authenticated",
+			      vmd_refused ? ", refused with status" : ", no refusal: status", vmd_refused );
+		}
+		fails++;
+		if ( vmd_driver_join_failed )
+			vmd_driver_join_failed ( dev, fails, no_answer );
+	}
 	fail_stage |= progress;
 	fail_rc = rc;
 	progress = 0;
@@ -915,10 +946,15 @@ static void apply_ht ( struct net80211_device *dev ) {
 static void start_joining ( struct net80211_device *dev ) {
 	progress = fail_stage = 0;
 	fail_rc = 0;
+	fails = fail_refused = 0;
+	memset ( vmd_avoid, 0, ETH_ALEN );
 	joining = 1;
 	apply_ht ( dev );
 	radio_on ( dev->netdev );
 	net80211_autoassociate ( dev );
+	/* (leaving the network before isn't this join's failure) */
+	progress = fail_stage = fails = 0;
+	fail_rc = 0;
 }
 
 #define MAX_NETS 40
@@ -1051,14 +1087,21 @@ static int w_status ( struct vmd_card *c, struct vmd_wifi_status *s ) {
 		s->security = dev->crypto ? ( dev->crypto->algorithm == NET80211_CRYPT_CCMP ? VMD_WIFI_WPA2 :
 					      dev->crypto->algorithm == NET80211_CRYPT_TKIP ? VMD_WIFI_WPA : VMD_WIFI_WEP )
 					  : VMD_WIFI_OPEN;
-	} else if ( fail_rc ) {
+	} else if ( fail_rc && ( fails >= QUIET_FAILS || ! ( fail_stage & NET80211_PROBED ) ||
+				 ( fail_stage & NET80211_ASSOCIATED ) ) ) {
 		s->state = VMD_WIFI_FAILED;
 		s->error = ( int16_t ) ( fail_rc >> 16 ) ^ ( int16_t ) fail_rc;
-		snprintf ( s->error_text, sizeof ( s->error_text ), "%s",
+		if ( ! ( fail_stage & ( STAGE_JOINED | NET80211_ASSOCIATED ) ) && ( fail_stage & NET80211_PROBED ) ) {
+			/* (47 characters) */
+			if ( fail_refused == IEEE80211_STATUS_ASSOC_NO_ROOM )
+				snprintf ( s->error_text, sizeof ( s->error_text ), "the access point is full (status 17)" );
+			else if ( fail_refused )
+				snprintf ( s->error_text, sizeof ( s->error_text ), "the access point refused us (status %u)", fail_refused );
+			else
+				snprintf ( s->error_text, sizeof ( s->error_text ), "no answer from the access point (signal %d)", fail_signal );
+		} else snprintf ( s->error_text, sizeof ( s->error_text ), "%s",
 			   ( fail_stage & STAGE_JOINED ) ? "the connection dropped: joining again" :
 			   ! ( fail_stage & NET80211_PROBED ) ? "network not found" :
-			   ! ( fail_stage & NET80211_AUTHENTICATED ) ? "the access point refused authentication" :
-			   ! ( fail_stage & NET80211_ASSOCIATED ) ? "the access point refused to associate" :
 			   cfg_key[0] ? "security handshake failed: wrong passphrase?" :
 			   "the network needs a passphrase" );
 	} else {

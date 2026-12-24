@@ -515,6 +515,74 @@ static void tx_poll ( struct rtl_dev *rtl ) {
 
 /* (pci.c: _rtl_pci_rx_interrupt) frames in: copied out, and the entry
    given back to the hardware */
+/* Which antenna? The efuse says, but on some laptops wrongly (Linux has
+   ant_sel for them). So the first time there's an access point to join,
+   and it's heard less than well: ANT_BEACONS of its beacons on this
+   antenna, as many on the other, and the one that hears it ANT_BETTER dB
+   louder is it. Under a second, once; antenna=main|aux says instead. */
+#define ANT_BEACONS 4
+#define ANT_GOOD (-45)
+#define ANT_BETTER 6
+
+static void ant_test_end ( struct rtl_dev *rtl, int judged ) {
+	if ( rtl->ant_second && judged < 3 )
+		rtl->chip->antenna ( rtl, rtl->ant_first );	/* (3: the second's better) */
+	rtl->ant_second = 0;
+	rtl->ant_judged = judged > 2 ? 2 : judged;
+	if ( ! judged )
+		rtl->ant_n[0] = rtl->ant_n[1] = rtl->ant_sum[0] = rtl->ant_sum[1] = 0;
+}
+
+static void ant_test ( struct rtl_dev *rtl, const uint8_t *f, unsigned len, int signal ) {
+	static const char *const names[2] = { "main", "aux" };
+	uint32_t now = *K->ticks;
+	int k = rtl->ant_second, a, b;
+
+	if ( rtl->ant_judged || rtl->ant_fixed || ! rtl->chip->antenna || ! signal || len < 24 || f[0] != 0x80 ||
+	     ! ( rtl->dev->state & NET80211_PROBED ) || memcmp ( f + 16, rtl->dev->bssid, ETH_ALEN ) != 0 )
+		return;
+	if ( ! rtl->ant_n[0] && rtl->linked && ( uint32_t ) ( now - rtl->link_time ) < 10000 )
+		return;					/* (DHCP first) */
+	if ( memcmp ( rtl->ant_bssid, rtl->dev->bssid, ETH_ALEN ) != 0 ) {
+		ant_test_end ( rtl, 0 );
+		memcpy ( rtl->ant_bssid, rtl->dev->bssid, ETH_ALEN );
+		k = 0;
+	}
+	if ( k && ( uint32_t ) ( now - rtl->ant_since ) < 30 )
+		return;					/* (it may be from before the switch) */
+	rtl->ant_sum[k] += signal;
+	if ( ++rtl->ant_n[k] < ANT_BEACONS )
+		return;
+	a = rtl->ant_sum[0] / rtl->ant_n[0];
+	if ( ! k ) {
+		rtl->ant_first = rtl->chip->antenna ( rtl, -1 );
+		if ( a >= ANT_GOOD ) {
+			ant_test_end ( rtl, 2 );
+			return;
+		}
+		rtl->ant_second = 1;
+		rtl->ant_since = now;
+		rtl->chip->antenna ( rtl, ! rtl->ant_first );
+		return;
+	}
+	b = rtl->ant_sum[1] / rtl->ant_n[1];
+	ant_test_end ( rtl, b >= a + ANT_BETTER ? 3 : a >= b + ANT_BETTER ? 2 : 1 );
+	LOG ( "antenna test: %s %d dBm, %s %d dBm: using %s\n", names[rtl->ant_first], a, names[! rtl->ant_first], b,
+	      names[!! rtl->chip->antenna ( rtl, -1 )] );
+}
+
+/* the test's second antenna hears nothing, or the join moved on */
+static void ant_test_poll ( struct rtl_dev *rtl ) {
+	if ( ! rtl->ant_second )
+		return;
+	if ( ! ( rtl->dev->state & NET80211_PROBED ) ) {
+		ant_test_end ( rtl, 0 );
+	} else if ( ( uint32_t ) ( *K->ticks - rtl->ant_since ) > 1500 ) {
+		LOG ( "antenna test: the %s antenna hears nothing\n", rtl->ant_first ? "main" : "aux" );
+		ant_test_end ( rtl, 2 );
+	}
+}
+
 static void rx_poll ( struct rtl_dev *rtl ) {
 	const struct rtl_chip *chip = rtl->chip;
 	unsigned n;
@@ -559,9 +627,12 @@ static void rx_poll ( struct rtl_dev *rtl ) {
 					rtl->ap_rate[r]++;			/* (12: HT or unknown) */
 				}
 			}
-			/* (no signal with it: the weakest, as 0 dBm would make it
-			   the best access point to join) */
-			net80211_rx ( rtl->dev, iob, rx.signal ? rx.signal : -100, rx.rate );
+			else
+				rtl->rx_nosignal++;
+			ant_test ( rtl, f, rx.len, rx.signal );
+			/* (no signal with it: neither good nor bad; 0 dBm would make
+			   it the best access point to join) */
+			net80211_rx ( rtl->dev, iob, rx.signal ? rx.signal : -70, rx.rate );
 		}
 		__asm__ __volatile__ ( "" : : : "memory" );
 		chip->rx_desc_init ( rtl, desc, rtl_bus ( rtl->rx_buf[i] ), RTL_RX_BUF, i == RTL_RX_RING - 1 );
@@ -609,6 +680,12 @@ static void watchdog ( struct rtl_dev *rtl ) {
 	if ( ( uint32_t ) ( now - rtl->wd_time ) < 1000 )
 		return;
 	rtl->wd_time = now;
+	if ( rtl->no_answer ) {
+		rtl->no_answer = 0;
+		ant_test_end ( rtl, 0 );		/* (what it measured may be the fault's doing) */
+		rtl_restart ( rtl, "access points heard, but none answered" );
+		return;
+	}
 	if ( rtl->rx_frames != rtl->wd_rx_frames ) {
 		rtl->wd_rx_frames = rtl->rx_frames;
 		rtl->rx_quiet_since = now;
@@ -634,6 +711,7 @@ static void rtl_poll ( struct net80211_device *dev ) {
 		return;
 	tx_poll ( rtl );
 	rx_poll ( rtl );
+	ant_test_poll ( rtl );
 	watchdog ( rtl );
 	if ( ! rtl->open )
 		return;
@@ -724,6 +802,20 @@ const char * rtl_hex ( const char *s, uint32_t *v ) {
 int vmd_driver_control ( struct net80211_device *dev, char *buf, unsigned len ) {
 	struct rtl_dev *rtl = dev->priv;
 
+	if ( strncmp ( buf, "antenna=", 8 ) == 0 && rtl->chip->antenna ) {
+		const char *w = buf + 8;
+		int which = strcmp ( w, "main" ) == 0 ? 0 : strcmp ( w, "aux" ) == 0 ? 1 : -1;
+
+		if ( which < 0 && strcmp ( w, "auto" ) != 0 )
+			return snprintf ( buf, len, "antenna=main, antenna=aux or antenna=auto" ), 1;
+		ant_test_end ( rtl, 0 );
+		rtl->ant_fixed = which >= 0;
+		rtl->ant_swaps = 0;
+		which = rtl->chip->antenna ( rtl, which );
+		snprintf ( buf, len, "Antenna: %s%s", which ? "aux" : "main",
+			   rtl->ant_fixed ? "." : "; tested against the other at the next join." );
+		return 0;
+	}
 	if ( ! rtl->chip->control )
 		return -1;
 	if ( ! rtl->powered ) {
@@ -731,6 +823,31 @@ int vmd_driver_control ( struct net80211_device *dev, char *buf, unsigned len ) 
 		return 1;
 	}
 	return rtl->chip->control ( rtl, buf, len );
+}
+
+extern unsigned vmd_refused;			/* (net80211.c) */
+
+/* an access point that's heard but answers nothing: try the other antenna.
+   (After the 1st, 3rd, 5th failure ...: with the access points taking
+   turns, each gets both antennas.) Not found on it at all: back. */
+void vmd_driver_join_failed ( struct net80211_device *dev, unsigned n, int no_answer ) {
+	struct rtl_dev *rtl = dev->priv;
+	int which;
+
+	/* (after the 2nd, 5th ...: the radio off and on, as a chip that
+	   started badly may only be cured by that) */
+	if ( rtl->open && no_answer && n % 3 == 2 )
+		rtl->no_answer = 1;
+	if ( ! rtl->open || rtl->ant_fixed || rtl->ant_judged == 2 || ! rtl->chip->antenna )
+		return;
+	if ( no_answer ? ! ( n & 1 ) : ( vmd_refused || ! ( rtl->ant_swaps & 1 ) || ( dev->state & NET80211_PROBED ) ) )
+		return;
+	if ( rtl->ant_second )
+		ant_test_end ( rtl, 0 );
+	which = ! rtl->chip->antenna ( rtl, -1 );
+	rtl->chip->antenna ( rtl, which );
+	rtl->ant_swaps++;
+	LOG ( "%s: trying the %s antenna\n", no_answer ? "no answer" : "not heard", which ? "aux" : "main" );
 }
 
 /* DOS's address: the card takes it (the bridge joins again after) */
@@ -808,6 +925,15 @@ int vmd_driver_status ( struct net80211_device *dev, char *buf, unsigned len ) {
 		      rtl->rx_nomem, rtl->tx_frames, rtl->tx_full, rtl->tx_stuck, rtl->tx[RTL_Q_MGMT].used, rtl->tx[RTL_Q_BE].used );
 	else
 		ADD ( "\r\n  radio off (VMWIFI turns it on)" );
+	if ( rtl->chip->antenna ) {
+		int w = rtl->chip->antenna ( rtl, -1 );
+		ADD ( "\r\n  antenna in use: %s%s", w ? "aux" : "main", rtl->ant_fixed ? " (antenna=)" : "" );
+		if ( rtl->ant_judged && rtl->ant_n[0] )
+			ADD ( "; tested: %s %d dBm", rtl->ant_first ? "aux" : "main", rtl->ant_sum[0] / rtl->ant_n[0] );
+		if ( rtl->ant_judged && rtl->ant_n[1] )
+			ADD ( ", %s %d dBm", rtl->ant_first ? "main" : "aux", rtl->ant_sum[1] / rtl->ant_n[1] );
+		ADD ( "; frames without a signal reading %lu", rtl->rx_nosignal );
+	}
 	if ( rtl->linked )
 		ADD ( "\r\n  joined (%s): the access point's rates %05x, its signal %d dBm; sent at the firmware's rate %lu,"
 		      " at fixed rates %lu", rtl->link_ht ? ( rtl->link_sgi ? "802.11n, short GI" : "802.11n" ) : "802.11g",

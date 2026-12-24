@@ -1313,6 +1313,14 @@ net80211_marshal_request_info ( struct net80211_device *dev,
 /** Seconds to allow a probe to take if no network has been found */
 #define NET80211_PROBE_TIMEOUT   6
 
+/* vmdos: for vmd_ipxe.c: the status code the access point refused with (0:
+   it didn't), the one last tried, how well it was heard, and the one that
+   last didn't work out: another with the network's name goes first */
+unsigned vmd_refused;
+int vmd_tried_signal;
+u8 vmd_tried[ETH_ALEN], vmd_avoid[ETH_ALEN];
+#define AVOID_DB 30
+
 /**
  * Begin probe of 802.11 networks
  *
@@ -1503,6 +1511,10 @@ int net80211_probe_step ( struct net80211_probe_ctx *ctx )
 			goto drop;
 		}
 
+		/* vmdos: joining, and this one just didn't work out */
+		if ( ctx->essid[0] && memcmp ( hdr->addr3, vmd_avoid, ETH_ALEN ) == 0 )
+			signal -= AVOID_DB;
+
 		/* See if we've got an entry for this network */
 		list_for_each_entry ( wlan, ctx->beacons, list ) {
 			if ( strcmp ( wlan->essid, ssid ) != 0 )
@@ -1678,10 +1690,10 @@ void net80211_free_wlanlist ( struct list_head *list )
 
 
 /** Number of ticks to wait for replies to association management frames */
-#define ASSOC_TIMEOUT	TICKS_PER_SEC
+#define ASSOC_TIMEOUT	( TICKS_PER_SEC / 2 )	/* vmdos: was a second, */
 
 /** Number of times to try sending a particular association management frame */
-#define ASSOC_RETRIES	2
+#define ASSOC_RETRIES	5			/* and 2, counted double: two tries */
 
 /**
  * Step 802.11 association process
@@ -1715,7 +1727,6 @@ static void net80211_step_associate ( struct net80211_device *dev )
 
 		if ( currticks() - dev->ctx.assoc->last_packet > ASSOC_TIMEOUT ) {
 			/* Timed out - fail if too many retries, or retry */
-			dev->ctx.assoc->times_tried++;
 			if ( ++dev->ctx.assoc->times_tried > ASSOC_RETRIES ) {
 				rc = -ETIMEDOUT;
 				goto fail;
@@ -1760,11 +1771,17 @@ static void net80211_step_associate ( struct net80211_device *dev )
 
 		dev->associating = net80211_probe_finish_best ( dev->ctx.probe );
 		dev->ctx.probe = NULL;
+		vmd_refused = 0;		/* vmdos */
 		if ( ! dev->associating ) {
 			if ( rc > 0 ) /* "successful" probe found nothing */
 				rc = -ETIMEDOUT;
 			goto fail;
 		}
+
+		memcpy ( vmd_tried, dev->associating->bssid, ETH_ALEN );	/* vmdos */
+		vmd_tried_signal = dev->associating->signal;
+		if ( memcmp ( vmd_tried, vmd_avoid, ETH_ALEN ) == 0 )
+			vmd_tried_signal += AVOID_DB;
 
 		/* If we probed using a broadcast SSID, record that
 		   fact for the settings applicator before we clobber
@@ -1998,7 +2015,10 @@ void net80211_autoassociate ( struct net80211_device *dev )
 	dev->ctx.probe = NULL;
 	dev->associating = NULL;
 	dev->assoc_rc = 0;
-	net80211_set_state ( dev, NET80211_PROBED, NET80211_WORKING, 0 );
+	/* (vmdos: nor waiting for an answer to the try this one replaces: it
+	   would wait for ever) */
+	net80211_set_state ( dev, NET80211_PROBED | NET80211_WAITING,
+			     NET80211_WORKING, 0 );
 }
 
 /**
@@ -2289,6 +2309,7 @@ static void net80211_handle_auth ( struct net80211_device *dev,
 	}
 
 	if ( auth->status != IEEE80211_STATUS_SUCCESS ) {
+		vmd_refused = auth->status;		/* vmdos */
 		DBGC ( dev, "802.11 %p authentication failed: status %d\n",
 		       dev, auth->status );
 		net80211_set_state ( dev, NET80211_WAITING, 0,
@@ -2386,6 +2407,7 @@ static void net80211_handle_assoc_reply ( struct net80211_device *dev,
 	dev->ap_qos = dev->ap_ht = 0;		/* vmdos: the reply's say */
 	net80211_process_ie ( dev, assoc->info_element, iob->tail );
 	if ( assoc->status != IEEE80211_STATUS_SUCCESS ) {
+		vmd_refused = assoc->status;		/* vmdos */
 		DBGC ( dev, "802.11 %p association failed: status %d\n",
 		       dev, assoc->status );
 		net80211_set_state ( dev, NET80211_WAITING, 0,

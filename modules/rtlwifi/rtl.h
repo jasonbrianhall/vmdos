@@ -121,6 +121,9 @@ struct rtl_chip {
 	void ( * rssi_report ) ( struct rtl_dev *rtl, unsigned percent );
 	void ( * set_slot ) ( struct rtl_dev *rtl, int short_slot );
 	void ( * set_mac ) ( struct rtl_dev *rtl, const uint8_t *mac );
+	/* use antenna 0 (main) or 1 (aux), now if the radio's on; -1: only
+	   ask. Returns the one in use (0: none to choose) */
+	int ( * antenna ) ( struct rtl_dev *rtl, int which );
 
 	/* stop any DMA left running (a warm boot from another OS), before
 	   the PCI bus mastering goes on (0: none) */
@@ -197,6 +200,17 @@ struct rtl_dev {
 	int link_sgi;			/* ... with the short guard interval (the AP can) */
 	int ap_signal;			/* its frames' signal, averaged, dBm (0: none yet) */
 	uint32_t link_time;		/* when it joined (ms) */
+	int ant_fixed;			/* antenna=main|aux: don't try the other */
+	unsigned ant_swaps;
+	int no_answer;			/* access points heard, none answering: restart the radio */
+	/* the antenna test (ant_test): 0 to do or under way, 1 done, 2 done
+	   and one is clearly better */
+	int ant_judged, ant_second;	/* (second: on the other antenna) */
+	uint8_t ant_bssid[ETH_ALEN];
+	uint32_t ant_since;
+	int ant_n[2], ant_sum[2];	/* beacons, their dBm: first antenna, second */
+	int ant_first;			/* which that was */
+	unsigned long rx_nosignal;
 	uint32_t rssi_sent;		/* when it was last told to the firmware (ms) */
 	unsigned long tx_fw_rate, tx_fixed_rate;
 	/* data frames from the access point: how many, how many sent again

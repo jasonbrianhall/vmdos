@@ -60,6 +60,9 @@ struct bss {
 	int channel;
 	const char *passphrase;		/* 0: open */
 	int ht;				/* 802.11n and WMM */
+	int signal;			/* dBm */
+	int deaf;			/* beacons, but never answers */
+	int refuse;			/* authentication: this status code */
 	int sta_qos;			/* the station asked for both: QoS data frames */
 	unsigned qos_in, plain_in, reordered;
 	/* the handshake with the (one) station */
@@ -73,8 +76,14 @@ struct bss {
 };
 
 static struct bss bsses[] = {
-	{ "vmdos-sim", { 0x02, 0, 0, 0, 0, 0x01 }, 6, NULL, 0 },
-	{ "vmdos-wpa", { 0x02, 0, 0, 0, 0, 0x02 }, 11, "vmdospass1", 1 },
+	{ "vmdos-sim", { 0x02, 0, 0, 0, 0, 0x01 }, 6, NULL, 0, -40 },
+	{ "vmdos-wpa", { 0x02, 0, 0, 0, 0, 0x02 }, 11, "vmdospass1", 1, -40 },
+	/* joining that goes wrong: nobody answers; full; two access points
+	   with one name, the stronger deaf */
+	{ "vmdos-deaf", { 0x02, 0, 0, 0, 0, 0x03 }, 1, NULL, 0, -85, 1 },
+	{ "vmdos-full", { 0x02, 0, 0, 0, 0, 0x04 }, 1, NULL, 0, -50, 0, 17 },
+	{ "vmdos-two", { 0x02, 0, 0, 0, 0, 0x05 }, 1, NULL, 0, -45, 1 },
+	{ "vmdos-two", { 0x02, 0, 0, 0, 0, 0x06 }, 6, NULL, 0, -60 },
 };
 #define NBSS ( sizeof ( bsses ) / sizeof ( bsses[0] ) )
 
@@ -398,10 +407,12 @@ static int sim_transmit ( struct net80211_device *dev, struct io_buffer *iob ) {
 		struct ieee80211_auth *a;
 		if ( ! ( b = bss_of ( hdr->addr1 ) ) || b->channel != s->channel )
 			break;
-		LOG ( "\"%s\": authentication request\n", b->ssid );
+		LOG ( "\"%s\": authentication request%s\n", b->ssid, b->deaf ? " (not answered)" : b->refuse ? " (refused)" : "" );
+		if ( b->deaf )
+			break;
 		if ( ( r = frame ( IEEE80211_TYPE_MGMT | IEEE80211_STYPE_AUTH, hdr->addr2, b->bssid, b->bssid, 8 ) ) ) {
 			a = iob_put ( r, sizeof ( *a ) );
-			a->algorithm = 0; a->tx_seq = cpu_to_le16 ( 2 ); a->status = 0;
+			a->algorithm = 0; a->tx_seq = cpu_to_le16 ( 2 ); a->status = cpu_to_le16 ( b->refuse );
 			air ( s, r );
 		}
 		break; }
@@ -576,8 +587,15 @@ static void sim_poll ( struct net80211_device *dev ) {
 	}
 	list_for_each_entry_safe ( iob, tmp, &s->rxq, list ) {
 		list_del ( &iob->list );
-		net80211_rx ( dev, iob, -40, 540 );
+		{
+			struct bss *b = bss_of ( ( ( struct ieee80211_frame * ) iob->data )->addr2 );
+			net80211_rx ( dev, iob, b ? b->signal : -40, 540 );
+		}
 	}
+}
+
+void vmd_driver_join_failed ( struct net80211_device *dev __unused, unsigned n, int no_answer ) {
+	LOG ( "join failed, time %u: %s\n", n, no_answer ? "no answer" : "otherwise" );
 }
 
 static struct net80211_device_operations sim_ops = {

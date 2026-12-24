@@ -60,6 +60,7 @@ struct rtl8723be {
 	uint8_t ratr_index;		/* the data frames' rate set (RATR_INX_WIRELESS_*) */
 	uint32_t ra_mask;		/* the rates given the firmware */
 	unsigned rssi_pct;		/* the signal last told it */
+	unsigned bt_cal_waits;		/* for Bluetooth's calibration (50 ms each) */
 	unsigned h2c_lost;		/* commands the firmware didn't take */
 	int btcoexist;			/* Bluetooth on the card: REG_MULTI_FUNC_CTRL bit 18 */
 	int ant_num;			/* ANT_X2 / ANT_X1 */
@@ -708,6 +709,7 @@ static void set_ant_path ( struct rtl_dev *rtl, int path, int init ) {
 	struct rtl8723be *c = rtl->chip_priv;
 	int aux = ( c->ant_path == ANT_AUX );		/* btdm_ant_pos */
 	uint8_t p[2];
+	int n;
 
 	if ( init ) {
 		set_rfreg ( rtl, 0x1, 0xfffff, 0x780 );	/* WiFi TRx mask on */
@@ -730,6 +732,13 @@ static void set_ant_path ( struct rtl_dev *rtl, int path, int init ) {
 				h2c ( rtl, 0x6e, 1, p );	/* GNT_BT low */
 			}
 		} else {
+			/* Bluetooth calibrating (on this antenna, after power
+			   on): Linux waits, up to 20 times 50 ms */
+			for ( n = 0; n < ( rtl->open ? 4 : 20 ) && ( rtl_rd8 ( rtl, 0x49d ) & BIT ( 0 ) ); n++ )
+				mdelay ( 50 );
+			c->bt_cal_waits += n;
+			if ( n )
+				LOG ( "Bluetooth was calibrating: waited %d ms\n", n * 50 );
 			rtl_wr8 ( rtl, 0x765, 0x0 );
 		}
 		if ( rtl_rd8 ( rtl, 0x76e ) != 0xc )
@@ -1285,6 +1294,22 @@ static void tx_kick ( struct rtl_dev *rtl, enum rtl_queue q ) {
      ant=wifi|bt|pta  where the shared antenna goes (halbtc8723b1ant_set_ant_path)
      cca              the baseband's counters since the last cca, then reset
    (numbers in hex) */
+/* Linux's ant_sel: some laptops' cards say the wrong antenna in their
+   efuse (or have only the other one wired). Hearing beacons is no proof of
+   the right one: a strong access point is heard without any. */
+static int antenna ( struct rtl_dev *rtl, int which ) {
+	struct rtl8723be *c = rtl->chip_priv;
+
+	if ( which >= 0 ) {
+		c->ant_path = which ? ANT_AUX : ANT_MAIN;
+		if ( rtl->open ) {			/* (as start does) */
+			rtl_wr8 ( rtl, 0x384, which ? 0x1 : 0x0 );
+			coex_wifi_only ( rtl );
+		}
+	}
+	return c->ant_path == ANT_AUX;
+}
+
 static int control ( struct rtl_dev *rtl, char *buf, unsigned len ) {
 	uint32_t a, v;
 	const char *p;
@@ -1330,7 +1355,7 @@ static int control ( struct rtl_dev *rtl, char *buf, unsigned len ) {
 	}
 	if ( strcmp ( buf, "help" ) == 0 ) {
 		snprintf ( buf, len, "rtlwifi (RTL8723BE): rd=ADDR, wr=ADDR,VAL, wr8=ADDR,VAL, rf=REG, rfw=REG,VAL,"
-			   " ant=wifi|bt|pta, cca (hex numbers)" );
+			   " ant=wifi|bt|pta, cca (hex numbers), antenna=main|aux|auto" );
 		return 0;
 	}
 	return -1;
@@ -1369,10 +1394,10 @@ static int status ( struct rtl_dev *rtl, char *buf, unsigned len ) {
 		      rtl_rd32 ( rtl, REG_APS_FSMCO ), rtl_rd32 ( rtl, REG_MCUFWDL ) );
 	if ( rtl->open )
 		ADD ( "\r\n  radio registers: RCR %08x, MSR %02x, RF 0x18 %05x, antenna 0x948 %08x 0x92c %08x,"
-		      " BT grant 0x765 %02x, 0x67 %02x, 0x76e %02x; firmware commands lost %u",
+		      " BT grant 0x765 %02x, 0x67 %02x, 0x76e %02x; firmware commands lost %u, waits for Bluetooth %u",
 		      rtl_rd32 ( rtl, REG_RCR ), rtl_rd8 ( rtl, MSR ), c->rf_chnlval, rtl_rd32 ( rtl, 0x948 ),
 		      rtl_rd32 ( rtl, 0x92c ), rtl_rd8 ( rtl, 0x765 ), rtl_rd8 ( rtl, 0x67 ), rtl_rd8 ( rtl, 0x76e ),
-		      c->h2c_lost );
+		      c->h2c_lost, c->bt_cal_waits );
 	if ( rtl->linked )
 		ADD ( "\r\n  rate adaptation (firmware): rates %05x (set %u), signal told it %u%%",
 		      c->ra_mask, c->ratr_index, c->rssi_pct );
@@ -1407,6 +1432,7 @@ const struct rtl_chip rtl8723be_chip = {
 	.rssi_report = rssi_report,
 	.set_slot = set_slot,
 	.set_mac = set_mac,
+	.antenna = antenna,
 	.control = control,
 	.quiesce = quiesce,
 	.dma_hung = dma_hung,
