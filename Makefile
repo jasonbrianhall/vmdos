@@ -362,6 +362,8 @@ VMDOS_FILES := $(BUILD)/VMCACHE.COM $(BUILD)/VMXMS.SYS $(BUILD)/VMEMS.SYS $(BUIL
 C_ONLY_FILES := $(addprefix third_party/dosutils/bin/,LESS.EXE ZIP.EXE UNZIP.EXE)
 # The desktop (dos/desk): DESK starts it. VMDESK.EXE is committed prebuilt; make desk
 C_ONLY_FILES += dos/bin/VMDESK.EXE dos/desk/DESK.BAT
+# CWSDPMI r7: DJGPP programs' DPMI host in VMHV, where vmdos's own isn't: third_party/cwsdpmi/README.vmdos
+C_ONLY_FILES += third_party/cwsdpmi/CWSDPMI.EXE third_party/cwsdpmi/CWSDPMI.DOC
 # FSCK (FreeBSD fsck_msdosfs, DJGPP): third_party/fsck/README.vmdos
 C_ONLY_FILES += third_party/fsck/bin/FSCK.EXE
 # Vim (DJGPP) and vi; its _VIMRC and a few runtime files (VIM74\) next to it

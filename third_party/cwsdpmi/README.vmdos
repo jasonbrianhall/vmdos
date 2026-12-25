@@ -1,0 +1,17 @@
+CWSDPMI r7 (csdpmi7b), Charles W Sandmann's DPMI host for DJGPP programs:
+CWSDPMI.EXE and its manual CWSDPMI.DOC, unmodified (C:\VMDOS, on the PATH).
+Copyright (C) 1995-2010 Charles W Sandmann.
+
+You have the right to receive its source code and binary updates: its
+license (CWSDPMI.DOC) allows the binary to be passed on unmodified with this
+notice. Source, csdpmi7s.zip:
+  http://www.delorie.com/pub/djgpp/current/v2misc/csdpmi7s.zip
+Taken from https://github.com/jayschwa/cwsdpmi (tag r7), a mirror of that
+release. CWSDPMI.EXE SHA-256:
+  2de899fecaa90632b8b9bdfc0305cb0375e59ae252c37e32d06c1ed3f98a8f44
+
+vmdos's own DPMI host (src/dpmi.c) serves DOS outside VMHV, and programs find
+it first: CWSDPMI isn't started then. In VMHV's virtual machine there is no
+such host, and a DJGPP program without one of its own said "Load error: no
+DPMI - Get csdpmi*b.zip". It looks for CWSDPMI.EXE in its own folder and then
+on the PATH, loads it, and it goes away again with the program.

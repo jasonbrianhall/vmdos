@@ -1442,6 +1442,10 @@ before this keeps its FDCONFIG.SYS (`make esp` doesn't overwrite it):
 `FRESH=1`, or copy the menu over. With it, a program gets about 618 KB
 of conventional memory in the VM.
 
+vmdos's DPMI host isn't in the VM, so DJGPP programs (Quake, LESS, Vim, bash)
+use CWSDPMI there: it's in C:\VMDOS, on the PATH, and they load it by
+themselves (`third_party/cwsdpmi`). Outside VMHV they find vmdos's host first.
+
 With `shell=kernel` the VM runs the vmdos command shell instead of
 FreeDOS (`shell=kernel vmhv`, or `VMHV` typed in the shell): it starts
 again in the VM, with no FDCONFIG menu, its callbacks' invalid opcodes
@@ -1589,6 +1593,7 @@ with Linux's own structures; not yet on a real Hyper-V host.
 | `third_party/bzip2/` | bzip2 1.0.8 (DJGPP, bzip2's BSD-style license) for C:\BIN as BZIP2, BUNZIP2 and BZCAT, unmodified, with binary stdin and stdout and the fchmod and utime that fail on DOS in `dos/` (built from sourceware's source by make, into `deps/`: `tools/build-bzip2.sh`; notes in its README.vmdos) |
 | `third_party/xz/` | XZ Utils 5.8.4 (DJGPP, 0BSD) for C:\BIN as XZ, UNXZ and XZCAT, unmodified, with xz's own DJGPP build and a futimes in `dos/` for file times (built from Tukaani's source by make, into `deps/`: `tools/build-xz.sh`; notes in its README.vmdos) |
 | `third_party/unzip/` | Info-ZIP UnZip 6.0 (DJGPP, Info-ZIP license) for C:\BIN as UNZIP: long file names and Unix paths for bash (C:\VMDOS's 16-bit UNZIP has neither), no TZ warning (exit status 1) and one link fix in `unzip-djgpp.patch` (built from the pristine source by make, into `deps/`: `tools/build-unzip.sh`; notes in its README.vmdos) |
+| `third_party/cwsdpmi/` | CWSDPMI r7, the DPMI host for DJGPP programs in VMHV (prebuilt, unmodified; notes in its README.vmdos) |
 | `third_party/felixbasic/` | Felix BASIC (DJGPP build of felixterminal's wopr/wopr_basic, MIT; CWSDPMI built in for VMHV) and BASIC.BAT (prebuilt, unmodified; notes in its README.vmdos; `tools/build-felixbasic.sh`) |
 | `third_party/dosbox/` | DOSBox r4194 for DOS (github.com/jasonbrianhall/dosbox4vmdos release v20261207a, GPL v2; CWSDPMI stub) and DOSBOX.BAT (prebuilt, unmodified; in C:\VMDOS\DOSBOX, C: only; notes in its README.vmdos) |
 | `third_party/doslfn/` | DOSLFN by Henrik Haftmann and Jason Hood (prebuilt, unmodified, freeware with source): long file names on FAT drives and CDs |
