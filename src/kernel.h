@@ -420,6 +420,8 @@ void balloon_init(void);                      /* balloon_virtio.cpp: memory stat
 void balloon_tick(void);
 int gpu_virtio_init(void);                    /* gpu_virtio.cpp: virtio-gpu's screen; 1: vmdos draws on it */
 int gpu_virtio_on(void);
+void gpu_dispi_init(void);                    /* gpu_dispi.cpp: QEMU's, Bochs's and VirtualBox's VGA cards */
+int gpu_dispi_on(void);
 void gpu_virtio_tick(void);                   /* the host's window resized? (video_match_tick) */
 void video_host_size(u32 w, u32 h);           /* video.c: the size the host would like the screen */
 void net_tick(void);                          /* every timer tick: poll the card */

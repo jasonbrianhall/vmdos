@@ -658,7 +658,7 @@ static void dest_span(u32 x0, u32 x1, u32 *X0, u32 *X1)
     *X0 = a; *X1 = b;
 }
 static int aspect_fill = -1, no_scale = -1;
-/* virtio-gpu: the screen takes the size DOS's mode has, pixel for pixel
+/* virtio-gpu, gpu_dispi.cpp: the screen takes the size DOS's mode has, pixel for pixel
    (exact_tick): nothing is scaled. monitor=window: the host window's size */
 static int exact_opt = -1;
 static int exact_now;                           /* the screen is this mode's */
@@ -3728,7 +3728,7 @@ static void host_follow(void)
 static int exact_on(void)
 {
     if (exact_opt < 0) exact_opt = !strstr(cmdline, "monitor=window") && !strstr(cmdline, "resize=off");
-    return exact_opt && gpu_virtio_on();
+    return exact_opt && (gpu_virtio_on() || gpu_dispi_on());
 }
 /* The size for what DOS shows: its mode's own, low resolutions doubled as a
    VGA card does. 0: leave the screen as it is */
@@ -3890,6 +3890,13 @@ int video_screen_ram(u8 *mem, u32 w, u32 h, void (*push)(volatile u8 *dirty, u32
     struct vmd_screen to = { (u32)(uintptr_t)mem, w, h, w * 4, 32, 16, 8, 0 };
     if (w < 640 || h < 350 || w > 8192 || h > 8192) return -1;
     screen_move(mem, &to, push);
+    return 0;
+}
+/* ... and one whose framebuffer in the card's memory is mapped already */
+int video_screen_lin(u8 *lin, u64 at, u32 w, u32 h)
+{
+    struct vmd_screen to = { at, w, h, w * 4, 32, 16, 8, 0 };
+    screen_move(lin, &to, 0);
     return 0;
 }
 static void fb_send(int wait) { if (fb_push) fb_push(fb_dirty, fb_h, wait); }

@@ -443,6 +443,12 @@ virtio-vga then stays on the firmware's framebuffer; a virtio-gpu-pci has
 none, so nothing shows). A virtio-gpu beside another card that has the screen isn't used.
 A virtio-gpu-pci shows no log until DOS starts.
 
+The same goes for the ordinary cards of virtual machines, through the Bochs
+display interface (`src/gpu_dispi.cpp`, ports 1CEh/1CFh): QEMU's standard VGA
+and `-vga vmware`, and VirtualBox's VBoxVGA, VBoxSVGA and VMSVGA (written for
+them, not yet tried on a real VirtualBox). `dispi=off`, `resize=off` or
+`monitor=window` keep the boot's mode and scale to it.
+
 With the boot option `monitor=match`, or DESK's setting (BL=7), the monitor
 follows the mode the game has set, through the BIOS or the registers
 (`video_match_tick`): 720x400 at 70 Hz for a VGA's modes, the size itself or
@@ -1586,6 +1592,7 @@ with Linux's own structures; not yet on a real Hyper-V host.
 | `src/disk.c`, `src/blk.h`, `src/blk_*.c(pp)`, `src/fat.c` | drive C: (a SATA / IDE / virtio / NVMe / Hyper-V / USB partition or RAM disk), the disk drivers (AHCI, IDE, virtio-blk, NVMe, Hyper-V storvsc, USB), FAT reader |
 | `src/virtio.cpp` | virtio over PCI (legacy and 1.0), for the virtio drivers |
 | `src/gpu_virtio.cpp` | virtio-gpu: the screen in vmdos's memory, its changed rows sent to the host, its size the host window's |
+| `src/gpu_dispi.cpp` | QEMU's, Bochs's and VirtualBox's VGA cards: modes through the Bochs display interface |
 | `src/vmbus.cpp` | Hyper-V's VMBus (hypercalls, SynIC, channels, ring buffers), for storvsc and netvsc |
 | `tests/hvsim/` | a simulated Hyper-V host to test the VMBus drivers against (Linux's structures in `linux_hv.h`) |
 | `src/dpmi.c` | DPMI host |

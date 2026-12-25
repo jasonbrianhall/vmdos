@@ -1021,6 +1021,7 @@ void kmain(u32 magic, struct mb_info *mb)
     if (vga_native_logscreen()) bootcon_dos_started();   /* video=vbe on another card: the log stays here */
     else bootcon_stop();
     gpu_virtio_init();                            /* a virtio-vga: from the firmware's framebuffer to its own */
+    if (!gpu_virtio_on()) gpu_dispi_init();
     smp_go();
     guest_start();
 }

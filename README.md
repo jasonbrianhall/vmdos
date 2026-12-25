@@ -62,7 +62,7 @@ FreeDOS's kernel and FreeCOM run **unmodified**. So do your games.
   Atheros/Killer, virtio-net, Tulip, NE2000**, USB adapters (CDC-ECM and CDC-NCM),
   and **Android phones over USB tethering** (RNDIS and NCM).
 - Real CD/DVD drives, partitions on other disks (`VMHD`), and **FDISK/FORMAT** that just work.
-- Also runs as a VM under **QEMU/KVM, libvirt and Hyper-V** (DOS's modes set the real resolution with virtio video, VMBus storage and network), with ACPI shutdown,
+- Also runs as a VM under **QEMU/KVM, libvirt, VirtualBox and Hyper-V** (DOS's modes set the real resolution, VMBus storage and network), with ACPI shutdown,
   the guest agent and host clipboard sharing.
 
 **🌐 DOS, online**
