@@ -252,7 +252,7 @@ int set(int w, int h, int)
 {
     if (!on || dead) return -1;
     if (!w) { w = (int)host_w; h = (int)host_h; }
-    if ((uint32_t)w < MIN_W || (uint32_t)w > MAX_W || (uint32_t)h < MIN_H || (uint32_t)h > MAX_H) return -1;
+    if ((uint32_t)w < MIN_W || (uint32_t)w > MAX_W || (uint32_t)h < 350 || (uint32_t)h > MAX_H) return -1;
     return set_size((uint32_t)w, (uint32_t)h) ? 0 : -1;
 }
 
@@ -294,7 +294,8 @@ bool probe(const PciDevice& pd)
     on = true;
     video_modes(&modes);
     kprintf("virtio-gpu %02x:%02x.%u: %ux%u%s\n", pd.bus, pd.dev, pd.fn, w, h,
-            strstr(cmdline, "resize=off") ? "" : ", follows the host's window");
+            strstr(cmdline, "resize=off") ? "" :
+            strstr(cmdline, "monitor=window") ? ", follows the host's window" : ", takes the size of DOS's mode");
     return true;
 }
 

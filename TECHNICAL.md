@@ -432,12 +432,12 @@ its one mode and shows the new size through its scaler.
 
 In a virtual machine with a virtio graphics card (`src/gpu_virtio.cpp`; QEMU
 `-vga virtio`, or `-device virtio-gpu-pci` with `-vga none`; virt-manager's
-Video "Virtio"; `make run QDISPLAY="-vga virtio"`) the resolution changes by
-itself: resizing the VM's window sets it to the window's size (640x400 to
-4096x4096), whatever DOS shows is drawn again for it, a running game too. It
-starts at the size the host asks for, unless `vga=` is given. While DOS is in
-a window on DESK's desktop the screen keeps the desktop's size, and follows
-again after. `monitor=match` and DESK's Settings work on it as well.
+Video "Virtio"; `make run QDISPLAY="-vga virtio"`) DOS's mode sets the real
+resolution (`exact_tick` in `src/video.c`) and nothing is scaled: 640x480 is
+a 640x480 screen, 80x25 text 640x400; low resolutions are doubled as a VGA
+card does (320x200: 640x400). Ctrl+Shift+F8 has nothing to do then. With
+`monitor=window` the screen has the size of the VM's window instead, as it is
+resized, and DOS is scaled to that; `monitor=match` and DESK's Settings work there.
 `resize=off` keeps the boot size, `virtiogpu=off` leaves the card alone (a
 virtio-vga then stays on the firmware's framebuffer; a virtio-gpu-pci has
 none, so nothing shows). A virtio-gpu beside another card that has the screen isn't used.

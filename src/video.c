@@ -658,6 +658,12 @@ static void dest_span(u32 x0, u32 x1, u32 *X0, u32 *X1)
     *X0 = a; *X1 = b;
 }
 static int aspect_fill = -1, no_scale = -1;
+/* virtio-gpu: the screen takes the size DOS's mode has, pixel for pixel
+   (exact_tick): nothing is scaled. monitor=window: the host window's size */
+static int exact_opt = -1;
+static int exact_now;                           /* the screen is this mode's */
+static int exact_on(void);
+static int exact_want(u32 *pw, u32 *ph);
 static int unscaled = -1;                       /* scale=none / Ctrl+Shift+F8: the VGA's own size, black around it */
 /* scale=gpu / Ctrl+Shift+F8 (with a video driver module's scaler): the
    picture drawn at the VGA's own size in the framebuffer's corner, and
@@ -1524,6 +1530,11 @@ static void layout(void)
        whole screen; text its own pixels, in the middle */
     int vga = fb_w == 720 && (fb_h == 400 || fb_h == 480);
     if (vga && !unscaled) { g_w = text && w <= fb_w && h <= fb_h ? w : fb_w; g_h = text && w <= fb_w && h <= fb_h ? h : fb_h; }
+    {
+        u32 ew, eh;
+        exact_now = exact_on() && !console_on && (!win_state || win_full) && exact_want(&ew, &eh) && ew == fb_w && eh == fb_h;
+        if (exact_now) { g_w = fb_w; g_h = fb_h; }
+    }
     if (g_w > 4096) g_w = 4096;
     g_x = (fb_w - g_w) / 2; g_y = (fb_h - g_h) / 2;
     int win = win_state == 3 && !win_full && !console_on && !vd_on && fb_w == win_pw && fb_h == win_rows && win_box(w, h);
@@ -1559,6 +1570,7 @@ static void layout(void)
     int so = smooth_opt;
     if (win && (g_w % win_ow || g_h % win_oh)) smooth_opt = 1;   /* resized to between whole pixels */
     if (vga && !text && g_w % (w < 400 ? w * 2 : w)) smooth_opt = 1;       /* 640 to 720 */
+    if (exact_now) smooth_opt = 0;               /* 1:1, or VGA's own doubling */
     if (gpu_now) smooth_opt = 0;                 /* the card smooths it: whole pixels to it */
     smooth_setup(w, h);
     smooth_opt = so;
@@ -3713,10 +3725,52 @@ static void host_follow(void)
     if (e) { video_osd("The screen couldn't be resized"); host_w = 0; return; }   /* (till it changes again) */
     match_dw = match_dh = 0;                     /* monitor=match: looked at anew */
 }
+static int exact_on(void)
+{
+    if (exact_opt < 0) exact_opt = !strstr(cmdline, "monitor=window") && !strstr(cmdline, "resize=off");
+    return exact_opt && gpu_virtio_on();
+}
+/* The size for what DOS shows: its mode's own, low resolutions doubled as a
+   VGA card does. 0: leave the screen as it is */
+static int exact_want(u32 *pw, u32 *ph)
+{
+    if (win_state == 1 || win_state == 2) return 0;
+    if (win_state && !win_full) { *pw = win_pw; *ph = win_rows; return 1; }   /* the desktop around the window is a picture of that size */
+    int text = is_text(video_mode) && !vd_on && !vbe_on;
+    u32 w = vd_on ? vd_w : vbe_on ? vbe_w : text ? text_pixels_w() : (u32)gfx_w();
+    u32 h = vd_on ? vd_h : vbe_on ? vbe_h : text ? (u32)(text_rows * text_ch) : (u32)gfx_h();
+    if (!w || !h) return 0;
+    if (w <= 400) w *= 2;
+    if (h <= 300) h *= 2;
+    if (w < 640) { w *= 2; h *= 2; }             /* 512x384 */
+    if (w < 640) w = 640;
+    if (h < 350) h = 350;
+    if (w > 4096 || h > 4096) return 0;
+    *pw = w; *ph = h;
+    return 1;
+}
+static void exact_tick(void)
+{
+    static u32 lw, lh, since, bad_w, bad_h;
+    u32 w, h;
+    if (console_on || !exact_want(&w, &h)) return;
+    if (w != lw || h != lh) { lw = w; lh = h; since = ticks; return; }
+    if (w == fb_w && h == fb_h) { bad_w = 0; return; }
+    if (ticks - since < 50 || (w == bad_w && h == bad_h)) return;   /* (a mode set is several register writes) */
+    match_moving = win_state != 0;
+    int e = moders[n_moders - 1]->set((int)w, (int)h, 60);
+    match_moving = 0;
+    kprintf("video: the screen is DOS's mode: %ux%u%s\n", w, h, e ? ": not set, scaled" : "");
+    if (e) { bad_w = w; bad_h = h; }             /* (no memory: scaled to the screen as it is) */
+    else bad_w = 0;
+}
 void video_match_tick(void)
 {
     gpu_virtio_tick();
-    if (fb && !vga_native && !text_fallback) host_follow();
+    if (fb && !vga_native && !text_fallback && n_moders) {
+        if (exact_on()) { exact_tick(); return; }
+        host_follow();
+    }
     static struct vmd_mode m[32];
     static int lw = -1, lh;                     /* wanted, and since when */
     static u32 since;
@@ -3760,7 +3814,7 @@ static void video_modes_api(struct regs *r)
     static struct vmd_mode m[32];
     int n = 0, at = SI(r), w = CX(r), h = DX(r), hz = DI(r);
     const struct vmd_modes *d = 0;
-    for (int i = n_moders - 1; i >= 0 && !n; i--) if ((n = (d = moders[i])->list(m, 32)) < 0) n = 0;
+    for (int i = n_moders - 1; i >= 0 && !n && !exact_on(); i--) if ((n = (d = moders[i])->list(m, 32)) < 0) n = 0;   /* (exact: DOS's mode sets it) */
     if (BL(r) == 6) {
         int ok = n && !d->set(w, h, hz);
         kprintf("video: %dx%d@%d: %s (%s)\n", w, h, hz, ok ? "set" : "not set", d ? d->name : "no driver");
@@ -3834,7 +3888,7 @@ int video_screen(struct vmd_screen *now, const struct vmd_screen *to)
 int video_screen_ram(u8 *mem, u32 w, u32 h, void (*push)(volatile u8 *dirty, u32 rows, int wait))
 {
     struct vmd_screen to = { (u32)(uintptr_t)mem, w, h, w * 4, 32, 16, 8, 0 };
-    if (w < 640 || h < 400 || w > 8192 || h > 8192) return -1;
+    if (w < 640 || h < 350 || w > 8192 || h > 8192) return -1;
     screen_move(mem, &to, push);
     return 0;
 }
@@ -3918,6 +3972,11 @@ static void video_refresh_(void)
     }
     if (smooth_toggle_req) {                       /* Ctrl+Shift+F8 */
         smooth_toggle_req = 0;
+        if (exact_now) {
+            char m[60];
+            snprintf(m, sizeof m, "Nothing to scale: the screen is %ux%u", fb_w, fb_h);
+            video_osd(m);
+        } else {
         if (smooth_opt < 0) layout();              /* the command line's choice first */
         /* sharp -> smooth -> xBRZ -> widescreen -> none -> sharp. Widescreen:
            stretched to the whole screen (no black bars), smoothly, since
@@ -3944,6 +4003,7 @@ static void video_refresh_(void)
                         xbrz_k ? "xBRZ scaling" : xbrz_opt ? "xBRZ scaling (smooth in text modes)" : "Smooth scaling";
         video_osd(m);
         kprintf("video: %s\n", m);
+        }
     }
     if (win_key_req) { win_key_req = 0; if (win_state == 3) { win_full = !win_full; win_free = !win_full; last_layout_mode = -1; win_try = !win_full; } }
     if (win_note) {
@@ -4046,6 +4106,10 @@ void video_window_api(struct regs *r)
     }
     if (BL(r) == 7) { match_opt = CX(r) == 1; AX(r) = 1; BX(r) = 0x564D; return; }
     if (BL(r) == 5 || BL(r) == 6) { video_modes_api(r); return; }
+    if (BL(r) == 4 && fb && exact_on()) {        /* (it will be whatever the desktop sets) */
+        CX(r) = (u16)(host_w > 1024 ? host_w : 1024); DX(r) = (u16)(host_h > 768 ? host_h : 768); AX(r) = 1; BX(r) = 0x564D;
+        return;
+    }
     if (BL(r) == 4) { CX(r) = (u16)fb_w; DX(r) = (u16)fb_h; AX(r) = fb && !vga_native; BX(r) = 0x564D; return; }
     int back = on && (BH(r) & 1) && win_kept, full = on && (BH(r) & 2);
     u32 sda = LIN(CX(r), DX(r));
