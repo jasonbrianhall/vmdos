@@ -189,7 +189,7 @@ jobs:
           the ones your PC has the hardware for start at boot, without VMMOD LOAD.
 
           Nothing else on the stick changes. Take VMMOD LOAD lines for these modules out of AUTOEXEC.BAT.
-          \`modules=off\` on the kernel command line starts it without them. RTLWIFI and BCM43XX aren't in it
+          \`modules=off\` on the kernel command line starts it without them. RTLWIFI, BCM43XX and BRCMSMAC aren't in it
           (they need their firmware from C:): VMMOD LOAD them as before.
 
           **vmdos-usb-486.img.xz**: the same image built for 486 CPUs (CPU=486), for old PCs with no

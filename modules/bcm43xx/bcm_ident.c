@@ -22,7 +22,7 @@ static const struct { u16 device; u8 drv; const char *name; } cards[] = {
 };
 static const char *const needs[] = {
     "Linux drives it with b43: vmdos has no driver for that kind yet.",
-    "Linux drives it with brcmsmac: vmdos has no driver for that kind yet.",
+    "BRCMSMAC is the driver for it:  VMMOD LOAD BRCMSMAC",
     "No open driver works with it (Linux needs Broadcom's closed \"wl\"):\r\n  a USB or wired network adapter is the way.",
     "An Apple card (its firmware is only in macOS): not supported.",
     "Linux drives it with brcmfmac, but it's newer than this driver knows.",

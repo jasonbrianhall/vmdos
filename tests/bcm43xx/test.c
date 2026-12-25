@@ -253,7 +253,7 @@ int main(int argc, char **argv)
     pci_id = 0x431514E4; sim_ssb = 1;
     CHECK(bcm_identify(text, sizeof text) == 1 && strstr(text, "LP-PHY") && strstr(text, "b43"), "named:\n%s", text);
     pci_id = 0x472714E4; sim_ssb = 0; sim_errors = 0; sim_chip_reset();
-    CHECK(bcm_identify(text, sizeof text) == 1 && strstr(text, "core rev 42, AC-PHY rev 1") && strstr(text, "brcmsmac") && !sim_errors, "named:\n%s", text);
+    CHECK(bcm_identify(text, sizeof text) == 1 && strstr(text, "core rev 42, AC-PHY rev 1") && strstr(text, "VMMOD LOAD BRCMSMAC") && !sim_errors, "named:\n%s", text);
     printf("%s: %d failed\n", bad ? "FAIL" : "PASS", bad);
     return bad != 0;
 }

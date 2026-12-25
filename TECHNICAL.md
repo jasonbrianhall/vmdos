@@ -28,7 +28,7 @@ make            # vmdos.elf (first run fetches KERNEL.SYS/COMMAND.COM into freed
                 # make esp also builds bash and the Unix tools for C: into deps/ the first time:
                 # the DJGPP cross compiler (80 MB) and their sources are fetched; UNIX= skips them
 make efi        # vmdos.efi: a UEFI application, no GRUB needed
-make vmdos.elf vmdos.efi BUILTIN=all   # just the kernel, driver modules inside (not rtlwifi, bcm43xx)
+make vmdos.elf vmdos.efi BUILTIN=all   # just the kernel, driver modules inside (not rtlwifi, bcm43xx, brcmsmac)
 make esp        # esp.img: the EFI disk, also C: (FreeDOS at its root, EFI/BOOT/BOOTX64.EFI); dd it to a disk
 make iso        # vmdos.iso (GRUB), hybrid BIOS/UEFI
 make run        # QEMU, BIOS (-kernel)
@@ -1027,16 +1027,24 @@ Wireless cards need a driver loaded from C: (`VMMOD LOAD name`), then
 | ATH9K | Atheros AR5416 to AR9485, AR9565 | none |
 | RTLWIFI | Realtek RTL8723BE | `rtlwifi/` |
 | BCM43XX | Broadcom BCM4350, 4354, 4356, 4358, 4359, 43567, 43570, 43602, 4365, 4366, 4371 (Linux's brcmfmac on PCIe) | `brcm/brcmfmac<chip>-pcie.bin` |
+| BRCMSMAC | Broadcom BCM43225, 43224, 4313 (Linux's brcmsmac) | `brcm/bcm43xx-0.fw`, `brcm/bcm43xx_hdr-0.fw` |
 
 BCM43XX does open and WPA2-PSK (AES) networks. Those cards run the 802.11
 side in their own firmware; the module starts it, gives it commands and does
 the WPA2 handshake. It hasn't met a real card yet: `make -C tests/bcm43xx` and
 BCM43SIM.VMD (`modules/bcm43sim`, QEMU's `-device pcnet`) run it on a pretend
-one. "bcm43xx" also means two older families, Linux's b43 (BCM4306 to 4331) and
-brcmsmac (BCM4313, 43224, 43225), which work quite differently: for those, and
+one. "bcm43xx" also means two older families, Linux's brcmsmac (BCM4313, 43224,
+43225: BRCMSMAC.VMD) and b43 (BCM4306 to 4331: no driver here yet): for those, and
 for the BCM4352, 4360 and 43142 that only Broadcom's closed driver runs,
 `VMMOD LOAD BCM43XX` says which card it is and what it needs. `VMMOD bcm43xx`
 shows the driver's state, `VMMOD bcm43xx console` the firmware's own log.
+
+BRCMSMAC is Linux's brcmsmac and bcma, compiled as they are
+(`third_party/brcmsmac`) on the part of the Linux kernel they use
+(`modules/brcmsmac/linux.c`), with iPXE's 802.11 and WPA above, as ATH9K has:
+802.11b/g rates on 2.4 GHz, open and WPA/WPA2-PSK networks. It hasn't met a
+real card yet: `make -C tests/brcmsmac` and BRCMSIM.VMD (`modules/brcmsim`,
+QEMU's `-device pcnet`) run it on a pretend BCM43225, whose radio is only memory.
 
 USB Ethernet: when a device offers more than one of CDC-ECM, CDC-NCM and
 RNDIS (in different configurations, as QEMU's usb-net and many RTL8153

@@ -26,3 +26,8 @@ folder: copy with cp -L.) With them, when there are any:
                                 PC (brcmfmac4356-pcie.gpd-win-pocket.txt):
                                 copy yours without that part.
   brcmfmac<chip>-pcie.clm_blob  channels and power by country
+
+BRCMSMAC.VMD (Broadcom BCM43225, 43224, 4313: Linux's brcmsmac) needs
+C:\LIB\FIRMWARE\brcm\bcm43xx-0.fw and bcm43xx_hdr-0.fw, one pair for all of
+them, from the same folder. They come with it (Broadcom's licence:
+brcm\LICENCE.broadcom_bcm43xx.txt).

@@ -31,7 +31,7 @@
 #   vmdos boots it as A: rather than stopping.
 # VERSION: shown by vmdos.efi and the kernel (default: git describe)
 # BUILTIN=all (or "ath9k hswhdmi"): driver modules inside the kernel, started
-#   at boot without VMMOD LOAD (not rtlwifi, bcm43xx: their firmware is on C:).
+#   at boot without VMMOD LOAD (not rtlwifi, bcm43xx, brcmsmac: their firmware is on C:).
 # CPU=486: a kernel that runs on a 486 (no CMOV etc.; built in build-486/).
 #   Default 686 (Pentium Pro and later). The Voodoo 3 code is always 686:
 #   voodoo3 needs a P6 anyway.
@@ -214,12 +214,12 @@ $(BUILD)/bootblob.o: src/bootblob.S $(BUILD)/fat16.bin $(BUILD)/fat32lba.bin
 # firmware: that is on C:, which DOS reads. BUILTIN=all: every other one in
 # modules/ (each looks for its hardware and stays out when it isn't there).
 BUILTIN      ?=
-MODS_NOT_ALL := rtlwifi bcm43xx test wifisim bcm43sim   # firmware; for testing
+MODS_NOT_ALL := rtlwifi bcm43xx brcmsmac test wifisim bcm43sim brcmsim   # firmware; for testing
 BUILTIN_LIST := $(if $(filter all,$(BUILTIN)),$(filter-out $(MODS_NOT_ALL),$(patsubst modules/%/,%,$(sort $(wildcard modules/*/)))),$(BUILTIN))
 BUILTIN_UP   := $(shell echo '$(BUILTIN_LIST)' | tr a-z A-Z)
 BUILTIN_VMDS := $(patsubst %,$(BUILD)/modules/%.VMD,$(BUILTIN_UP))
-ifneq ($(filter RTLWIFI BCM43XX,$(BUILTIN_UP)),)
-$(error BUILTIN: $(filter RTLWIFI BCM43XX,$(BUILTIN_UP)) needs its firmware from C:, so VMMOD LOAD it instead)
+ifneq ($(filter RTLWIFI BCM43XX BRCMSMAC,$(BUILTIN_UP)),)
+$(error BUILTIN: $(filter RTLWIFI BCM43XX BRCMSMAC,$(BUILTIN_UP)) needs its firmware from C:, so VMMOD LOAD it instead)
 endif
 $(BUILD)/builtin.S: FORCE | $(BUILD)
 	@{ echo '.section .rodata'; echo '.global builtin_modules'; echo '.balign 4'; echo 'builtin_modules:'; \
@@ -458,10 +458,11 @@ C_ONLY_MAP   += $(if $(LYNX_EXE),$(LYNX_EXE)=VMDOS/NET/LYNX.EXE third_party/lynx
 # loadable modules (VMMOD LOAD name) in C:\LIB\MODULES, a folder for each kind
 # (NIC, WIFI, VIDEO, ...: VMMOD looks in every folder there), firmware for
 # them in C:\LIB\FIRMWARE
-C_ONLY_DEPS  += $(BUILD)/modules/ATH9K.VMD $(BUILD)/modules/RTLWIFI.VMD $(BUILD)/modules/BCM43XX.VMD $(BUILD)/modules/HSWHDMI.VMD $(BUILD)/modules/NVHDMI.VMD $(BUILD)/modules/RADHDMI.VMD $(BUILD)/modules/BSWHDMI.VMD $(BUILD)/modules/SKLHDMI.VMD $(BUILD)/modules/SNBHDMI.VMD dos/lib/FIRMWARE.TXT
+C_ONLY_DEPS  += $(BUILD)/modules/ATH9K.VMD $(BUILD)/modules/RTLWIFI.VMD $(BUILD)/modules/BCM43XX.VMD $(BUILD)/modules/BRCMSMAC.VMD $(BUILD)/modules/HSWHDMI.VMD $(BUILD)/modules/NVHDMI.VMD $(BUILD)/modules/RADHDMI.VMD $(BUILD)/modules/BSWHDMI.VMD $(BUILD)/modules/SKLHDMI.VMD $(BUILD)/modules/SNBHDMI.VMD dos/lib/FIRMWARE.TXT
 C_ONLY_MAP   += $(BUILD)/modules/ATH9K.VMD=LIB/MODULES/WIFI/ATH9K.VMD dos/lib/FIRMWARE.TXT=LIB/FIRMWARE/README.TXT \
                 $(BUILD)/modules/RTLWIFI.VMD=LIB/MODULES/WIFI/RTLWIFI.VMD \
                 $(BUILD)/modules/BCM43XX.VMD=LIB/MODULES/WIFI/BCM43XX.VMD \
+                $(BUILD)/modules/BRCMSMAC.VMD=LIB/MODULES/WIFI/BRCMSMAC.VMD \
                 $(BUILD)/modules/HSWHDMI.VMD=LIB/MODULES/VIDEO/HSWHDMI.VMD \
                 $(BUILD)/modules/NVHDMI.VMD=LIB/MODULES/VIDEO/NVHDMI.VMD \
                 $(BUILD)/modules/RADHDMI.VMD=LIB/MODULES/VIDEO/RADHDMI.VMD \
@@ -1004,6 +1005,64 @@ $(BUILD)/modules/BCM43XX.VMD: $(addprefix $(BUILD)/modules/bcm43xx/,$(BCM_PARTS:
 	ld -m elf_i386 -r -o $@ $^ $(LIBGCC)
 	@if nm $@ | grep -q ' U '; then echo "$@: undefined symbols:"; nm $@ | grep ' U '; rm -f $@; exit 1; fi
 modules: $(BUILD)/modules/BCM43XX.VMD
+
+# BRCMSMAC.VMD: Broadcom's SoftMAC PCIe cards (BCM43225, 43224, 4313): Linux's
+# brcmsmac and bcma as they are (third_party/brcmsmac), on the part of the
+# Linux kernel they use (modules/brcmsmac/linux.c), as an iPXE 802.11 driver
+# around the same bridge as ATH9K.VMD. Wants brcm/bcm43xx-0.fw and
+# brcm/bcm43xx_hdr-0.fw in LIB\FIRMWARE (linux-firmware).
+SMAC        := third_party/brcmsmac
+SMAC_B      := $(BUILD)/modules/brcmsmac
+SMAC_SRCS   := $(addprefix $(SMAC)/,\
+                 $(addprefix brcmsmac/,aiutils.c ampdu.c antsel.c channel.c dma.c mac80211_if.c main.c phy_shim.c pmu.c rate.c stf.c ucode_loader.c \
+                   phy/phy_cmn.c phy/phy_lcn.c phy/phy_n.c phy/phy_qmath.c phy/phytbl_lcn.c phy/phytbl_n.c) \
+                 $(addprefix bcma/,core.c driver_chipcommon.c driver_chipcommon_pmu.c driver_pci.c host_pci.c scan.c sprom.c) \
+                 lib/cordic.c lib/utils.c) modules/brcmsmac/linux.c modules/brcmsmac/bcma_bus.c
+SMAC_OBJS   := $(addprefix $(SMAC_B)/,$(notdir $(SMAC_SRCS:.c=.o)))
+SMAC_CFLAGS := -m32 $(ARCH) -std=gnu11 -ffreestanding -fno-builtin -fno-pic -fno-pie -fno-stack-protector \
+               -fcf-protection=none -mgeneral-regs-only -fno-asynchronous-unwind-tables -fno-common \
+               -O2 -fno-strict-aliasing -fno-tree-loop-distribute-patterns -nostdinc -isystem $(shell $(CC) -m32 -print-file-name=include) \
+               -Imodules/brcmsmac -Imodules/brcmsmac/stub -I$(SMAC)/inc-linux -I$(SMAC)/include -I$(SMAC)/brcmsmac \
+               -I$(SMAC)/brcmsmac/phy -I$(SMAC)/bcma -D__KERNEL__ -DCONFIG_BCMA_HOST_PCI -DCONFIG_BCMA_DRIVER_PCI \
+               -DCONFIG_BCMA_BLOCKIO -Wall -Wno-unused -Wno-format -Wno-address-of-packed-member -Wno-array-bounds -Wno-pointer-sign
+define SMAC_RULE
+$(SMAC_B)/$(notdir $(1:.c=.o)): $(1) $(wildcard modules/brcmsmac/*.h) src/vmd.h | $(BUILD)
+	@mkdir -p $$(dir $$@)
+	$$(CC) $$(SMAC_CFLAGS) -c $$< -o $$@
+endef
+$(foreach s,$(SMAC_SRCS),$(eval $(call SMAC_RULE,$(s))))
+$(SMAC_B)/vmd_ipxe.o: modules/ath9k/vmd_ipxe.c src/vmd.h | $(BUILD)
+	@mkdir -p $(dir $@)
+	$(CC) $(IPXE_CFLAGS) -Wall -Wno-unused-parameter -DOBJECT=vmd_ipxe \
+	      -DVMD_NAME='"brcmsmac"' -DVMD_DESC='"Broadcom WiFi (brcmsmac: BCM43225, 43224, 4313)"' -c $< -o $@
+$(SMAC_B)/glue.o: modules/brcmsmac/brcmsmac.c modules/brcmsmac/smac.h src/vmd.h | $(BUILD)
+	@mkdir -p $(dir $@)
+	$(CC) $(filter-out -w,$(IPXE_CFLAGS)) -Wall -Wno-unused-parameter -Werror -DOBJECT=brcmsmac -c $< -o $@
+$(BUILD)/modules/BRCMSMAC.VMD: $(SMAC_B)/vmd_ipxe.o $(SMAC_B)/glue.o $(SMAC_OBJS) $(filter-out $(BUILD)/ipxe/drivers/%,$(IPXE_OBJS)) \
+              $(BUILD)/modules/vmdlib.o modules/vmd.ld
+	ld -m elf_i386 -r -T modules/vmd.ld -o $@ $(filter %.o,$^) $(LIBGCC)
+	@if nm $@ | grep -q ' U '; then echo "$@: undefined symbols:"; nm $@ | grep ' U '; rm -f $@; exit 1; fi
+modules: $(BUILD)/modules/BRCMSMAC.VMD
+
+# BRCMSIM.VMD: BRCMSMAC.VMD's code on a pretend BCM43225 (modules/brcmsim)
+# with WIFISIM's access points, for QEMU's PCnet: not on C:.
+SIM_B       := $(BUILD)/modules/brcmsim
+define SMACSIM_RULE
+$(SIM_B)/$(notdir $(1:.c=.o)): $(1) $(wildcard modules/brcmsmac/*.h) src/vmd.h | $(BUILD)
+	@mkdir -p $$(dir $$@)
+	$$(CC) $$(SMAC_CFLAGS) -DBRCMSMAC_SIM -c $$< -o $$@
+endef
+$(foreach s,$(SMAC_SRCS) modules/brcmsim/chip.c,$(eval $(call SMACSIM_RULE,$(s))))
+$(SIM_B)/glue.o: modules/brcmsmac/brcmsmac.c modules/brcmsmac/smac.h src/vmd.h | $(BUILD)
+	@mkdir -p $(dir $@)
+	$(CC) $(filter-out -w,$(IPXE_CFLAGS)) -DBRCMSMAC_SIM -Wall -Wno-unused-parameter -Werror -DOBJECT=brcmsmac -c $< -o $@
+$(SIM_B)/ap.o: modules/wifisim/wifisim.c | $(BUILD)
+	@mkdir -p $(dir $@)
+	$(CC) $(IPXE_CFLAGS) -DSIM_AP_ONLY -DOBJECT=wifisim -c $< -o $@
+$(BUILD)/modules/BRCMSIM.VMD: $(SMAC_B)/vmd_ipxe.o $(SIM_B)/glue.o $(SIM_B)/ap.o $(SIM_B)/chip.o $(patsubst $(SMAC_B)/%,$(SIM_B)/%,$(SMAC_OBJS)) \
+              $(filter-out $(BUILD)/ipxe/drivers/%,$(IPXE_OBJS)) $(BUILD)/modules/vmdlib.o modules/vmd.ld
+	ld -m elf_i386 -r -T modules/vmd.ld -o $@ $(filter %.o,$^) $(LIBGCC)
+	@if nm $@ | grep -q ' U '; then echo "$@: undefined symbols:"; nm $@ | grep ' U '; rm -f $@; exit 1; fi
 
 # HSWHDMI.VMD: Intel Haswell and Broadwell graphics' HDMI port lit after boot (the
 # panel's picture on it, and its sound): modules/hswhdmi, from Linux i915.

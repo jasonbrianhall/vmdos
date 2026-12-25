@@ -16,7 +16,10 @@
    everyone: they aren't from the station's access point, and must neither
    disconnect it nor reach DOS. Everything above the card (iPXE's net80211 and WPA, vmd_ipxe.c,
    the kernel's module and network code, VMPKT) is what ATH9K.VMD runs.
-   Built with `make build/modules/WIFISIM.VMD`; not on C:. */
+   Built with `make build/modules/WIFISIM.VMD`; not on C:.
+
+   With SIM_AP_ONLY it's only the access points, for a pretend chip to
+   receive (chip_air) and send to (ap_tx): BRCMSIM.VMD (modules/brcmsim). */
 
 FILE_LICENCE ( GPL2_OR_LATER );
 
@@ -381,6 +384,7 @@ static int sim_transmit ( struct net80211_device *dev, struct io_buffer *iob ) {
 	unsigned i;
 	static unsigned ndata;
 
+#ifndef SIM_AP_ONLY
 	/* a real card's buffers run out under load: refuse every third data
 	   frame as one would (the iob stays the caller's) */
 	if ( ( fc & IEEE80211_FC_TYPE ) == IEEE80211_TYPE_DATA && ( fc & IEEE80211_FC_PROTECTED ) &&
@@ -389,6 +393,7 @@ static int sim_transmit ( struct net80211_device *dev, struct io_buffer *iob ) {
 		free_iob ( iob );	/* (what ath9k_tx did: the caller frees it too) */
 #endif
 		return -ENOBUFS;
+#endif
 
 	switch ( fc & ( IEEE80211_FC_TYPE | IEEE80211_FC_SUBTYPE ) ) {
 	case IEEE80211_TYPE_MGMT | IEEE80211_STYPE_PROBE_REQ:
@@ -569,7 +574,9 @@ static int sim_transmit ( struct net80211_device *dev, struct io_buffer *iob ) {
 	}
 	if ( plain )
 		free_iob ( plain );
+#ifndef SIM_AP_ONLY
 	net80211_tx_complete ( dev, iob, 0, 0 );
+#endif
 	return 0;
 }
 
@@ -595,6 +602,11 @@ static void neighbour ( struct sim *s ) {
 	}
 }
 
+#ifdef SIM_AP_ONLY
+extern void chip_air ( const u8 *f, unsigned len, int dbm );
+extern int sim_channel ( void );
+#endif
+
 static void sim_poll ( struct net80211_device *dev ) {
 	struct sim *s = dev->priv;
 	struct io_buffer *iob, *tmp;
@@ -612,11 +624,17 @@ static void sim_poll ( struct net80211_device *dev ) {
 		list_del ( &iob->list );
 		{
 			struct bss *b = bss_of ( ( ( struct ieee80211_frame * ) iob->data )->addr2 );
+#ifdef SIM_AP_ONLY
+			chip_air ( iob->data, iob_len ( iob ), b ? b->signal : -40 );
+			free_iob ( iob );
+#else
 			net80211_rx ( dev, iob, b ? b->signal : -40, 540 );
+#endif
 		}
 	}
 }
 
+#ifndef SIM_AP_ONLY
 void vmd_driver_join_failed ( struct net80211_device *dev __unused, unsigned n, int no_answer ) {
 	LOG ( "join failed, time %u: %s\n", n, no_answer ? "no answer" : "otherwise" );
 }
@@ -760,3 +778,42 @@ struct pci_driver sim_pci_driver __pci_driver = {
 	.probe = sim_probe,
 	.remove = sim_remove,
 };
+
+#else /* SIM_AP_ONLY */
+
+static struct sim the_sim;
+static struct net80211_device sim_dev = { .priv = &the_sim };
+static int sim_up;
+
+static void sim_start ( void ) {
+	unsigned i;
+
+	if ( sim_up )
+		return;
+	sim_up = 1;
+	INIT_LIST_HEAD ( &the_sim.rxq );
+	for ( i = 0; i < NBSS; i++ )
+		if ( bsses[i].passphrase )
+			pbkdf2_sha1 ( bsses[i].passphrase, strlen ( bsses[i].passphrase ),
+				      bsses[i].ssid, strlen ( bsses[i].ssid ), 4096, bsses[i].pmk, 32 );
+}
+void ap_poll ( void ) {
+	sim_start();
+	the_sim.channel = sim_channel();
+	sim_poll ( &sim_dev );
+}
+int ap_tx ( const u8 *f, unsigned len, int channel ) {
+	struct io_buffer *iob = alloc_iob ( len );
+	struct bss *b;
+
+	sim_start();
+	if ( ! iob )
+		return 0;
+	memcpy ( iob_put ( iob, len ), f, len );
+	the_sim.channel = channel;
+	sim_transmit ( &sim_dev, iob );
+	free_iob ( iob );
+	b = bss_of ( f + 4 );
+	return b && b->channel == channel;
+}
+#endif

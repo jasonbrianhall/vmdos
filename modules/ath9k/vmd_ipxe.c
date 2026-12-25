@@ -871,8 +871,10 @@ static void note_failure ( struct net_device *netdev, int rc ) {
 	if ( rc == -ENOTCONN )
 		return;			/* (link down: the reason follows, if it's a failure) */
 	/* the furthest any try got since this join began: what went wrong */
-	if ( dev->state & NET80211_WORKING )
-		return;			/* (a refusal just came in: the try ends next, and is counted then) */
+	if ( ( dev->state & NET80211_WORKING ) && ! ( progress & NET80211_ASSOCIATED ) )
+		return;			/* (a refusal just came in: the try ends next, and is counted then.
+					   Sent away during the handshake, a wrong passphrase: net80211 goes
+					   straight on to the next try, so it's counted here) */
 	if ( ! ( ( progress | fail_stage ) & STAGE_JOINED ) ) {
 		int no_answer = ( progress & NET80211_PROBED ) &&
 				! ( progress & ( NET80211_AUTHENTICATED | NET80211_ASSOCIATED ) ) && ! vmd_refused;
