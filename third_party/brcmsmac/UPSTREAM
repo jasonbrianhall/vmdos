@@ -1,0 +1,21 @@
+Linux's brcmsmac driver and the bcma bus under it, for BRCMSMAC.VMD
+(modules/brcmsmac), from
+
+  https://github.com/torvalds/linux  569b416e51045662d8990c9619fd7cc340ce06ce  (Dec 24 2026)
+
+  brcmsmac/      drivers/net/wireless/broadcom/brcm80211/brcmsmac
+                 (without debug.c, led.c and brcms_trace_events.c)
+  include/       drivers/net/wireless/broadcom/brcm80211/include
+  lib/utils.c    drivers/net/wireless/broadcom/brcm80211/brcmutil/utils.c
+  lib/cordic.c   lib/math/cordic.c
+  bcma/          drivers/bcma: core.c, scan.c, sprom.c, driver_chipcommon.c,
+                 driver_chipcommon_pmu.c, driver_pci.c, host_pci.c
+  inc-linux/     include/linux: bcma/, ssb/, device-id/, cordic.h
+
+Unchanged apart from lines marked "vmdos:" (phy_n.c: two waits for the radio's
+calibration end after 0.5 s, not 10: nothing else runs meanwhile). Everything
+else they ask of Linux is in modules/brcmsmac: linux.h and mac80211.h for the
+headers, linux.c for the functions, bcma_bus.c for drivers/bcma/main.c.
+
+Licences: brcmsmac, brcmutil: ISC (each file); bcma: GPL-2.0 ("Licensed under
+the GNU/GPL"); ssb headers and cordic: GPL-2.0 (SPDX lines).
