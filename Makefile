@@ -251,14 +251,14 @@ $(BUILD)/extra.stamp: FORCE | $(BUILD)
 	@cmp -s $@.new $@ && rm $@.new || mv $@.new $@
 FORCE:
 
-$(BUILD)/VMSPEED.COM: dos/vmspeed.asm | $(BUILD)
-	nasm -f bin $< -o $@
+$(BUILD)/VMSPEED.COM: dos/vmspeed.asm dos/vmapi.inc | $(BUILD)
+	nasm -f bin -i dos/ $< -o $@
 
 $(BUILD)/VMCACHE.COM: dos/vmcache.asm dos/vmapi.inc | $(BUILD)
 	nasm -f bin -i dos/ $< -o $@
 
-$(BUILD)/VMVOLUME.COM: dos/vmvolume.asm | $(BUILD)
-	nasm -f bin $< -o $@
+$(BUILD)/VMVOLUME.COM: dos/vmvolume.asm dos/vmapi.inc | $(BUILD)
+	nasm -f bin -i dos/ $< -o $@
 
 $(BUILD)/DMESG.COM: dos/dmesg.asm dos/vmapi.inc | $(BUILD)
 	nasm -f bin -i dos/ $< -o $@
@@ -278,17 +278,17 @@ $(BUILD)/VMTEMP.COM: dos/vmtemp.asm dos/vmapi.inc | $(BUILD)
 $(BUILD)/VMJOY.COM: dos/vmjoy.asm dos/vmapi.inc | $(BUILD)
 	nasm -f bin -i dos/ $< -o $@
 
-$(BUILD)/VMSHOT.COM: dos/vmshot.asm | $(BUILD)
-	nasm -f bin $< -o $@
+$(BUILD)/VMSHOT.COM: dos/vmshot.asm dos/vmapi.inc | $(BUILD)
+	nasm -f bin -i dos/ $< -o $@
 
 $(BUILD)/VMRES.COM: dos/vmres.asm | $(BUILD)
 	nasm -f bin $< -o $@
 
-$(BUILD)/VMSB.COM: dos/vmsb.asm | $(BUILD)
-	nasm -f bin $< -o $@
+$(BUILD)/VMSB.COM: dos/vmsb.asm dos/vmapi.inc | $(BUILD)
+	nasm -f bin -i dos/ $< -o $@
 
-$(BUILD)/VMMIC.COM: dos/vmmic.asm | $(BUILD)
-	nasm -f bin $< -o $@
+$(BUILD)/VMMIC.COM: dos/vmmic.asm dos/vmapi.inc | $(BUILD)
+	nasm -f bin -i dos/ $< -o $@
 
 $(BUILD)/VMHV.COM: dos/vmhv.asm | $(BUILD)
 	nasm -f bin $< -o $@
@@ -325,8 +325,8 @@ $(BUILD)/VMNIC.COM: dos/vmnic.asm dos/vmapi.inc | $(BUILD)
 $(BUILD)/VMMOD.COM: dos/vmmod.asm dos/vmapi.inc | $(BUILD)
 	nasm -f bin -i dos/ $< -o $@
 
-$(BUILD)/VMIPX.COM: dos/vmipx.asm | $(BUILD)
-	nasm -f bin $< -o $@
+$(BUILD)/VMIPX.COM: dos/vmipx.asm dos/vmapi.inc | $(BUILD)
+	nasm -f bin -i dos/ $< -o $@
 
 $(BUILD)/VMFD.COM: dos/vmfd.asm dos/vmapi.inc | $(BUILD)
 	nasm -f bin -i dos/ $< -o $@

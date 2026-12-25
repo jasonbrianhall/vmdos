@@ -27,7 +27,7 @@ CHUNK   equ 8000h
 
         mov ax, 5650h
         xor bx, bx
-        int 2Fh
+        call vmapi
         cmp bx, 564Dh
         jne .novm
         mov ax, cx
@@ -52,7 +52,7 @@ CHUNK   equ 8000h
         push ds
         pop es
         mov di, buf
-        int 2Fh
+        call vmapi
         pop si
         pop dx
         jcxz .done
@@ -115,4 +115,5 @@ msg_werr db 'Write failed (disk full?).', 13, 10, '$'
 fname    dw 0
 handle   dw 0
 size     dd 0
+%include "vmapi.inc"
 buf:

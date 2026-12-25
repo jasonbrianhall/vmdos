@@ -42,7 +42,7 @@
 
 pick:   mov ax, 5642h
         mov bx, 5
-        int 2Fh
+        call vmapi
         cmp bx, 564Dh
         jne novm
         or ax, ax
@@ -55,7 +55,7 @@ list:   mov ax, 5642h
         push cs
         pop es
         mov di, names
-        int 2Fh
+        call vmapi
         cmp bx, 564Dh
         jne novm
         mov [inuse], al
@@ -143,6 +143,7 @@ msg_usage:  db 'usage: VMMIC         list the microphones', 13, 10
             db '       VMMIC n       use microphone n', 13, 10
             db '       VMMIC OFF     no microphone', 13, 10
             db '       VMMIC AUTO    USB, else a jack with something plugged in', 13, 10, '$'
+%include "vmapi.inc"
 inuse:  db 0
 count:  db 0
 choice: dw 0

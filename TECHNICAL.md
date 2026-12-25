@@ -547,10 +547,13 @@ quitting the game, `VMSHOT` saves it as VMSHOT.BMP in the current
 directory (`VMSHOT WAR2.BMP` names it).
 
 Slowdown for games that time themselves by the CPU (as MoSlo does):
-`VMSPEED 2` in DOS runs at 2% of full speed (`VMSPEED 0.5`, `VMSPEED 0.05`, `VMSPEED 100`,
+`VMSPEED 386` in DOS runs about as fast as a 386DX-33 (XT, AT, 286, 386SX, 386, 486, DX2, DX4, P90,
+P133, P200, PII, PIII; `VMSPEED /?` lists them with their percentages on this PC, `VMSPEED FULL` is full
+speed). vmdos times a small loop at boot and compares it with what those CPUs' cycle counts give, so
+it's a guide, not a promise. In percent, `VMSPEED 2` runs at 2% of full speed (`VMSPEED 0.5`, `VMSPEED 0.05`, `VMSPEED 100`,
 `VMSPEED` alone shows it), Ctrl+Shift+F11 / Ctrl+Shift+F12 step it slower /
 faster while a program runs (shown at the top right), and `speed=N` on the
-kernel command line sets it from boot (`KARGS="speed=2"` for the ISO).
+kernel command line sets it from boot (`KARGS="speed=2"` for the ISO; `speed=386` too).
 Down to 0.001%: below 0.01% the guest gets a 0.01% slice only every Nth
 1 ms tick (`VMSPEED 0.002`: one tick in 5), since a thinner slice would be
 all switching overhead. A tick whose own work (USB, video, disk) runs past
@@ -1445,6 +1448,10 @@ of conventional memory in the VM.
 vmdos's DPMI host isn't in the VM, so DJGPP programs (Quake, LESS, Vim, bash)
 use CWSDPMI there: it's in C:\VMDOS, on the PATH, and they load it by
 themselves (`third_party/cwsdpmi`). Outside VMHV they find vmdos's host first.
+
+vmdos's tools work in the VM as outside it (VMSPEED and Ctrl+Shift+F11/F12, VMSB, VMMIC,
+VMVOLUME, VMSHOT, VMTEMP ...): they call vmdos's BIOS directly (`dos/vmapi.inc`), as DOS's
+INT 2Fh chain ends before it gets there.
 
 With `shell=kernel` the VM runs the vmdos command shell instead of
 FreeDOS (`shell=kernel vmhv`, or `VMHV` typed in the shell): it starts

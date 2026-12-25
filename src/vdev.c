@@ -552,25 +552,113 @@ static const u32 speed_steps[] = { 1, 2, 5, 10, 20, 30, 50, 70, 100, 150, 200, 3
 #define SPEED_SLICE 10u                      /* below this, skip ticks instead of thinning the slice */
 static u32 speed_m = SPEED_FULL;             /* thousandths of a percent */
 
+/* ---- the speed as a PC of its time ----
+   How often a second each ran the loop in speed_measure (thousands), from
+   the makers' cycle counts: 8088 ~60 clocks, 286 21, 386 19, 486 7, Pentium
+   4, Pentium II and III about 2. The loop is run here at boot, so a percent
+   can be said as the PC it comes close to. Only a guide: a real program's
+   mix of code, its memory and its video card make it more or less. */
+static const struct { const char *id, *alias, *name; u32 k; } pcs[] = {
+    { "XT",    "8088",    "IBM PC/XT (4.77 MHz)", 80 },
+    { "AT",    "286-8",   "IBM AT (8 MHz 286)",   380 },
+    { "286",   "286-12",  "286 at 12 MHz",        570 },
+    { "386SX", "386SX-16","386SX-16",             840 },
+    { "386",   "386DX",   "386DX-33",             1740 },
+    { "486",   "486DX",   "486DX-33",             4710 },
+    { "DX2",   "486DX2",  "486DX2-66",            9430 },
+    { "DX4",   "486DX4",  "486DX4-100",           14300 },
+    { "P90",   "PENTIUM", "Pentium 90",           22500 },
+    { "P133",  "P5-133",  "Pentium 133",          33300 },
+    { "P200",  "MMX",     "Pentium 200",          50000 },
+    { "PII",   "P2",      "Pentium II 300",       150000 },
+    { "PIII",  "P3",      "Pentium III 1000",     500000 },
+};
+#define N_PCS (sizeof pcs / sizeof pcs[0])
+static u32 full_k;                           /* this PC at full speed; 0: not measured (no TSC) */
+
+static void speed_measure(void)              /* at boot, ~5 ms */
+{
+    static volatile u32 a = 1, b;
+    u32 khz = tsc_khz(), fl;
+    if (!khz) return;
+    __asm__ volatile("pushf; pop %0; cli" : "=r"(fl) :: "memory");
+    for (int s = 0; s < 5; s++) {            /* the best of five: an SMI, a clock still going up */
+        u64 t0 = tsc_read(), t;
+        u32 n = 0;
+        do {
+            u32 c = 1000, d = 0, v;
+            __asm__ volatile("1: movl %3,%2; addl %2,%1; movl %1,%4; decl %0; jnz 1b"
+                             : "+r"(c), "+r"(d), "=&r"(v) : "m"(a), "m"(b) : "memory", "cc");
+            n++;
+            t = tsc_read() - t0;
+        } while (t < khz);                   /* 1 ms */
+        u32 k = (u32)((u64)n * 1000 * khz / t);
+        if (k > full_k) full_k = k;
+    }
+    if (fl & EFL_IF) sti();
+}
+
+static u32 pc_speed(unsigned i)              /* thousandths of a percent of this PC */
+{
+    u64 m = ((u64)pcs[i].k * SPEED_FULL + full_k / 2) / full_k;
+    return m < 1 ? 1 : m > SPEED_FULL ? SPEED_FULL : (u32)m;
+}
+
+/* " 0.2% ..." is about which PC, into s ("" when it can't be said). */
+static void pc_like(u32 m, char *s, int max)
+{
+    s[0] = 0;
+    if (!full_k) return;
+    u32 k = (u32)((u64)full_k * m / SPEED_FULL);
+    if (k > pcs[N_PCS - 1].k / 2 * 3) { snprintf(s, max, "faster than a %s", pcs[N_PCS - 1].name); return; }
+    if (k < pcs[0].k / 2) { snprintf(s, max, "slower than an %s", pcs[0].name); return; }
+    unsigned i = 0;                          /* the nearest by ratio */
+    while (i + 1 < N_PCS && (u64)k * k > (u64)pcs[i].k * pcs[i + 1].k) i++;
+    snprintf(s, max, "about a%s %s", pcs[i].name[0] == 'I' ? "n" : "", pcs[i].name);
+}
+
+static int word_is(const char *w, int n, const char *name)
+{
+    for (int i = 0; i < n; i++) if ((w[i] >= 'a' && w[i] <= 'z' ? w[i] - 32 : w[i]) != name[i] || !name[i]) return 0;
+    return !name[n];
+}
+
+/* A speed in words or numbers: 386, DX2, FULL, or a percent (2, 0.05, 5%).
+   Thousandths of a percent; 0: not one. */
+static u32 speed_parse(const char *w, int n)
+{
+    if (word_is(w, n, "FULL") || word_is(w, n, "MAX")) return SPEED_FULL;
+    if (full_k)
+        for (unsigned i = 0; i < N_PCS; i++) if (word_is(w, n, pcs[i].id) || word_is(w, n, pcs[i].alias)) return pc_speed(i);
+    u32 v = 0, frac = 0, scale = 100;
+    int i = 0;
+    for (; i < n && w[i] >= '0' && w[i] <= '9'; i++) if (v < 1000) v = v * 10 + (u32)(w[i] - '0');
+    if (i < n && w[i] == '.') for (i++; i < n && w[i] >= '0' && w[i] <= '9'; i++, scale /= 10) frac += (u32)(w[i] - '0') * scale;
+    if (i < n && w[i] == '%') i++;
+    if (i < n || v > 100) return 0;
+    v = v * 1000 + frac;
+    return v > SPEED_FULL ? SPEED_FULL : v;
+}
+
+static int percent_str(u32 m, char *s, int max)     /* 5, 0.2, 0.039: no zeros at the end */
+{
+    int n = snprintf(s, max, "%u.%u%u%u", m / 1000, m / 100 % 10, m / 10 % 10, m % 10);
+    while (s[n - 1] == '0') s[--n] = 0;
+    if (s[n - 1] == '.') s[--n] = 0;
+    return n;
+}
+
 static void speed_set(u32 m, const char *why)
 {
     if (m < 1) m = 1;
     if (m > SPEED_FULL) m = SPEED_FULL;
     speed_m = m;
-    u32 ip = m / 1000, fr = m % 1000;
-    kprintf("speed: %u.%u%u%u%% of full (%s)\n", ip, fr / 100, fr / 10 % 10, fr % 10, why);
-    char msg[32] = "Speed ";
-    int n = 6;
-    if (ip >= 100) msg[n++] = '0' + ip / 100;
-    if (ip >= 10) msg[n++] = '0' + ip / 10 % 10;
-    msg[n++] = '0' + ip % 10;
-    if (fr) {
-        char d[3] = { '0' + fr / 100, '0' + fr / 10 % 10, '0' + fr % 10 };
-        int nd = d[2] != '0' ? 3 : d[1] != '0' ? 2 : 1;
-        msg[n++] = '.';
-        for (int i = 0; i < nd; i++) msg[n++] = d[i];
-    }
-    msg[n++] = '%'; msg[n] = 0;
+    char pct[12], like[48], msg[80];
+    percent_str(m, pct, sizeof pct);
+    pc_like(m, like, sizeof like);
+    if (m >= SPEED_FULL) { snprintf(msg, sizeof msg, "Full speed"); like[0] = 0; }
+    else snprintf(msg, sizeof msg, "Speed %s%%%s%s", pct, like[0] ? ": " : "", like);
+    kprintf("speed: %s%% of full%s%s (%s)\n", pct, like[0] ? ", " : "", like, why);
     video_osd(msg);
 }
 
@@ -585,15 +673,50 @@ u32 speed_api(u32 v, int unit)
     return r ? r : 1;
 }
 
+/* VMSPEED.COM (INT 2Fh AX=5653h, CX = 'PC'): its command line, cmd, done;
+   what to print into out. 1: not understood (out says what is). */
+int speed_text(const char *cmd, char *out, int max)
+{
+    char pct[12], like[48];
+    int n = 0;
+    while (*cmd == ' ' || *cmd == 9) cmd++;
+    while (cmd[n] > ' ') n++;
+    if (n) {
+        u32 m = speed_parse(cmd, n);
+        if (!m) {
+            int o = snprintf(out, max, "VMSPEED [speed]   how fast DOS runs, for games that run too fast:\r\n"
+                                       "  FULL   this PC as it is\r\n  5      percent of that (down to 0.001)\r\n");
+            if (!full_k) return 1;
+            o += snprintf(out + o, max - o, "or about as fast as one of these (on this PC, percent):\r\n");
+            for (unsigned i = N_PCS; i-- && o < max - 1; ) {
+                percent_str(pc_speed(i), pct, sizeof pct);
+                o += snprintf(out + o, max - o, "  %s%s%s", pcs[i].id, &"       "[strlen(pcs[i].id)], pcs[i].name);
+                for (int k = (int)strlen(pcs[i].name); k < 24 && o < max - 1; k++) out[o++] = ' ';
+                o += snprintf(out + o, max - o, "%s%%\r\n", pct);
+            }
+            return 1;
+        }
+        speed_set(m, "VMSPEED");
+    }
+    percent_str(speed_m, pct, sizeof pct);
+    pc_like(speed_m, like, sizeof like);
+    if (speed_m >= SPEED_FULL) snprintf(out, max, "DOS runs at full speed. Too fast? VMSPEED 386, for one (VMSPEED /? lists more).\r\n");
+    else snprintf(out, max, "DOS runs at %s%% of this PC's speed%s%s.\r\n"
+                            "Ctrl+Shift+F11 slower, +F12 faster; VMSPEED FULL: full speed again.\r\n",
+                  pct, like[0] ? ", " : "", like);
+    return 0;
+}
+
 void speed_init(void)
 {
+    speed_measure();
     char *p = strstr(cmdline, "speed=");
     if (!p) return;
-    u32 v = 0, frac = 0, scale = 100;
-    for (p += 6; *p >= '0' && *p <= '9'; p++) v = v * 10 + (*p - '0');
-    if (*p == '.')
-        for (p++; *p >= '0' && *p <= '9' && scale; p++, scale /= 10) frac += (*p - '0') * scale;
-    speed_set(v * 1000 + frac, "command line");
+    int n = 0;
+    for (p += 6; p[n] > ' '; ) n++;
+    u32 m = speed_parse(p, n);
+    if (m) speed_set(m, "command line");
+    else kprintf("speed: speed= isn't a percent or a PC vmdos knows (VMSPEED /? lists them)\n");
 }
 
 static void speed_step(int dir)

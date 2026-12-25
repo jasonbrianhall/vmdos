@@ -1237,6 +1237,10 @@ int hv_start(int key)
             wait_for_guest_irq();
         }
         thermal_rest();                                           /* the CPU is too hot (thermal.c) */
+        {   /* VMSPEED, Ctrl+Shift+F11: as at the end of a tick in V86 mode (v86.c), once a tick */
+            static u32 slowed;
+            if (ticks != slowed) { speed_throttle(); slowed = ticks; }
+        }
         inject();
         V8(C_TLB) = hv_tlb_dirty ? 1 : 0;
         hv_tlb_dirty = 0;

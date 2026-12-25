@@ -1,5 +1,5 @@
-; SPEED.COM: loop iterations during one BIOS clock tick (55 ms), in hex
-; (thousands). For checking speed= and Ctrl+Alt+F11/F12.
+; SPEED.COM: loop iterations during one BIOS clock tick (55 ms), in
+; thousands. For checking speed= and Ctrl+Alt+F11/F12.
         org 100h
         push 40h
         pop es
@@ -17,19 +17,19 @@
 .same:  cmp ax, [es:6Ch]
         je .loop
         mov ax, si
-        mov cx, 4
-.h:     rol ax, 4
-        push ax
-        and al, 15
-        add al, '0'
-        cmp al, '9'
-        jbe .d
-        add al, 7
-.d:     mov dl, al
+        xor cx, cx                      ; in decimal
+        mov bx, 10
+.h:     xor dx, dx
+        div bx
+        push dx
+        inc cx
+        or ax, ax
+        jnz .h
+.d:     pop dx
+        add dl, '0'
         mov ah, 2
         int 21h
-        pop ax
-        loop .h
+        loop .d
         mov dx, msg
         mov ah, 9
         int 21h

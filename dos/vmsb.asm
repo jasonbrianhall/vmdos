@@ -45,7 +45,7 @@
         jmp model
 
 model:  mov ax, 5642h
-        int 2Fh
+        call vmapi
         cmp bx, 564Dh
         jne novm
         push ax
@@ -61,7 +61,7 @@ model:  mov ax, 5642h
 
 bare:   mov ax, 5642h
         xor bx, bx
-        int 2Fh
+        call vmapi
         cmp bx, 564Dh
         jne novm
         push ax
@@ -178,7 +178,7 @@ ofail:  mov ah, 9
 ; CX = 0 done, else it wouldn't start.
 switch: mov ax, 5642h
         mov bx, 8
-        int 2Fh
+        call vmapi
         cmp bx, 564Dh
         stc
         jne .ret
@@ -209,7 +209,7 @@ oget:   mov ax, 5642h                   ; AX = playing, CX = state, DX = count
         pop es
         mov di, names
         mov dx, 0FFFFh                  ; (stays: an older vmdos)
-        int 2Fh
+        call vmapi
         ret
 
 ; ---- the menu. CF set: not shown (redirected, no outputs, no room).
@@ -588,7 +588,7 @@ boost:  lodsb                           ; skip to the number
         jmp .d
 .go:    mov ax, 5642h
         mov bx, 3
-        int 2Fh
+        call vmapi
         cmp bx, 564Dh
         jne novm
         cmp ax, 0FFFFh
@@ -612,7 +612,7 @@ boost:  lodsb                           ; skip to the number
 
 mic:    mov ax, 5642h                   ; reset the counters, and which input
         mov bx, 1
-        int 2Fh
+        call vmapi
         cmp bx, 564Dh
         jne novm
         or ax, ax
@@ -650,7 +650,7 @@ mic:    mov ax, 5642h                   ; reset the counters, and which input
         jb .w
         mov ax, 5642h
         mov bx, 1
-        int 2Fh
+        call vmapi
         add [clips], dx
         mov [resync], si
         mov ax, cx                      ; peak -> percent
@@ -773,6 +773,8 @@ msg_pct db '% $'
 msg_clip db 13, 10, 'clipped samples: $'
 msg_rs  db '   resyncs: $'
 crlf    db 13, 10, '$'
+
+%include "vmapi.inc"
 
         section .bss
 names   resb MAXOUT * 64

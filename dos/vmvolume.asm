@@ -64,7 +64,7 @@
 .mute:  mov dx, 1
 .call:  mov ax, 5642h
         mov bx, 6
-        int 2Fh
+        call vmapi
         cmp bx, 564Dh
         jne novm
         push cx
@@ -151,3 +151,4 @@ muted    db ', muted (VMVOLUME ON or Ctrl+Shift+F5: sound again)', 13, 10, '$'
 s_novm   db 'VMVOLUME: not running under vmdos', 13, 10, '$'
 s_usage  db 'VMVOLUME [percent | MUTE | ON]   e.g. VMVOLUME 40 in AUTOEXEC.BAT', 13, 10
          db '  (or volume=40 on vmdos', 27h, 's command line)', 13, 10, '$'
+%include "vmapi.inc"

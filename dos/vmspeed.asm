@@ -1,111 +1,40 @@
-; VMSPEED.COM: set or show how fast vmdos runs DOS, in percent of full speed.
-;   VMSPEED 2      run at 2%      VMSPEED 0.5   half a percent
-;   VMSPEED 0.05   five hundredths of a percent
-;   VMSPEED 0.002  two thousandths (the finest step: 0.001; below 0.01 the
-;                  machine gets a 0.01% slice every few timer ticks)
-;   VMSPEED 100    full speed     VMSPEED       show the current setting
-; (INT 2Fh AX=5653h, CX = 'TP', EBX = thousandths of a percent or 0; returns
-;  EAX = thousandths of a percent, BX = 'VM'. CX = 'HP': BX/AX hundredths.
-;  Neither: permille.)
+; VMSPEED.COM: how fast vmdos runs DOS, for games that run too fast.
+;   VMSPEED        show it            VMSPEED /?     the PCs it knows
+;   VMSPEED 386    like a 386DX-33    VMSPEED DX2    like a 486DX2-66 ...
+;   VMSPEED 5      5% of this PC's full speed (0.05, down to 0.001)
+;   VMSPEED FULL   full speed (or 100)
+; ERRORLEVEL 1: not understood, or not vmdos.
 ; Ctrl+Shift+F11 / Ctrl+Shift+F12 change it while a program runs.
+; (INT 2Fh AX=5653h, CX = 'PC', BX = 0, ES:DI = 1 KB with the command line,
+;  ended by CR: vmdos (src/vdev.c speed_text) does the work and gives the text
+;  to print, CX = its length. For programs: CX = 'TP', EBX = thousandths of a
+;  percent or 0 to ask; EAX = the speed. CX = 'HP': BX/AX hundredths. Neither:
+;  permille. BX = 'VM' back.)
         cpu 386
         org 100h
+        cld
         mov si, 81h
-        xor ebx, ebx                    ; whole percent
-        xor di, di                      ; digits seen
-.skip:  lodsb
-        cmp al, ' '
-        je .skip
-        cmp al, 9
-        je .skip
-.int:   cmp al, '0'
-        jb .frac
-        cmp al, '9'
-        ja .frac
-        sub al, '0'
-        movzx eax, al
-        imul ebx, ebx, 10
-        add ebx, eax
-        cmp ebx, 100
-        jbe .intok
-        mov ebx, 100                    ; more than 100%: full speed
-.intok: inc di
-        lodsb
-        jmp .int
-.frac:  imul ebx, ebx, 1000             ; percent -> thousandths
-        cmp al, '.'
-        jne .call
-        mov cx, 100                     ; tenths are 100 thousandths
-.fdig:  lodsb
-        cmp al, '0'
-        jb .call
-        cmp al, '9'
-        ja .call
-        sub al, '0'
-        movzx eax, al
-        movzx edx, cx
-        imul eax, edx
-        add ebx, eax
-        inc di
-        mov ax, cx
-        mov cl, 10
-        div cl
-        movzx cx, al
-        or cx, cx
-        jnz .fdig
-.call:  or di, di
-        jnz .set
-        xor ebx, ebx                    ; no number: just ask
-.set:   cmp ebx, 100000
-        jbe .ok
-        mov ebx, 100000
-.ok:    mov ax, 5653h
-        mov cx, 5450h                   ; 'TP': thousandths of a percent
-        int 2Fh
+        mov di, buf
+.copy:  lodsb
+        stosb
+        cmp al, 13
+        jne .copy
+        mov di, buf
+        xor bx, bx
+        mov ax, 5653h
+        mov cx, 5043h                   ; 'PC'
+        call vmapi
         cmp bx, 564Dh
         jne .novm
-        push eax
-        mov dx, msg
-        mov ah, 9
+        cmp cx, 1024                    ; an older vmdos leaves CX alone
+        ja .novm
+        push ax
+        mov ah, 40h                     ; write CX bytes to standard output
+        mov bx, 1
+        mov dx, buf
         int 21h
-        pop eax
-        xor edx, edx
-        mov ecx, 1000
-        div ecx                         ; EAX = percent, EDX = thousandths
-        push dx
-        call pnum
-        pop ax                          ; AX = thousandths, 0-999
-        or ax, ax
-        jz .pct
-        mov bl, 100
-        div bl                          ; AL = tenths, AH = the rest
-        mov [dig], al
-        mov al, ah
-        xor ah, ah
-        mov bl, 10
-        div bl                          ; AL = hundredths, AH = thousandths
-        mov [dig + 1], ax
-        mov cx, 3                       ; digits to show, trailing zeros dropped
-        cmp byte [dig + 2], 0
-        jne .dot
-        dec cx
-        cmp byte [dig + 1], 0
-        jne .dot
-        dec cx
-.dot:   mov dl, '.'
-        mov ah, 2
-        int 21h
-        mov si, dig
-.fout:  lodsb
-        mov dl, al
-        add dl, '0'
-        mov ah, 2
-        int 21h
-        loop .fout
-.pct:   mov dx, pct
-        mov ah, 9
-        int 21h
-        mov ax, 4C00h
+        pop ax
+        mov ah, 4Ch
         int 21h
 .novm:  mov dx, novm
         mov ah, 9
@@ -113,22 +42,6 @@
         mov ax, 4C01h
         int 21h
 
-pnum:   xor cx, cx                      ; print AX in decimal
-.d:     xor dx, dx
-        mov bx, 10
-        div bx
-        push dx
-        inc cx
-        or ax, ax
-        jnz .d
-.o:     pop dx
-        add dl, '0'
-        mov ah, 2
-        int 21h
-        loop .o
-        ret
-
-dig     db 0, 0, 0
-msg     db 'vmdos speed: $'
-pct     db '% of full (Ctrl+Shift+F11 slower, +F12 faster)', 13, 10, '$'
-novm    db 'VMSPEED: not running under vmdos', 13, 10, '$'
+novm    db 'VMSPEED: not running under vmdos (or an older one)', 13, 10, '$'
+%include "vmapi.inc"
+buf:

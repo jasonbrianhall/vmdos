@@ -67,7 +67,8 @@ DOS COMMANDS (in C:\VMDOS, on the PATH)
   VMRES [COLSxROWS]     Show or set the text screen size, for SSH and the rest
                           (VMRES 80x50, VMRES 132x43, VMRES 25 goes back;
                           VMRES 1024x768 fills that resolution: 128x48)
-  VMSPEED [percent]     Show or set the speed (VMSPEED 2, VMSPEED 0.05, VMSPEED 100)
+  VMSPEED [speed]       Show or set the speed: VMSPEED 386, VMSPEED 486, VMSPEED P90,
+                        percent (VMSPEED 5), VMSPEED FULL; VMSPEED /? lists them
   VMCACHE [/Z]          Show C:'s disk caches: size, use, hits (/Z: hits back to 0)
   VMVOLUME [percent]    Show or set the volume (VMVOLUME 40; VMVOLUME MUTE,
                           VMVOLUME ON). In AUTOEXEC.BAT it's set every boot

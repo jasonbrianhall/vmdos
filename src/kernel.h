@@ -182,6 +182,8 @@ u32 acpi_rsdp(void);                          /* smp.c: the RSDP's physical addr
 void *map_acpi(u64 phys, u32 len);            /* cpu.c: memory the firmware's ACPI code names, page-aligned; 0: can't */
 volatile u32 *acpi_glock(void);               /* acpi.c: the FACS's Global Lock, or 0 */
 void acpi_gbl_rls(void);                      /* acpi.c: tell the firmware it's free */
+void sound_api(struct regs *r);               /* v86.c: INT 2Fh AX=5642h, VMSB, VMMIC, VMVOLUME */
+void speed_call(struct regs *r);              /* v86.c: INT 2Fh AX=5653h, VMSPEED.COM */
 void battery_api(struct regs *r);             /* battery.c: INT 2Fh AX=5655h, VMPOWER.COM */
 void acpi_init(void);                         /* acpi.c: the power button, S5 */
 void acpi_tick(void);                         /* acpi.c: the power button pressed? */
@@ -305,6 +307,7 @@ int fd_int13(struct regs *r);                 /* floppy.c: INT 13h, DL < 80h */
 int fd_ram(int d, u8 *image, u32 size);       /* a floppy-sized RAM disk in drive d: 0, or 3 not a floppy */
 int fd_is_dos(int d);
 void fd_api(struct regs *r);                  /* INT 2Fh AX=5646h (VMFD.COM) */
+int speed_text(const char *cmd, char *out, int max);   /* VMSPEED.COM: its command line, what it prints */
 void speed_throttle(void);                    /* after each timer tick */
 u32 speed_api(u32 v, int unit);               /* INT 2Fh AX=5653h (unit 0 permille, 1 'HP' hundredths, 2 'TP' thousandths of a percent) */
 void video_osd(const char *msg);              /* a note at the top right for 2 s */

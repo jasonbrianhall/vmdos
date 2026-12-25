@@ -321,6 +321,68 @@ static int exepack_hlt(struct regs *r, u16 ip0)
     return 1;
 }
 
+/* INT 2Fh AX=5642h: VMSB, VMMIC and VMVOLUME. (These two from bios.c too:
+   straight to the BIOS's stub, dos/vmapi.inc, the only way there is in VMHV.) */
+void sound_api(struct regs *r)
+{
+    extern int sound_sb_api(int bx);
+    extern int audio_capture_stats(u32 *peak, u32 *clips, u32 *resyncs);
+    extern int audio_capture_boost(int db);
+    if (BX(r) == 1) {               /* mic: AX = source, CX = peak, DX = clipped, SI = resyncs */
+        u32 pk, cl, rs;
+        AX(r) = (u16)audio_capture_stats(&pk, &cl, &rs);
+        CX(r) = (u16)pk; DX(r) = (u16)(cl > 0xFFFF ? 0xFFFF : cl); SI(r) = (u16)rs;
+    } else if (BX(r) == 3) {        /* mic boost CX dB: AX = what it got (FFFF: none) */
+        AX(r) = (u16)audio_capture_boost((short)CX(r));
+    } else if (BX(r) == 4) {        /* VMMIC: up to 9 names of 64 bytes at ES:DI (number 1 first); */
+        extern int audio_mic_list(char names[9][64], int *n, int *choice);   /* AX = in use, CX = choice */
+        char names[9][64];                                                    /* (FFFF auto), DX = count */
+        int n, choice;
+        AX(r) = (u16)audio_mic_list(names, &n, &choice);
+        CX(r) = (u16)choice;
+        DX(r) = (u16)n;
+        memcpy(gptr(LIN(r->v86_es, DI(r))), names, (u32)n * 64);
+    } else if (BX(r) == 5) {        /* VMMIC: use mic CX (0 none, n as listed, FFFF auto); AX = 1 ok */
+        extern int audio_mic_choose(int c);
+        AX(r) = (u16)audio_mic_choose((short)CX(r));
+    } else if (BX(r) == 6) {        /* VMVOLUME: CX volume 0-100 (FFFF: keep), DX 1 mute, 0 not */
+        extern int audio_vol(void);                                   /* (FFFF: keep); AX = volume, */
+        extern int audio_is_muted(void);                              /* CX = muted */
+        extern void audio_vol_set(int v);
+        extern void audio_mute_set(int m);
+        if (CX(r) != 0xFFFF) audio_vol_set(CX(r) > 100 ? 100 : CX(r));
+        if (DX(r) != 0xFFFF) audio_mute_set(DX(r) != 0);
+        AX(r) = (u16)audio_vol();
+        CX(r) = (u16)audio_is_muted();
+    } else if (BX(r) == 7) {        /* VMSB OUT: up to CX output names of 64 bytes at ES:DI; AX = playing */
+        extern int sound_out_list(char (*names)[64], int max, int *cur, int *state);   /* (from 1; 0 none), */
+        int cur, state, max = CX(r) > 24 ? 24 : CX(r);                /* CX = how BX=8 went (0 done, */
+        char names[24][64];                                           /* 1 wait, 2 failed), DX = count */
+        int n = sound_out_list(names, max, &cur, &state);
+        memcpy(gptr(LIN(r->v86_es, DI(r))), names, (u32)n * 64);
+        AX(r) = (u16)(cur + 1); CX(r) = (u16)state; DX(r) = (u16)n;
+    } else if (BX(r) == 8) {        /* VMSB OUT: play through output CX (from 1, or 100h + kind: */
+        extern int sound_out_pick(int sel);                           /* audio_out_find); AX = 1 asked, */
+        AX(r) = (u16)sound_out_pick(CX(r) < 0x100 ? CX(r) - 1 : CX(r));   /* 0 no such output */
+    } else AX(r) = (u16)sound_sb_api(BX(r));
+    BX(r) = 0x564D;
+}
+
+/* INT 2Fh AX=5653h: VMSPEED. */
+void speed_call(struct regs *r)
+{
+    if (CX(r) == 0x5043) {                                           /* CX = 'PC': ES:DI = 1 KB, the command line in it (ends in a byte */
+        char cmd[64], *p = (char *)gptr(LIN(r->v86_es, DI(r)));      /* below ' ' but Tab); the text to print back, CX = its length, AX = 1 not understood */
+        int n = 0;
+        while (n < 63 && ((u8)p[n] >= ' ' || p[n] == 9)) { cmd[n] = p[n]; n++; }
+        cmd[n] = 0;
+        AX(r) = (u16)speed_text(cmd, p, 1024);
+        CX(r) = (u16)strlen(p);
+    } else if (CX(r) == 0x5450) r->eax = speed_api(r->ebx, 2);              /* CX = 'TP': EBX/EAX thousandths of a percent */
+    else AX(r) = (u16)speed_api(BX(r), CX(r) == 0x4850);             /* CX = 'HP': hundredths of a percent */
+    BX(r) = 0x564D;
+}
+
 static void do_int(struct regs *r, int n, u16 ip0)
 {
     u32 tgt = (u32)rd16(n * 4 + 2) << 4 | 0;
@@ -361,50 +423,7 @@ static void do_int(struct regs *r, int n, u16 ip0)
     if (n == 0x2F && AX(r) == 0x5646) { fd_api(r); return; }            /* VMFD.COM */
     if (n == 0x2F && AX(r) == 0x5647) { hd_api(r); return; }            /* VMHD.SYS / VMHD.COM */
     if (n == 0x2F && AX(r) == 0x564A) { joy_api(r); return; }           /* VMJOY.COM */
-    if (n == 0x2F && AX(r) == 0x5642) {                                 /* VMSB */
-        extern int sound_sb_api(int bx);
-        extern int audio_capture_stats(u32 *peak, u32 *clips, u32 *resyncs);
-        extern int audio_capture_boost(int db);
-        if (BX(r) == 1) {               /* mic: AX = source, CX = peak, DX = clipped, SI = resyncs */
-            u32 pk, cl, rs;
-            AX(r) = (u16)audio_capture_stats(&pk, &cl, &rs);
-            CX(r) = (u16)pk; DX(r) = (u16)(cl > 0xFFFF ? 0xFFFF : cl); SI(r) = (u16)rs;
-        } else if (BX(r) == 3) {        /* mic boost CX dB: AX = what it got (FFFF: none) */
-            AX(r) = (u16)audio_capture_boost((short)CX(r));
-        } else if (BX(r) == 4) {        /* VMMIC: up to 9 names of 64 bytes at ES:DI (number 1 first); */
-            extern int audio_mic_list(char names[9][64], int *n, int *choice);   /* AX = in use, CX = choice */
-            char names[9][64];                                                    /* (FFFF auto), DX = count */
-            int n, choice;
-            AX(r) = (u16)audio_mic_list(names, &n, &choice);
-            CX(r) = (u16)choice;
-            DX(r) = (u16)n;
-            memcpy(gptr(LIN(r->v86_es, DI(r))), names, (u32)n * 64);
-        } else if (BX(r) == 5) {        /* VMMIC: use mic CX (0 none, n as listed, FFFF auto); AX = 1 ok */
-            extern int audio_mic_choose(int c);
-            AX(r) = (u16)audio_mic_choose((short)CX(r));
-        } else if (BX(r) == 6) {        /* VMVOLUME: CX volume 0-100 (FFFF: keep), DX 1 mute, 0 not */
-            extern int audio_vol(void);                                   /* (FFFF: keep); AX = volume, */
-            extern int audio_is_muted(void);                              /* CX = muted */
-            extern void audio_vol_set(int v);
-            extern void audio_mute_set(int m);
-            if (CX(r) != 0xFFFF) audio_vol_set(CX(r) > 100 ? 100 : CX(r));
-            if (DX(r) != 0xFFFF) audio_mute_set(DX(r) != 0);
-            AX(r) = (u16)audio_vol();
-            CX(r) = (u16)audio_is_muted();
-        } else if (BX(r) == 7) {        /* VMSB OUT: up to CX output names of 64 bytes at ES:DI; AX = playing */
-            extern int sound_out_list(char (*names)[64], int max, int *cur, int *state);   /* (from 1; 0 none), */
-            int cur, state, max = CX(r) > 24 ? 24 : CX(r);                /* CX = how BX=8 went (0 done, */
-            char names[24][64];                                           /* 1 wait, 2 failed), DX = count */
-            int n = sound_out_list(names, max, &cur, &state);
-            memcpy(gptr(LIN(r->v86_es, DI(r))), names, (u32)n * 64);
-            AX(r) = (u16)(cur + 1); CX(r) = (u16)state; DX(r) = (u16)n;
-        } else if (BX(r) == 8) {        /* VMSB OUT: play through output CX (from 1, or 100h + kind: */
-            extern int sound_out_pick(int sel);                           /* audio_out_find); AX = 1 asked, */
-            AX(r) = (u16)sound_out_pick(CX(r) < 0x100 ? CX(r) - 1 : CX(r));   /* 0 no such output */
-        } else AX(r) = (u16)sound_sb_api(BX(r));
-        BX(r) = 0x564D;
-        return;
-    }
+    if (n == 0x2F && AX(r) == 0x5642) { sound_api(r); return; }       /* VMSB, VMMIC, VMVOLUME */
     if (n == 0x2F && AX(r) == 0x5650) { video_shot_api(r); return; }   /* VMSHOT */
     if (n == 0x2F && AX(r) == 0x5648) {                                 /* VMHV: only returns on failure */
         AX(r) = (u16)hv_start(BL(r));
@@ -417,12 +436,7 @@ static void do_int(struct regs *r, int n, u16 ip0)
     if (n == 0x2F && AX(r) == 0x5649) { info_api(r); return; }        /* LSPCI / LSUSB */
     if (n == 0x2F && AX(r) == 0x5655) { battery_api(r); return; }     /* VMPOWER */
     if (n == 0x2F && AX(r) == 0x5654) { thermal_api(r); return; }     /* VMTEMP */
-    if (n == 0x2F && AX(r) == 0x5653) {                                 /* VMSPEED */
-        if (CX(r) == 0x5450) r->eax = speed_api(r->ebx, 2);              /* CX = 'TP': EBX/EAX thousandths of a percent */
-        else AX(r) = (u16)speed_api(BX(r), CX(r) == 0x4850);             /* CX = 'HP': hundredths of a percent */
-        BX(r) = 0x564D;
-        return;
-    }
+    if (n == 0x2F && AX(r) == 0x5653) { speed_call(r); return; }      /* VMSPEED */
     /* The mouse driver too, unless a DOS mouse driver has taken INT 33h
        (DOS leaves unused vectors on a bare IRET). */
     if (n == 0x33 && (tgt == bios_stub_entry(0x33) || rd8(tgt) == 0xCF)) {

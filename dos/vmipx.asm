@@ -486,12 +486,14 @@ get_node:
         push cs
         pop es
         mov di, node
-        int 2Fh
+        call vmapi
         pop es
         pop di
         pop bx
         pop ax
         ret
+
+%include "vmapi.inc"
 
 ; ---- the packet driver's receiver ----
 receiver:
