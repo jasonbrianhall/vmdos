@@ -303,8 +303,8 @@ void feed(const uint8_t* b, int n)
 }
 
 // ---------------- the SPICE agent: the clipboard ----------------
-enum { VD_MSG_CLIPBOARD = 4, VD_MSG_ANNOUNCE = 6, VD_MSG_GRAB = 7, VD_MSG_REQUEST = 8, VD_MSG_RELEASE = 9 };
-enum { CAP_CLIPBOARD_BY_DEMAND = 5, CAP_CLIPBOARD_SELECTION = 6, CAP_LINEEND_LF = 8 };
+enum { VD_MSG_MONITORS = 2, VD_MSG_CLIPBOARD = 4, VD_MSG_ANNOUNCE = 6, VD_MSG_GRAB = 7, VD_MSG_REQUEST = 8, VD_MSG_RELEASE = 9 };
+enum { CAP_MONITORS_CONFIG = 1, CAP_CLIPBOARD_BY_DEMAND = 5, CAP_CLIPBOARD_SELECTION = 6, CAP_LINEEND_LF = 8 };
 const uint32_t VD_UTF8 = 1;
 const int VD_CHUNK = 2048;                      // the most data in one chunk
 const uint32_t VD_HDR = 20;                     // protocol, type, opaque (8), size
@@ -354,6 +354,9 @@ void vd_clip_msg(uint32_t type, const uint8_t* data, uint32_t n)
 void vd_announce(bool request)
 {
     uint32_t a[2] = { request ? 1u : 0u, 1u << CAP_CLIPBOARD_BY_DEMAND | 1u << CAP_LINEEND_LF };
+    // The client sends its window's size only to an agent that says it takes
+    // it (QEMU then gives it to the virtio-gpu, not to us).
+    if (gpu_virtio_on()) a[1] |= 1u << CAP_MONITORS_CONFIG;
     vd_msg(VD_MSG_ANNOUNCE, nullptr, 0, (const uint8_t*)a, sizeof a);
 }
 
@@ -380,6 +383,10 @@ void vd_message(uint32_t type, const uint8_t* d, uint32_t n)
         host_selection = false;                 // (we don't offer it: no prefix either way)
         dbg(1, "clip: the host's SPICE agent caps %x%s\n", caps, req ? ", asks ours" : "");
         if (req) vd_announce(false);
+        return;
+    }
+    if (type == VD_MSG_MONITORS) {              // one the host didn't take itself: count, flags, then height, width ... each
+        if (gpu_virtio_on() && n >= 16 && *(const uint32_t*)d) video_host_size(*(const uint32_t*)(d + 12), *(const uint32_t*)(d + 8));
         return;
     }
     if (type != VD_MSG_GRAB && type != VD_MSG_CLIPBOARD && type != VD_MSG_REQUEST && type != VD_MSG_RELEASE) return;

@@ -166,3 +166,8 @@ void virtio_cfg8_write(VirtioDev& v, int off, uint8_t b)
     if (v.modern) { if (v.dev) v.dev[off] = b; }
     else outb(v.io + L_CONFIG + off, b);
 }
+void virtio_cfg32_write(VirtioDev& v, int off, uint32_t d)
+{
+    if (v.modern) { if (v.dev) w32(v.dev + off, d); }
+    else outl(v.io + L_CONFIG + off, d);
+}

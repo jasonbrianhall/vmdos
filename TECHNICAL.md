@@ -430,6 +430,19 @@ HSWHDMI and BSWHDMI have it, for a monitor on HDMI: the modes are its EDID's
 vmdos's memory through the GPU's address table (GGTT). A laptop's panel keeps
 its one mode and shows the new size through its scaler.
 
+In a virtual machine with a virtio graphics card (`src/gpu_virtio.cpp`; QEMU
+`-vga virtio`, or `-device virtio-gpu-pci` with `-vga none`; virt-manager's
+Video "Virtio"; `make run QDISPLAY="-vga virtio"`) the resolution changes by
+itself: resizing the VM's window sets it to the window's size (640x400 to
+4096x4096), whatever DOS shows is drawn again for it, a running game too. It
+starts at the size the host asks for, unless `vga=` is given. While DOS is in
+a window on DESK's desktop the screen keeps the desktop's size, and follows
+again after. `monitor=match` and DESK's Settings work on it as well.
+`resize=off` keeps the boot size, `virtiogpu=off` leaves the card alone (a
+virtio-vga then stays on the firmware's framebuffer; a virtio-gpu-pci has
+none, so nothing shows). A virtio-gpu beside another card that has the screen isn't used.
+A virtio-gpu-pci shows no log until DOS starts.
+
 With the boot option `monitor=match`, or DESK's setting (BL=7), the monitor
 follows the mode the game has set, through the BIOS or the registers
 (`video_match_tick`): 720x400 at 70 Hz for a VGA's modes, the size itself or
@@ -1571,7 +1584,8 @@ with Linux's own structures; not yet on a real Hyper-V host.
 | `src/ipxnet.cpp` | IPXNET: DOSBox's IPX over UDP (server or client), run under DOS; set up by VMIPXBOX |
 | `src/nic_*.cpp` | network card drivers: e1000/e1000e/ICH-PCH, igb, igc, RTL8139, r8169 (RTL8111/8125/8169), tg3 (Broadcom), alx and atl1c (Atheros/Killer), virtio-net, DEC 21140 Tulip, NE2000 (RTL8029), Hyper-V netvsc, USB (CDC-ECM, CDC-NCM and RNDIS: the protocols in `src/usb.cpp`, their framing in `src/usbnet_frame.h`, tested by `tests/usbnet`) |
 | `src/disk.c`, `src/blk.h`, `src/blk_*.c(pp)`, `src/fat.c` | drive C: (a SATA / IDE / virtio / NVMe / Hyper-V / USB partition or RAM disk), the disk drivers (AHCI, IDE, virtio-blk, NVMe, Hyper-V storvsc, USB), FAT reader |
-| `src/virtio.cpp` | virtio over PCI (legacy and 1.0), for virtio-net and virtio-blk |
+| `src/virtio.cpp` | virtio over PCI (legacy and 1.0), for the virtio drivers |
+| `src/gpu_virtio.cpp` | virtio-gpu: the screen in vmdos's memory, its changed rows sent to the host, its size the host window's |
 | `src/vmbus.cpp` | Hyper-V's VMBus (hypercalls, SynIC, channels, ring buffers), for storvsc and netvsc |
 | `tests/hvsim/` | a simulated Hyper-V host to test the VMBus drivers against (Linux's structures in `linux_hv.h`) |
 | `src/dpmi.c` | DPMI host |

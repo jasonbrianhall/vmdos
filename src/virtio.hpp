@@ -49,3 +49,4 @@ void virtio_notify(VirtioDev& v, int q, Virtq& vq);
 uint8_t virtio_cfg8(VirtioDev& v, int off);     // the device-specific configuration
 uint32_t virtio_cfg32(VirtioDev& v, int off);
 void virtio_cfg8_write(VirtioDev& v, int off, uint8_t b);
+void virtio_cfg32_write(VirtioDev& v, int off, uint32_t d);

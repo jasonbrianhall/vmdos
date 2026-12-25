@@ -418,6 +418,10 @@ extern int net_ready;
 void net_init(void);
 void balloon_init(void);                      /* balloon_virtio.cpp: memory statistics for the host */
 void balloon_tick(void);
+int gpu_virtio_init(void);                    /* gpu_virtio.cpp: virtio-gpu's screen; 1: vmdos draws on it */
+int gpu_virtio_on(void);
+void gpu_virtio_tick(void);                   /* the host's window resized? (video_match_tick) */
+void video_host_size(u32 w, u32 h);           /* video.c: the size the host would like the screen */
 void net_tick(void);                          /* every timer tick: poll the card */
 void net_api(struct regs *r);
 void thermal_init(void);                      /* thermal.c: the CPU's temperature, turbo, load */

@@ -16,6 +16,11 @@ static u8 *fb;
 static u32 fb_pitch, fb_w, fb_h, fb_bpp;
 static u8 rpos = 16, rsz = 8, gpos = 8, gsz = 8, bpos = 0, bsz = 8;
 static int text_fallback;                 /* no framebuffer: copy text to real VGA memory */
+/* A framebuffer in vmdos's own memory (virtio-gpu): the rows written since
+   the last fb_push, which has the host fetch them. Marked after the write. */
+static void (*fb_push)(volatile u8 *dirty, u32 rows, int wait);
+static volatile u8 fb_dirty[8192];
+static inline void fb_mark(u32 y) { if (fb_push && y < sizeof fb_dirty) fb_dirty[y] = 1; }
 
 void video_framebuffer(u64 addr, u32 pitch, u32 w, u32 h, u32 bpp,
                        u8 rp, u8 rs, u8 gp, u8 gs, u8 bp, u8 bs)
@@ -51,6 +56,7 @@ static void put_raw(const u32 *px, u32 n, u32 x, u32 y)
     if (fb_bpp == 32) memcpy(d + x * 4, px, n * 4);
     else if (fb_bpp == 24) { d += x * 3; for (u32 i = 0; i < n; i++, d += 3) { d[0] = px[i]; d[1] = px[i] >> 8; d[2] = px[i] >> 16; } }
     else { u16 *p = (u16 *)(d + x * 2); for (u32 i = 0; i < n; i++) p[i] = (u16)px[i]; }
+    fb_mark(y);
 }
 
 /* The arrow of DOS in a window (win_*, below): over whatever is drawn, so
@@ -116,7 +122,7 @@ static void ptr_show(u32 x, u32 y, u32 u)
 static void clear_fb(void)
 {
     if (!fb) return;
-    for (u32 y = 0; y < fb_h; y++) memset(fb + y * fb_pitch, 0, fb_w * ((fb_bpp + 7) / 8));
+    for (u32 y = 0; y < fb_h; y++) { memset(fb + y * fb_pitch, 0, fb_w * ((fb_bpp + 7) / 8)); fb_mark(y); }
 }
 
 /* ---------------- Bochs / QEMU VBE (when the loader gave no framebuffer) ---------------- */
@@ -1362,6 +1368,7 @@ static void win_draw(void)                      /* the desktop, and the window's
             if (X0 < x0) memcpy(d + X0 * B, s + X0 * B, (x0 - X0) * B);
             if (X1 > x0 + w) memcpy(d + (x0 + w) * B, s + (x0 + w) * B, (X1 - x0 - w) * B);
         }
+        fb_mark(y);
     }
     px = x0; py = y0; pw = w; ph = h;
     for (u32 y = 0; y < h; y++) {
@@ -3672,8 +3679,44 @@ static int match_want(int *pw, int *ph)         /* 0: the monitor as it was */
     *pw = w; *ph = h;
     return 1;
 }
+/* The host's window (virtio-gpu; a SPICE client's screen): the monitor takes
+   its size, whatever DOS shows is drawn again for it. While a game has the
+   monitor in its own mode (monitor=match) it's what that ends with; while
+   DOS is in a window, the desktop around it is a picture of the old size, so
+   the monitor goes back to that and follows again after. resize=off: doesn't. */
+static u32 host_w, host_h;
+static int host_new;                            /* not followed yet */
+void video_host_size(u32 w, u32 h)
+{
+    static int off = -1;
+    if (off < 0) off = strstr(cmdline, "resize=off") != 0;
+    if (off || w < 640 || h < 400 || w > 4096 || h > 4096) return;
+    host_w = w; host_h = h; host_new = 1;
+}
+static void host_follow(void)
+{
+    if (!host_w || !n_moders) return;
+    if (match_cur.w) {
+        if (host_new && !win_state) { match_base = (struct vmd_mode){ (u16)host_w, (u16)host_h, 60, 0 }; host_new = 0; }
+        return;
+    }
+    u32 w = host_w, h = host_h;
+    if (win_state == 1 || win_state == 2) return;
+    if (win_state && !win_full) { w = win_pw; h = win_rows; }
+    else if (!host_new) return;
+    host_new = win_state && !win_full && (host_new || w != fb_w || h != fb_h);
+    if (w == fb_w && h == fb_h) return;
+    match_moving = win_state != 0;
+    int e = moders[n_moders - 1]->set((int)w, (int)h, 60);
+    match_moving = 0;
+    kprintf("video: the host's window: %ux%u%s\n", w, h, e ? ": not set" : "");
+    if (e) { video_osd("The screen couldn't be resized"); host_w = 0; return; }   /* (till it changes again) */
+    match_dw = match_dh = 0;                     /* monitor=match: looked at anew */
+}
 void video_match_tick(void)
 {
+    gpu_virtio_tick();
+    if (fb && !vga_native && !text_fallback) host_follow();
     static struct vmd_mode m[32];
     static int lw = -1, lh;                     /* wanted, and since when */
     static u32 since;
@@ -3731,6 +3774,30 @@ static void video_modes_api(struct regs *r)
 }
 
 static void video_refresh_(void);
+/* Nothing is drawn meanwhile (nor by the helper, late) */
+void video_hold(void)
+{
+    rlock_take(&video_lock);
+    while (draw_late && smp_active) __asm__ volatile("pause");
+    if (draw_late) { draw_late = 0; full_redraw = 1; }   /* (it's gone) */
+}
+void video_release(void) { rlock_drop(&video_lock); }
+static void screen_move(u8 *lin, const struct vmd_screen *to, void (*push)(volatile u8 *dirty, u32 rows, int wait))
+{
+    video_hold();
+    if (gpu_now) gpu_unscale();
+    gpu_now = 0;
+    if (match_moving) { ptr_hide(); win_shown = 0; }
+    else win_drop();                             /* its picture is the old screen's */
+    clear_fb();
+    fb_push = push;
+    video_framebuffer((u32)(uintptr_t)lin, to->pitch, to->w, to->h, 32, to->rpos, 8, to->gpos, 8, to->bpos, 8);
+    clear_fb();
+    palette_dirty = 1;                           /* the pixel format may differ */
+    last_layout_mode = -1;
+    full_redraw = 1;
+    video_release();
+}
 /* vmd_kapi.video_screen: a driver module asks which framebuffer vmdos draws
    on, or moves it to another card's. The old one goes black. */
 int video_screen(struct vmd_screen *now, const struct vmd_screen *to)
@@ -3745,6 +3812,7 @@ int video_screen(struct vmd_screen *now, const struct vmd_screen *to)
         now->bpp = (u8)fb_bpp; now->rpos = rpos; now->gpos = gpos; now->bpos = bpos;
     }
     if (!to) return 0;
+    if (fb_push) return -1;                      /* virtio-gpu has it (virtiogpu=off) */
     if (to->bpp != 32 || to->w < 640 || to->h < 400 || to->w > 8192 || to->h > 8192 || to->pitch < to->w * 4) return -1;
     struct vmd_screen was;
     video_screen(&was, 0);
@@ -3757,23 +3825,27 @@ int video_screen(struct vmd_screen *now, const struct vmd_screen *to)
         if (nseen == 4 || !(lin = map_fb64(to->phys, len))) return -1;
         seen[nseen].phys = to->phys; seen[nseen].len = len; seen[nseen++].lin = lin;
     }
-    rlock_take(&video_lock);
-    while (draw_late && smp_active) __asm__ volatile("pause");   /* the helper is drawing on the old one */
-    draw_late = 0;
-    if (gpu_now) gpu_unscale();
-    gpu_now = 0;
-    if (match_moving) { ptr_hide(); win_shown = 0; }
-    else win_drop();                             /* its picture is the old screen's */
-    clear_fb();
+    screen_move(lin, to, 0);
     phys = to->phys;
-    video_framebuffer((u32)(uintptr_t)lin, to->pitch, to->w, to->h, 32, to->rpos, 8, to->gpos, 8, to->bpos, 8);
-    palette_dirty = 1;                           /* the pixel format may differ */
-    last_layout_mode = -1;
-    full_redraw = 1;
-    rlock_drop(&video_lock);
     return 0;
 }
-void video_refresh(void) { rlock_take(&video_lock); video_refresh_(); rlock_drop(&video_lock); }
+/* The same for a driver whose framebuffer is vmdos's memory (32 bits, blue
+   lowest): push sends the rows written to the card. Also the first one. */
+int video_screen_ram(u8 *mem, u32 w, u32 h, void (*push)(volatile u8 *dirty, u32 rows, int wait))
+{
+    struct vmd_screen to = { (u32)(uintptr_t)mem, w, h, w * 4, 32, 16, 8, 0 };
+    if (w < 640 || h < 400 || w > 8192 || h > 8192) return -1;
+    screen_move(mem, &to, push);
+    return 0;
+}
+static void fb_send(int wait) { if (fb_push) fb_push(fb_dirty, fb_h, wait); }
+void video_refresh(void)
+{
+    rlock_take(&video_lock);
+    video_refresh_();
+    if (!draw_late) fb_send(0);                  /* else video_refresh_late does */
+    rlock_drop(&video_lock);
+}
 /* The helper CPU, after video_refresh with video_lock let go: the frame's
    drawing (draw_late), a screenshot asked for meanwhile, then the note
    again on top. */
@@ -3785,6 +3857,7 @@ void video_refresh_late(void)
     if (logov_on) draw_log_box();
     if (media_on()) draw_media_box();
     if (osd_msg[0] && (int32_t)(ticks - osd_until) < 0) draw_osd_text();
+    fb_send(0);
     draw_late = 0;
 }
 
@@ -4036,6 +4109,7 @@ static void video_console_attr_(const char *title, const char *msg, u16 attr)
     default_palette(0);
     last_layout_mode = -1;
     video_refresh();
+    fb_send(1);                                  /* (vmdos may stop here: nothing comes after) */
 }
 
 void video_console(const char *msg) { video_console_attr("vmdos stopped", msg, 0x4F); }
@@ -4131,7 +4205,7 @@ void video_init(void)
     vga_native_init();
     if (vga_native) { fb = 0; return; }          /* video=vbe: nothing drawn by vmdos */
     vbe_init();
-    if (!fb && !bochs_vbe()) {
+    if (!fb && !bochs_vbe() && !gpu_virtio_init()) {
         kprintf("no linear framebuffer: using VGA text mode\n");
         text_fallback = 1;
     }

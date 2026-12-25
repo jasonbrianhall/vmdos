@@ -681,6 +681,24 @@ static UINT32 acpi_rsdp(EFI_SYSTEM_TABLE* st) {
     return found >> 32 ? 0 : (UINT32)found;
 }
 
+// A virtio-gpu (QEMU's virtio-gpu-pci): the firmware draws on it only through
+// Blt, no framebuffer; the kernel has its own driver (src/gpu_virtio.cpp).
+static int virtio_gpu(void) {
+    EFI_GUID pg = EFI_PCI_IO_PROTOCOL_GUID;
+    EFI_HANDLE* hb = NULL;
+    UINTN hn = 0;
+    int found = 0;
+    if (EFI_ERROR(uefi_call_wrapper(ST_->BootServices->LocateHandleBuffer, 5, ByProtocol, &pg, NULL, &hn, &hb)) || !hb) return 0;
+    for (UINTN i = 0; i < hn && !found; i++) {
+        EFI_PCI_IO* pci = NULL;
+        UINT32 id = 0;
+        if (EFI_ERROR(uefi_call_wrapper(ST_->BootServices->HandleProtocol, 3, hb[i], &pg, (void**)&pci)) || !pci) continue;
+        if (!EFI_ERROR(uefi_call_wrapper(pci->Pci.Read, 5, pci, EfiPciIoWidthUint32, 0, 1, &id)) && id == 0x10501AF4) found = 1;
+    }
+    uefi_call_wrapper(ST_->BootServices->FreePool, 1, hb);
+    return found;
+}
+
 EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE* st) {
     InitializeLib(image, st);
     ST_ = st;
@@ -690,7 +708,7 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE* st) {
     // say who we are before anything slow happens.
     EFI_GRAPHICS_OUTPUT_PROTOCOL* gop = setup_gop();
     Print(L"vmdos %a (UEFI loader)\r\n", VMDOS_VERSION);
-    if (!gop) { fail(L"no 32-bit graphics mode (GOP) available"); return EFI_UNSUPPORTED; }
+    if (!gop && !virtio_gpu()) { fail(L"no 32-bit graphics mode (GOP) available"); return EFI_UNSUPPORTED; }
 
     EFI_GUID lip = LOADED_IMAGE_PROTOCOL;
     EFI_LOADED_IMAGE* li;
@@ -784,9 +802,11 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE* st) {
         if (cfg) Print(L"  options from  %s: %a\r\n", cfg_path, opts);
         else Print(L"  no %s (no options from it)\r\n", cfg_path);
     }
-    if (has_word(opts, "video=vbe")) vbe_card(gop, opts);   // display= picks the card for it
-    else gop = choose_display(gop, opts);
-    apply_vga(gop, opts);
+    if (gop) {
+        if (has_word(opts, "video=vbe")) vbe_card(gop, opts);   // display= picks the card for it
+        else gop = choose_display(gop, opts);
+        apply_vga(gop, opts);
+    }
     // C: is the partition vmdos.efi came from when it holds KERNEL.SYS
     // (the kernel's SATA or USB driver reads it); dos.img only for c=ram or else.
     UINT8 esp_sig[16];
@@ -842,7 +862,8 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE* st) {
         dir[i] = 0;
         load_isos(image, dir);
     }
-    Print(L"  graphics:     %dx%d, framebuffer 0x%lx\r\n", gop->Mode->Info->HorizontalResolution,
+    if (!gop) Print(L"  graphics:     virtio-gpu (the kernel's driver; no log on screen till DOS starts)\r\n");
+    else Print(L"  graphics:     %dx%d, framebuffer 0x%lx\r\n", gop->Mode->Info->HorizontalResolution,
           gop->Mode->Info->VerticalResolution, (UINT64)gop->Mode->FrameBufferBase);
 
     // The kernel goes at its link address. If the firmware is using that
@@ -923,7 +944,7 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE* st) {
         for (int k = 0; k < 8; k++) e[6 + k] = "0123456789abcdef"[(rsdp >> (28 - 4 * k)) & 15];
         e[14] = 0;
     }
-    mbi->flags = (1 << 2) | (1 << 3) | (1 << 12);
+    mbi->flags = (1 << 2) | (1 << 3) | (gop ? 1 << 12 : 0);
     mbi->cmdline = (UINT32)(UINTN)cmdline;
     for (int i = 0; i < n_iso; i++) {
         char* nm = modname + 32 * (i + 1);
@@ -942,16 +963,18 @@ EFI_STATUS efi_main(EFI_HANDLE image, EFI_SYSTEM_TABLE* st) {
         mbi->mods_count++;
     }
     mbi->mods_addr = (UINT32)(UINTN)mod;
-    mbi->fb_addr = gop->Mode->FrameBufferBase;
-    mbi->fb_width = gop->Mode->Info->HorizontalResolution;
-    mbi->fb_height = gop->Mode->Info->VerticalResolution;
-    mbi->fb_pitch = gop->Mode->Info->PixelsPerScanLine * 4;
-    mbi->fb_bpp = 32;
-    mbi->fb_type = 1;
-    int bgr = gop->Mode->Info->PixelFormat == PixelBlueGreenRedReserved8BitPerColor;
-    mbi->fb_color[0] = bgr ? 16 : 0;  mbi->fb_color[1] = 8;
-    mbi->fb_color[2] = 8;             mbi->fb_color[3] = 8;
-    mbi->fb_color[4] = bgr ? 0 : 16;  mbi->fb_color[5] = 8;
+    if (gop) {
+        mbi->fb_addr = gop->Mode->FrameBufferBase;
+        mbi->fb_width = gop->Mode->Info->HorizontalResolution;
+        mbi->fb_height = gop->Mode->Info->VerticalResolution;
+        mbi->fb_pitch = gop->Mode->Info->PixelsPerScanLine * 4;
+        mbi->fb_bpp = 32;
+        mbi->fb_type = 1;
+        int bgr = gop->Mode->Info->PixelFormat == PixelBlueGreenRedReserved8BitPerColor;
+        mbi->fb_color[0] = bgr ? 16 : 0;  mbi->fb_color[1] = 8;
+        mbi->fb_color[2] = 8;             mbi->fb_color[3] = 8;
+        mbi->fb_color[4] = bgr ? 0 : 16;  mbi->fb_color[5] = 8;
+    }
 
     Print(L"  command line: %a\r\n", cmdline);
     Print(L"Starting the vmdos kernel...\r\n");
