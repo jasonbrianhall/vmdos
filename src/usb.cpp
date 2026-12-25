@@ -12,6 +12,8 @@
 // SuperSpeed half (USB 3 sticks and drives). Gamepads and joysticks (any
 // HID one with X/Y or a hat switch; the DragonRise SNES clones by their
 // own layout) become the game port's joysticks (joy.c).
+// A keyboard's volume and mute keys come on another interface of it (HID's
+// consumer page): vmdos's volume, as Ctrl+Shift+F3 to F5.
 // From baremetaldoom (same author); here the scancodes go to the DOS guest's
 // virtual keyboard controller.
 #include "hw.hpp"
@@ -182,7 +184,9 @@ static bool next_event(Trb* out) {
 // string down through the hubs (4 bits a tier), and, for a low/full-speed
 // device behind a high-speed hub, that hub's slot and port (its transaction
 // translator).
-enum Kind { KBD, MOUSE, HUB, MSD, JOY, AUDIO, NET };
+// MEDIA: a keyboard's volume keys, a second entry for the same device (its
+// slot or address, control pipe and place are the keyboard's, `owner`).
+enum Kind { KBD, MOUSE, HUB, MSD, JOY, AUDIO, NET, MEDIA };
 
 // Where a gamepad's report has its X, Y, hat switch and buttons, from its
 // HID report descriptor. bit < 0: not there.
@@ -193,6 +197,12 @@ struct PadLayout {
     int btn_bit, btn_count;                // buttons 1..n, one bit each from btn_bit
     bool dragonrise;                       // 0079:0011 SNES clones: fixed layout
     bool tablet;                           // a pointer with absolute X/Y (QEMU's usb-tablet): the mouse
+};
+// Where a keyboard's reports have mute, volume up and volume down: a bit
+// each, or an array of usages (an element equal to val[key] while it's down).
+struct MediaLayout {
+    struct Field { int id, bit, size, count; int32_t val[3]; } f[6];   // id: the report's, 0 none; val -1: not this key
+    int n;
 };
 struct Keyboard {
     bool active;
@@ -215,6 +225,11 @@ struct Keyboard {
     // gamepads
     int pad;                               // joystick A (0) or B (1)
     PadLayout lay;
+    // a keyboard's volume keys
+    int owner;                             // the keyboard's index
+    int top;                               // the last endpoint its slot has in use besides this one (0: none)
+    MediaLayout med;
+    uint8_t med_down[6];                   // by field: bit 0 mute, 1 up, 2 down
     // hubs
     int nports, ttt;
     uint32_t dirty;                        // ports with a change waiting (bit n = port n)
@@ -293,6 +308,7 @@ static int bulk_ms = 5000;
 static void hc2_clear_halt(Keyboard& k, bool in);
 static bool hc2_address(Keyboard& k);
 static void hc2_release(Keyboard& k);
+static void hc2_unlink(Keyboard& k);
 static void hc2_poll();
 static void hc2_root_poll(bool first);
 static const char* hc2_name();
@@ -484,6 +500,115 @@ static bool hid_parse(const volatile uint8_t* d, int n, PadLayout& L) {
     else if (!L.report_id) L.report_id = -1;                                     // IDs, but ours had none?
     L.tablet = !app && ptr && xabs && L.x.bit >= 0 && L.y.bit >= 0 && L.x.lmax > L.x.lmin && L.y.lmax > L.y.lmin;
     return app && ((L.x.bit >= 0 && L.y.bit >= 0) || L.hat.bit >= 0);
+}
+
+// ---------------------------------------------------------------- volume keys
+// A report descriptor's mute, volume up and volume down (consumer page E2h,
+// E9h, EAh): how many fields have one.
+static int media_parse(const volatile uint8_t* d, int n, MediaLayout& M) {
+    static const uint32_t want[3] = { 0xC00E2, 0xC00E9, 0xC00EA };
+    M.n = 0;
+    uint32_t page = 0, umin = 0, umax = 0, usages[32];
+    int size = 0, count = 0, rid = 0, nu = 0;
+    int32_t lmin = 0;
+    bool range = false;
+    struct { int id, bits; } pos[16] = {};             // the next bit in each report ID's report
+    int npos = 1;
+    for (int i = 0; i < n; ) {
+        uint8_t h = d[i];
+        if (h == 0xFE) { if (i + 2 >= n) break; i += 3 + d[i + 1]; continue; }   // long item
+        int sz = (h & 3) == 3 ? 4 : h & 3;
+        if (i + 1 + sz > n) break;
+        uint32_t u = 0;
+        for (int j = 0; j < sz; j++) u |= (uint32_t)d[i + 1 + j] << (8 * j);
+        uint32_t full = sz == 4 ? u : page << 16 | u;    // a usage with its page
+        i += 1 + sz;
+        switch (h & 0xFC) {
+        case 0x04: page = u & 0xFFFF; break;
+        case 0x14: lmin = sz == 1 ? (int8_t)u : sz == 2 ? (int16_t)u : (int32_t)u; break;
+        case 0x74: size = (int)(u & 0xFF); break;
+        case 0x94: count = (int)(u & 0xFFFF); break;
+        case 0x84: rid = (int)(u & 0xFF); break;
+        case 0x08: if (nu < 32) usages[nu++] = full; break;
+        case 0x18: umin = full; range = true; break;
+        case 0x28: umax = full; range = true; break;
+        case 0x80: {                                     // input
+            int p = 0;
+            while (p < npos && pos[p].id != rid) p++;
+            if (p == npos) { if (npos == 16) return M.n; pos[npos++].id = rid; }
+            int at = pos[p].bits;
+            if (at > REPORT_MAX * 8) break;                 // past any report we read
+            pos[p].bits += size * count;
+            if (!(u & 1) && size >= 1 && size <= 32 && count >= 1)
+                for (int w = 0; w < 3; w++) {
+                    int ix = -1;                         // which of the field's usages it is
+                    for (int k = 0; k < nu && ix < 0; k++) if (usages[k] == want[w]) ix = k;
+                    if (ix < 0 && range && want[w] >= umin && want[w] <= umax) ix = nu + (int)(want[w] - umin);
+                    if (ix < 0) continue;
+                    if (u & 2) {                         // variables: one each
+                        if (u & 4) continue;             // relative: a knob's steps, not a key
+                        if (ix >= count || M.n >= 6) continue;
+                        M.f[M.n++] = { rid, at + ix * size, size, 1, { w == 0 ? 1 : -1, w == 1 ? 1 : -1, w == 2 ? 1 : -1 } };
+                    } else {                             // an array: usages by number, from the logical minimum
+                        MediaLayout::Field* f = nullptr;
+                        for (int k = 0; k < M.n; k++) if (M.f[k].id == rid && M.f[k].bit == at) f = &M.f[k];
+                        if (!f) {
+                            if (M.n >= 6) continue;
+                            f = &M.f[M.n++];
+                            *f = { rid, at, size, count, { -1, -1, -1 } };
+                        }
+                        f->val[w] = lmin + ix;
+                    }
+                }
+            [[fallthrough]]; }
+        case 0x90: case 0xB0: case 0xA0: case 0xC0:      // output, feature, collection and its end
+            nu = 0; range = false; umin = umax = 0;
+            break;
+        }
+    }
+    return M.n;
+}
+
+// The volume's up and down keys repeat while held (mute doesn't).
+extern "C" void sound_volume_key(int k);
+static const void* vol_kbd;
+static int vol_dir;
+static uint32_t vol_next;
+static void vol_poll() {
+    if (!vol_dir || (int32_t)(ticks - vol_next) < 0) return;
+    sound_volume_key(vol_dir);
+    vol_next = ticks + 150;
+}
+
+static uint8_t media_keys(const Keyboard& k) { uint8_t b = 0; for (int i = 0; i < k.med.n; i++) b |= k.med_down[i]; return b; }
+static void media_changed(Keyboard& k, uint8_t was) {
+    uint8_t now = media_keys(k), hit = now & ~was;
+    if (vol_kbd == &k && vol_dir && !(now & (vol_dir > 0 ? 2 : 4))) vol_dir = 0;
+    if (hit & 1) sound_volume_key(0);
+    if (hit & 6) {
+        vol_kbd = &k; vol_dir = hit & 2 ? 1 : -1; vol_next = ticks + REP_DELAY;
+        sound_volume_key(vol_dir);
+    }
+}
+static void media_report(Keyboard& k, const volatile uint8_t* r, int len) {
+    uint8_t was = media_keys(k);
+    for (int i = 0; i < k.med.n; i++) {
+        const MediaLayout::Field& f = k.med.f[i];
+        int off = f.id ? 1 : 0;
+        if (len <= off || (f.id && r[0] != f.id)) continue;   // another report: this field is as it was
+        uint8_t b = 0;
+        for (int e = 0; e < f.count && (f.bit + (e + 1) * f.size + 7) / 8 <= len - off; e++) {
+            int32_t v = hid_bits(r + off, len - off, f.bit + e * f.size, f.size, false);
+            for (int w = 0; w < 3; w++) if (f.val[w] >= 0 && v == f.val[w]) b |= 1 << w;
+        }
+        k.med_down[i] = b;
+    }
+    media_changed(k, was);
+}
+static void media_release(Keyboard& k) {
+    uint8_t was = media_keys(k);
+    memset(k.med_down, 0, sizeof k.med_down);
+    media_changed(k, was);
 }
 
 // Buttons as keys. Each pad's buttons (1-32, as its report numbers them;
@@ -681,6 +806,7 @@ static void queue_report(Keyboard& k) {
 }
 
 static void release_all(Keyboard& k) {
+    if (k.kind == MEDIA) { media_release(k); return; }
     if (k.kind == JOY && k.lay.tablet) { mouse_push(0, 0, 0, 0); return; }
     if (k.kind == JOY) {
         if (k.pad < 2) joy_set(k.pad, 0, 128, 128, 0);
@@ -690,6 +816,19 @@ static void release_all(Keyboard& k) {
     if (k.mouse) { mouse_push(0, 0, 0, 0); return; }
     uint8_t empty[8] = {0};
     handle_report(k, empty);
+}
+
+// The keyboard went quiet or away: its volume keys' entry goes with it.
+static void media_drop(Keyboard& kb) {
+    for (auto& m : kbds)
+        if (m.active && m.kind == MEDIA && &kbds[m.owner] == &kb) {
+            media_release(m);
+            if (m.hc->type != HC_XHCI) hc2_unlink(m);
+            m.active = false;
+        }
+}
+static const char* kind_name(const Keyboard& k) {
+    return k.kind == HUB ? "hub" : k.kind == JOY ? (k.lay.tablet ? "tablet" : "gamepad") : k.kind == MEDIA ? "volume keys" : k.mouse ? "mouse" : "keyboard";
 }
 
 static bool ua_dispatch(int slot, int ep, const Trb& e);   // the audio stream's (below)
@@ -718,13 +857,15 @@ static void dispatch(const Trb& e) {
             const volatile uint8_t* r = k.reports + idx * REPORT_MAX;
             if (k.kind == HUB) k.dirty |= (uint32_t)(r[0] | r[1] << 8 | r[2] << 16) & ~1u;   // bit 0: the hub itself
             else if (k.kind == JOY) pad_report(k, r, k.rsize - (int)(e.d2 & 0xFFFFFF));
+            else if (k.kind == MEDIA) media_report(k, r, k.rsize - (int)(e.d2 & 0xFFFFFF));
             else handle_report(k, r);
         }
         if (cc == 1 || cc == 13) queue_report(k);
         else {
             if (k.kind != HUB) release_all(k);
+            if (k.kind == KBD) media_drop(k);
             k.active = false;
-            printf("USB: %s on %s stopped (code %d)\n", k.kind == HUB ? "hub" : k.kind == JOY ? (k.lay.tablet ? "tablet" : "gamepad") : k.mouse ? "mouse" : "keyboard", k.where, cc);
+            printf("USB: %s on %s stopped (code %d)\n", kind_name(k), k.where, cc);
         }
         H->db[slot] = k.dci;
     }
@@ -840,7 +981,7 @@ static bool configure_intr(Keyboard& k, int ep_addr, int ep_mps, int ep_interval
     }
     memset((void*)k.in_ctx, 0, 33 * H->csz);
     ctx(k.in_ctx, 0)[1] = 1 | 1u << k.dci;
-    fill_slot(k, k.dci);
+    fill_slot(k, k.dci > k.top ? k.dci : k.top);
     volatile uint32_t* ep = ctx(k.in_ctx, 1 + k.dci);
     ep[0] = (uint32_t)interval << 16;
     ep[1] = 3 << 1 | 7 << 3 | (uint32_t)ep_mps << 16;  // CErr 3, interrupt IN
@@ -2439,7 +2580,8 @@ extern "C" void usb_net_filter(int bits)                // SET_ETHERNET_PACKET_F
     in_poll = 0;
 }
 
-static bool setup_slot(Keyboard& k, int ki) {
+// Table entry ki's memory, given to k.
+static bool dev_memory(Keyboard& k, int ki) {
     auto& m = devmem[ki];
     if (!m.out_ctx) {                                   // sized for 64-byte contexts, whichever controller
         m.out_ctx = (volatile uint8_t*)dma_alloc(32 * 64, 64);
@@ -2465,6 +2607,45 @@ static bool setup_slot(Keyboard& k, int ki) {
     ring_attach(k.ep0, m.ep0);
     ring_attach(k.intr, m.intr);
     ring_attach(k.bout, m.bout);
+    return true;
+}
+
+// Keyboard k (kbds[ki], set up and running) may have its volume keys on
+// one of these other HID interfaces: an entry of their own for the first
+// that does. Nothing lost if it can't be: the keyboard goes on without.
+struct HidIface { int iface, len, ep, mps, interval; };
+static void media_setup(Keyboard& k, int ki, const HidIface* hid, int n) {
+    for (int c = 0; c < n; c++) {
+        const HidIface& h = hid[c];
+        if (!h.ep || !h.len) continue;
+        static volatile uint8_t rd[1024] __attribute__((aligned(1024)));
+        int len = h.len > (int)sizeof(rd) ? (int)sizeof(rd) : h.len;
+        MediaLayout med;
+        if (!control(k, 0x81, 6, 0x2200, h.iface, len, rd) || !media_parse(rd, len, med)) continue;
+        int mi = -1;
+        for (int i = 0; i < MAX_KBD && mi < 0; i++) if (!kbds[i].active) mi = i;
+        if (mi < 0) return;
+        Keyboard& m = kbds[mi];
+        memcpy((void*)&m, (const void*)&k, sizeof m);   // where it is, its address
+        m.active = false; m.linked = false;
+        m.kind = MEDIA; m.owner = ki; m.med = med;
+        m.top = k.dci;
+        memset(m.prev, 0, sizeof m.prev);
+        memset(m.med_down, 0, sizeof m.med_down);
+        if (!dev_memory(m, mi)) return;
+        m.rsize = h.mps < 8 ? 8 : h.mps > REPORT_MAX ? REPORT_MAX : h.mps;
+        control(k, 0x21, 0x0A, 0, h.iface, 0, nullptr);    // SET_IDLE 0: reports on changes (may stall)
+        if (!configure_intr(m, h.ep, h.mps, h.interval)) return;
+        m.active = true;
+        for (int i = 0; i < 8; i++) queue_report(m);
+        if (H->type == HC_XHCI) H->db[m.slot] = m.dci;
+        printf("USB: %s: the keyboard's volume keys (interface %d)\n", k.where, h.iface);
+        return;
+    }
+}
+
+static bool setup_slot(Keyboard& k, int ki) {
+    if (!dev_memory(k, ki)) return false;
     int mps0 = k.speed == 2 || k.speed == 1 ? 8 : k.speed == 3 ? 64 : 512;
     volatile uint32_t* ep0 = ctx(k.in_ctx, 2);
     uint64_t ic = phys(k.in_ctx);
@@ -2605,8 +2786,22 @@ static bool setup_slot(Keyboard& k, int ki) {
     // Any other HID interface (a gamepad?): its report descriptor's length, interrupt IN endpoint.
     int hid_iface = -1, hid_len = 0, hid_ep = 0, hid_mps = 8, hid_interval = 10;
     bool in_hid = false;
+    // Every HID interface but boot keyboards and mice (a keyboard's volume keys?).
+    HidIface hids[4];
+    int nhid = 0;
+    bool in_hids = false;
     for (int i = 0; i + 1 < total && desc[i] >= 2; i += desc[i]) {
         uint8_t type = desc[i + 1];
+        if (type == 4) {
+            in_hids = !hub && nhid < 4 && desc[i + 3] == 0 && desc[i + 5] == 3 && !(desc[i + 6] == 1 && (desc[i + 7] == 1 || desc[i + 7] == 2));
+            if (in_hids) hids[nhid++] = { desc[i + 2], 0, 0, 8, 10 };
+        } else if (in_hids && type == 0x21 && i + 8 < total) {
+            hids[nhid - 1].len = desc[i + 7] | desc[i + 8] << 8;
+        } else if (in_hids && type == 5 && !hids[nhid - 1].ep && (desc[i + 2] & 0x80) && (desc[i + 3] & 3) == 3) {
+            hids[nhid - 1].ep = desc[i + 2];
+            hids[nhid - 1].mps = (desc[i + 4] | desc[i + 5] << 8) & 0x7FF;
+            hids[nhid - 1].interval = desc[i + 6];
+        }
         if (type == 4) {
             in_hid = !hub && hid_iface < 0 && desc[i + 5] == 3 && !(desc[i + 6] == 1 && (desc[i + 7] == 1 || desc[i + 7] == 2));
             if (in_hid) hid_iface = desc[i + 2];
@@ -2739,6 +2934,7 @@ static bool setup_slot(Keyboard& k, int ki) {
     for (int i = 0; i < 8; i++) queue_report(k);
     if (H->type == HC_XHCI) H->db[k.slot] = k.dci;
     printf("USB: %s on %s (slot %d, %s speed)\n", k.mouse ? "mouse" : "keyboard", k.where, k.slot, speed_name(k.speed));
+    if (!is_mouse && nhid) media_setup(k, ki, hids, nhid);
     return true;
 }
 
@@ -2746,7 +2942,9 @@ static bool setup_slot(Keyboard& k, int ki) {
 static void forget(int i) {
     Keyboard& k = kbds[i];
     if (!k.active) return;
+    if (k.kind == MEDIA) { forget(k.owner); return; }     // the device is the keyboard's (which takes this along)
     H = k.hc;
+    if (k.kind == KBD) media_drop(k);
     for (int j = 0; j < MAX_KBD; j++)
         if (kbds[j].active && kbds[j].parent == i) forget(j);
     if (k.kind == KBD || k.kind == MOUSE || k.kind == JOY) release_all(k);
@@ -3237,6 +3435,7 @@ void usb_poll() {
         }
     }
     rep_poll();
+    vol_poll();
     in_poll = 0;
 }
 
@@ -3431,7 +3630,12 @@ extern "C" int usb_list(char* buf, int max, int verbose)
             bool driven = k.active && k.hc == e.hc && !strncmp(k.where, e.where, sizeof e.where);
             if (driven) {
                 switch (k.kind) {
-                case KBD: o.add(", keyboard"); break;
+                case KBD: {
+                    bool vol = false;
+                    for (auto& m : kbds) vol |= m.active && m.kind == MEDIA && m.owner == e.ki;
+                    o.add(vol ? ", keyboard (its volume keys too)" : ", keyboard");
+                    break; }
+                case MEDIA: break;
                 case MOUSE: o.add(", mouse"); break;
                 case HUB: o.add(", hub, %d ports", k.nports); break;
                 case MSD: o.add(", %s: %s", k.bsize == 2048 ? "CD/DVD drive" : "disk", k.model); break;

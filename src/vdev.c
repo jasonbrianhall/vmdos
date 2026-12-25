@@ -620,6 +620,28 @@ static u64 rdtsc64(void)
     return (u64)hi << 32 | lo;
 }
 
+/* nap on the command line: speed_throttle's wait asleep, where the TSC goes
+   on at one rate, halted or not (CPUID 80000007h). Less heat; the slices
+   are as exact as the CPU's waking up is, so it has to be asked for (in
+   QEMU, where a wake-up can take long, they come out uneven). */
+static int nap_ok(void)
+{
+    static int ok = -1;
+    if (ok >= 0) return ok;
+    ok = 0;
+    if (!has_cpuid() || !strstr(cmdline, " nap")) return 0;
+    u32 a = 0x80000000u, b, c, d;
+    __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "=c"(c), "=d"(d));
+    if (a < 0x80000007u) return 0;
+    a = 0x80000007u;
+    __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "=c"(c), "=d"(d));
+    int steady = d >> 8 & 1;
+    a = 1;
+    __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "=c"(c), "=d"(d));
+    ok = steady || c >> 31;
+    return ok;
+}
+
 static void tsc_measure(void)                /* interrupts off, just after a tick */
 {
     u32 a, b;
@@ -682,7 +704,7 @@ void speed_throttle(void)
         if (every > 1) {                     /* sit out every - 1 whole ticks */
             u32 until = ticks + every - 1;
             sti();
-            while ((int32_t)(ticks - until) < 0) __asm__ volatile("pause");
+            while ((int32_t)(ticks - until) < 0) { idle_wait(); sti(); }   /* halted, not in a loop: less heat */
             __asm__ volatile("cli");
         }
     }
@@ -704,6 +726,13 @@ void speed_throttle(void)
         u32 run = tick / 1000 * share / 100;     /* the guest's share, in TSC counts (no 64-bit division: no libgcc) */
         u32 gap = (u32)((u64)(u32)left * tsc_per_k >> 10);
         u64 end = t0 + gap - (run < gap ? run : gap);
+        /* nap: most of it asleep (a slowed-down game keeps the CPU as busy, and
+           hot, as one at full speed), the last 20 us or so in the loop, so the
+           slice starts on time. Not while the guest's PIT needs the APIC timer. */
+        if (nap_ok() && reload_of(&pit[0]) >= PIT_PER_TICK) {
+            u64 now2 = rdtsc64();
+            if (now2 < end) fast_timer_nap((u32)((end - now2) * 1024 / tsc_per_k));
+        }
         while (rdtsc64() < end) __asm__ volatile("pause");
     } else {
         u32 target = next - PIT_PER_TICK * share / SPEED_FULL;

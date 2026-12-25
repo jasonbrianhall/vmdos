@@ -1236,6 +1236,7 @@ int hv_start(int key)
             wait_irq = 0;
             wait_for_guest_irq();
         }
+        thermal_rest();                                           /* the CPU is too hot (thermal.c) */
         inject();
         V8(C_TLB) = hv_tlb_dirty ? 1 : 0;
         hv_tlb_dirty = 0;

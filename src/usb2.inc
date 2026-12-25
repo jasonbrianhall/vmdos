@@ -856,13 +856,15 @@ static void hc2_poll() {
         if (k.kind == NET) { un2_rx(k, got, err); continue; }
         if (err) {                                     // goes quiet; unplugging it forgets it
             if (k.kind != HUB) release_all(k);
+            if (k.kind == KBD) media_drop(k);
             hc2_unlink(k);
-            dbg(1, "USB: %s on %s: transfer error, stopped\n", k.kind == HUB ? "hub" : k.kind == JOY ? (k.lay.tablet ? "tablet" : "gamepad") : k.mouse ? "mouse" : "keyboard", k.where);
+            dbg(1, "USB: %s on %s: transfer error, stopped\n", kind_name(k), k.where);
             continue;
         }
         const volatile uint8_t* r = k.reports;
         if (k.kind == HUB) k.dirty |= (uint32_t)(r[0] | r[1] << 8 | r[2] << 16) & ~1u;
         else if (k.kind == JOY) pad_report(k, r, got);
+        else if (k.kind == MEDIA) media_report(k, r, got);
         else if (got > 0) handle_report(k, r);
         k.itog ^= 1;
         if (H->type == HC_EHCI) e_intr_arm(k); else if (H->type == HC_OHCI) o_intr_arm(k); else u_intr_arm(k);

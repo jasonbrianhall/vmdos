@@ -793,7 +793,8 @@ dos.img.gz and place it in one piece, or it stops with "out of memory". Ctrl+Alt
   companions EHCI hands low/full-speed devices to on Intel boards and in
   QEMU/libvirt) and OHCI (USB 1.1, the same on AMD, ATI, NVIDIA, VIA and SiS
   chipsets, or on their own on older PCs). Everything below works on any of them.
-- Keyboards: PS/2, and USB (boot protocol, hubs, hot-plug; polled).
+- Keyboards: PS/2, and USB (boot protocol, hubs, hot-plug; polled). A USB keyboard's volume and mute
+  keys work as Ctrl+Shift+F3 to F5 do (`tests/mediakeys/kbd.py`: such a keyboard for QEMU).
   `usb=off` on the command line skips USB; `ehci=off` skips only the EHCI, UHCI and OHCI controllers, leaving them (and any legacy keyboard/mouse emulation) to the firmware.
 - Joysticks: USB gamepads as the PC game port (201h, INT 15h AH=84h); the
   first is joystick A, a second joystick B (with one, its buttons 3 and 4
@@ -1261,6 +1262,22 @@ firmware's ACPI code with uACPI (`third_party/uacpi`), with vmdos's own embedded
 (`src/battery.c`); nothing of it runs at boot, and the firmware isn't switched to ACPI mode.
 Batteries behind I2C (Surface and some tablets) aren't supported. `acpi=off` turns it off.
 `make -C tests/battery` tests it on a made-up laptop.
+
+### CPU temperature (VMTEMP)
+
+`VMTEMP` shows the CPU's temperature now and at its highest, how busy and how fast DOS's CPU was
+over the last minute, and whether turbo is on; ERRORLEVEL is the temperature in C. Intel's digital
+sensors (Core and later) and AMD's from family 10h to Zen are read; nothing is in a virtual machine.
+
+DOS programs keep a core at its top clock for as long as they run, so near the CPU's limit (within
+10 C, for half a second) vmdos turns its turbo off, and within 4 C it also halts DOS for 1 ms in 5,
+then 4 in 8, then 12 in 16. Both are undone as it cools; the log (DMESG) says when. `VMTEMP COOL`
+(or `cool=on` on the kernel command line) keeps turbo off, `VMTEMP OFF` (`cool=off`) leaves it all to
+the CPU, `VMTEMP AUTO` is the default. The fan is the firmware's: vmdos doesn't control it.
+
+`nap` on the command line makes VMSPEED's waits sleep instead of loop, for less heat with a
+slowed-down game; how even the slices are then depends on how fast the CPU wakes up.
+`make -C tests/thermal` tests it on made-up CPUs.
 
 ### Shutdown, guest agent and pvpanic (QEMU/KVM, libvirt)
 

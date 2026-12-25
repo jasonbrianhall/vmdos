@@ -72,6 +72,7 @@ DOS COMMANDS (in C:\VMDOS, on the PATH)
   VMVOLUME [percent]    Show or set the volume (VMVOLUME 40; VMVOLUME MUTE,
                           VMVOLUME ON). In AUTOEXEC.BAT it's set every boot
   VMPOWER [/V]          A laptop's battery: charge, time left, plugged in or not
+  VMTEMP                The CPU's temperature and load; VMTEMP COOL: turbo off
                           (/V: capacity now and when new, power, voltage)
   DMESG                 vmdos's log (DMESG > LOG.TXT, DMESG | MORE)
   DMESG /K              Make C:\VMDOS\VMDOS.LOG: vmdos saves its log there

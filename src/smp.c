@@ -210,6 +210,7 @@ void ap_main(void)
         while ((t = ticks) == last) ap_wait(last);
         frame += t - last;
         last = t;
+        thermal_cpu();                                                             /* turbo off when it's hot; the load */
         __atomic_store_n(&ap_busy, 1, __ATOMIC_SEQ_CST);                         /* then look: smp_park's other half */
         if (ap_park) { ap_busy = 0; ap_watchdog(); }
         if (!smp_active) { ap_busy = 0; continue; }
@@ -333,6 +334,25 @@ void fast_timer_arm(u32 pit_clocks)
     u32 n = (u32)((u64)pit_clocks * ft_per_k >> 10);
     apic_wr(0x320, FAST_TIMER_VEC);            /* one-shot, unmasked */
     apic_wr(0x380, n ? n : 1);
+}
+
+/* Boot CPU: sleep until about pit_clocks from now, or the next interrupt
+   that's later than that. For waits under a tick, while the guest's PIT
+   doesn't need the timer (vdev.c). The check and the HLT with interrupts
+   off, so the timer's can't slip in between. Returns early by up to 30 us
+   (the caller spins the rest). */
+int fast_timer_nap(u32 pit_clocks)
+{
+    u32 khz = tsc_khz();
+    if (ft_state != 1 || !khz || smp_on_ap() || pit_clocks < 72 || pit_clocks > PIT_PER_TICK) return 0;
+    u32 us = pit_clocks * 838 / 1000;
+    u64 t0 = tsc_read(), until = t0 + (u64)khz * (us - 40) / 1000;
+    u32 fl = irq_save();
+    fast_timer_arm(pit_clocks - 24);                                 /* 20 us short: waking up takes a few */
+    while (tsc_read() < until) __asm__ volatile("sti; hlt; cli" ::: "memory");
+    fast_timer_arm(0);
+    irq_restore(fl);
+    return 1;
 }
 
 void fast_timer_eoi(void) { if (ft_state == 1) apic_wr(0xB0, 0); }
@@ -508,6 +528,7 @@ static void render_main(int i)
             if (job_gen == seen && !task_pending(i)) __asm__ volatile("sti; hlt; cli" ::: "memory");
             rh_sleeping[i] = 0;
         }
+        thermal_cpu();
         if (job_gen != seen) {
             seen = job_gen;
             xadd(&job_active, 1);
@@ -756,12 +777,28 @@ void smp_start(u32 tramp)
    code. watchdog_quiet: vmdos stopped on purpose. nowatchdog: none. */
 volatile int watchdog_quiet, watchdog_fired;
 volatile int watchdog_slow;                    /* a disk command is waiting on its device: allow 60 s */
+/* The helper sleeps 250 ms between looks, woken by its own APIC timer: the
+   boot CPU's tick, which wakes it otherwise, is what may have stopped. (It
+   waited in a loop before: a core flat out for as long as VMHV ran.) */
+static void ap_doze(void)
+{
+    u64 t0 = tsc_read(), want = (u64)tsc_khz() * 250;
+    if (!ap_hlt_ok || ft_state != 1 || !tsc_khz()) { kdelay_us(250000); return; }
+    u32 n = (u32)((u64)(PIT_HZ / 4) * ft_per_k >> 10);              /* the APIC timers run at one rate (fast_timer_measure) */
+    if (ap_x2apic) { wrmsr(0x832, AP_WAKE_VEC); wrmsr(0x83E, 0xB); wrmsr(0x838, n); }   /* one-shot, divide by 1 */
+    else { lapic[0x320 / 4] = AP_WAKE_VEC; lapic[0x3E0 / 4] = 0xB; lapic[0x380 / 4] = n; }
+    /* Its interrupt can only come in the HLT (interrupts are off outside it);
+       a wake-up from something else first: the count goes on. */
+    while (tsc_read() - t0 < want - want / 16) __asm__ volatile("sti; hlt; cli" ::: "memory");
+}
+
 static void ap_watchdog(void)
 {
     if (strstr(cmdline, "nowatchdog") || !apic_ok) for (;;) __asm__ volatile("cli; hlt");
     u32 last = ticks, still = 0;
     for (;;) {
-        kdelay_us(250000);
+        ap_doze();
+        thermal_cpu();
         u32 t = ticks;
         if (t != last || watchdog_quiet) { last = t; still = 0; continue; }
         if (++still < (watchdog_slow ? 240 : 12)) continue;          /* 3 s, 60 s */

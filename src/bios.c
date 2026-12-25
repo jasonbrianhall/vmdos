@@ -651,6 +651,7 @@ int bios_service(struct regs *r, int id, int via_stub)
         else if (AX(r) == 0x5677) { void wifi_api(struct regs *r); wifi_api(r); }       /* VMWIFI.EXE: wireless cards (module.cpp) */                   /* VMPKT.COM: likewise */
         else if (AX(r) == 0x5649) info_api(r);                  /* LSPCI.COM / LSUSB.COM: likewise */
         else if (AX(r) == 0x5655) battery_api(r);               /* VMPOWER.COM: likewise */
+        else if (AX(r) == 0x5654) thermal_api(r);               /* VMTEMP.COM: likewise */
         else if (AX(r) == 0x5652) { void kdos_fs9p_api(struct regs *r); kdos_fs9p_api(r); }   /* VMDOSNET.COM: likewise (kdos_host.c) */
         else if (AX(r) == 0x5656) { void video_window_api(struct regs *r); video_window_api(r); }   /* DESK: likewise */
         else if (AX(r) == 0x5658) lx_api(r);                    /* E2FSCK / MKE2FS: likewise (kdos_host.c) */

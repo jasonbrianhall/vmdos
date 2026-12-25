@@ -1012,6 +1012,7 @@ void kmain(u32 magic, struct mb_info *mb)
     agent_init();
     mouse_ps2_init();
     usb_ready = 1;
+    thermal_init();                               /* before the helpers: they look after their own turbo */
     smp_start(tramp);
     v3_mp_start();                                /* voodoo3: its triangles on the render helpers */
     perf_io_probe();

@@ -416,6 +416,7 @@ static void do_int(struct regs *r, int n, u16 ip0)
     if (n == 0x2F && AX(r) == 0x564E) { net_api(r); return; }         /* VMPKT */
     if (n == 0x2F && AX(r) == 0x5649) { info_api(r); return; }        /* LSPCI / LSUSB */
     if (n == 0x2F && AX(r) == 0x5655) { battery_api(r); return; }     /* VMPOWER */
+    if (n == 0x2F && AX(r) == 0x5654) { thermal_api(r); return; }     /* VMTEMP */
     if (n == 0x2F && AX(r) == 0x5653) {                                 /* VMSPEED */
         if (CX(r) == 0x5450) r->eax = speed_api(r->ebx, 2);              /* CX = 'TP': EBX/EAX thousandths of a percent */
         else AX(r) = (u16)speed_api(BX(r), CX(r) == 0x4850);             /* CX = 'HP': hundredths of a percent */
@@ -815,6 +816,7 @@ static struct regs *isr_dispatch_inner(struct regs *r)
             if ((ticks & 63) == 48) acpi_tick();
             if ((ticks & 7) == 2) agent_tick();
             clip_tick();
+            thermal_tick();
             if (net_ready && (ticks & 7) == 6) remote_tick();
             /* A protected-mode client can't change IF with POPF (IOPL 0), and
                PUSHF/CLI/.../POPF is common anyway: if its virtual IF has
@@ -908,6 +910,7 @@ static struct regs *isr_dispatch_inner(struct regs *r)
             refresh_div = 0;
             if (!smp_active) PERF_PART(PT_VIDEO, video_refresh());   /* else the helper CPU's */
         }
+        if (irq == 0 && (from_v86 || from_pm)) thermal_rest();   /* the CPU is too hot (thermal.c) */
         if (irq == 0 && (from_v86 || from_pm)) speed_throttle();   /* last: the tick's work comes out of the wait, not the guest's share */
         goto out;
     }

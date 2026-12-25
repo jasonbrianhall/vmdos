@@ -150,6 +150,7 @@ u32 guest_phys(u32 lin);                      /* physical page behind guest line
 void tlb_flush(void);
 int page_dirty(u32 lin, int clear);           /* PTE dirty bit (cleared if clear) */
 u32 page_dirty_scan(u32 lin, u32 n, u8 *out);   /* n pages' dirty bits, cleared (out: which were set) */
+int fast_timer_nap(u32 pit_clocks);           /* smp.c: sleep (HLT) about that long, less than a tick; 0: can't */
 void smp_tick(void);                          /* boot CPU, each timer tick: wake the helper if it's halted */
 void video_tlb_tick(void);                    /* boot CPU, each timer tick: the TLB flush the VESA redraw asked for */
 void map_page(u32 lin, u32 phys, u32 flags);
@@ -416,6 +417,11 @@ void balloon_init(void);                      /* balloon_virtio.cpp: memory stat
 void balloon_tick(void);
 void net_tick(void);                          /* every timer tick: poll the card */
 void net_api(struct regs *r);
+void thermal_init(void);                      /* thermal.c: the CPU's temperature, turbo, load */
+void thermal_tick(void);                      /* boot CPU, each timer tick */
+void thermal_cpu(void);                       /* any CPU, now and then: its turbo as wanted, its load */
+void thermal_rest(void);                      /* boot CPU, about to go back to DOS: rests it when the CPU is too hot */
+void thermal_api(struct regs *r);             /* INT 2Fh AX=5654h, VMTEMP.COM */
 void info_api(struct regs *r);                /* INT 2Fh AX=5649h: LSPCI.COM / LSUSB.COM (sysinfo.cpp) */
 int ne2k_port(u16 port, int size, int write, u32 *val);   /* ne2k.c: the emulated NE2000 (PCI RTL8029, or ISA) */
 
