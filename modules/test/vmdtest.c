@@ -1,6 +1,6 @@
 /* VMDTEST.VMD: exercises the module loader (not a real driver). It claims
-   an AMD PCnet (1022:2000, QEMU's -device pcnet), which vmdos has no driver
-   for, as a card that never links: VMNIC lists it, VMMOD vmdtest talks to it. */
+   an AMD PCnet (1022:2000, QEMU's -device pcnet), with vmdos's own driver
+   off: pcnet=off), as a card that never links: VMNIC lists it, VMMOD vmdtest talks to it. */
 #include "../vmdlib.h"
 
 static const char *const fw[] = { "vmdtest/hello.bin", 0 };

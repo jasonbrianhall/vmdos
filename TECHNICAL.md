@@ -1081,6 +1081,11 @@ appear (`USB: Ethernet adapter ... (RNDIS ...)`). Not driven: iPhones
 RNDIS); `tests/usbnet` has the framing's tests and a patch that turns
 QEMU's usb-net into an NCM device.
 
+AMD's PCnet cards are driven too (`src/nic_pcnet.cpp`): VirtualBox's default
+for a DOS machine (PCnet-PCI II, PCnet-FAST III), QEMU's `-nic model=pcnet`.
+The pretend cards of the test modules (WIFISIM, BCM43SIM, BRCMSIM, VMDTEST) sit on
+QEMU's PCnet: they need `pcnet=off` on the kernel command line.
+
 vmdos also shows DOS an NE2000 (300h, IRQ 11; `ne2k=320,10` moves it,
 `ne2k=off` removes it) on the same card and address, for drivers that want
 hardware: Windows 95/98/ME (under VMHV), NE2000 packet drivers, ODI/NDIS

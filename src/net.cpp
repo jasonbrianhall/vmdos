@@ -187,7 +187,7 @@ uint8_t dos_mac[6];
 
 // ---------------- the cards ----------------
 // Probed in this order: the first whose match() claims the PCI ID drives it.
-const NicDriver* const drivers[] = { &nic_e1000, &nic_rtl8139, &nic_r8169, &nic_tg3, &nic_igb, &nic_igc, &nic_alx, &nic_atl1c, &nic_virtio, &nic_tulip, &nic_ne2k };
+const NicDriver* const drivers[] = { &nic_e1000, &nic_rtl8139, &nic_r8169, &nic_tg3, &nic_igb, &nic_igc, &nic_alx, &nic_atl1c, &nic_virtio, &nic_tulip, &nic_ne2k, &nic_pcnet };
 
 // Asking the driver can mean several PHY reads over MDIO (Broadcom: about a
 // millisecond), and the packet driver asks with every poll: at most every 100 ms.

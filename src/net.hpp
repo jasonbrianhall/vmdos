@@ -10,7 +10,7 @@
 namespace net {
 
 // card kinds, as INT 2Fh AX=564Eh BL=0 (CH) and BL=6 report them
-enum { KIND_NONE, KIND_E1000, KIND_RTL8139, KIND_R8169, KIND_USB, KIND_TG3, KIND_IGB, KIND_IGC, KIND_ALX, KIND_ATL1C, KIND_VIRTIO, KIND_HYPERV, KIND_TULIP, KIND_NE2000, KIND_MODULE };
+enum { KIND_NONE, KIND_E1000, KIND_RTL8139, KIND_R8169, KIND_USB, KIND_TG3, KIND_IGB, KIND_IGC, KIND_ALX, KIND_ATL1C, KIND_VIRTIO, KIND_HYPERV, KIND_TULIP, KIND_NE2000, KIND_MODULE, KIND_PCNET };
 const int QLEN = 64, FRAME_MAX = 1536, MAXCARDS = 8;
 
 struct Stats { uint32_t rx, tx, rx_bytes, tx_bytes, rx_err, tx_err, dropped; };
@@ -93,6 +93,13 @@ struct Card {
             uint8_t addr[6];                    // the address in the filter
             uint32_t last_rx;                   // tick of the last frame in (a link, whatever the GPIO says)
         } tu;
+        struct {                                // AMD PCnet (nic_pcnet.cpp)
+            uint8_t* init;                      // its initialization block
+            uint8_t addr[6];                    // the address in it
+            int mode;
+            uint16_t chip;
+            bool dw;                            // 32-bit register access
+        } pn;
         struct {                                // Hyper-V (nic_netvsc.cpp): no PCI device, its own state
             void* st;
         } h;
@@ -140,7 +147,7 @@ int card_number(const Card& c);                 // its index (VMNIC's number - 1
 bool card_in_use(const Card& c);                // DOS's card
 bool card_has_link(Card& c);                                   // the network is up (not net=off)
 
-extern const NicDriver nic_e1000, nic_igb, nic_igc, nic_rtl8139, nic_r8169, nic_tg3, nic_alx, nic_atl1c, nic_virtio, nic_netvsc, nic_tulip, nic_ne2k, nic_usb;
+extern const NicDriver nic_e1000, nic_igb, nic_igc, nic_rtl8139, nic_r8169, nic_tg3, nic_alx, nic_atl1c, nic_virtio, nic_netvsc, nic_tulip, nic_ne2k, nic_pcnet, nic_usb;
 
 inline uint32_t r32(Card& c, int r) { return *(volatile uint32_t*)(c.mm + r); }
 inline uint16_t r16(Card& c, int r) { return *(volatile uint16_t*)(c.mm + r); }
