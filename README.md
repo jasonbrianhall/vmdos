@@ -144,6 +144,23 @@ qemu-system-x86_64 -M q35 -accel kvm -smp 2 -m 512 -bios /usr/share/ovmf/OVMF.fd
 
 (Fedora's OVMF is `/usr/share/edk2/ovmf/OVMF_CODE.fd`. Drop `-bios ...` to boot through SeaBIOS instead.)
 
+### In VirtualBox
+
+There's nothing to install: the disk comes ready, partitioned, with FreeDOS, vmdos and GRUB on it.
+
+1. Download `vmdos-virtualbox.zip` from the releases and unzip it. (From source: `make vdi` makes `vmdos.vdi`;
+   `ESP_FREE=2000` leaves that many MB free on it.)
+2. New VM: type **Other**, version **DOS**, 256 MB of memory or more, and **Use an Existing Virtual Hard Disk File**:
+   the `.vdi`.
+3. Start it: GRUB's menu, then `C:\>`. EFI on or off, both work.
+4. `STARTNET` for the network (NAT, and the network card VirtualBox picks, are fine).
+
+The `.vdi` *is* drive C:, so what you save stays there. To update vmdos later, keep the disk and type `UPGRADE` in DOS
+(after `STARTNET`); a new `.vdi` would be an empty C: again.
+
+To copy files in from a Linux PC, share a folder there with a 9P server and `VMDOSNET V: host:port/folder`, then
+`ZCOPY V:\*.* C:\ /S /E`.
+
 ### Build it yourself
 
 ```sh

@@ -68,7 +68,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential gcc-multilib g++-multilib nasm python3 \
-            mtools dosfstools zip gnu-efi xz-utils grub-common grub-pc-bin grub-efi-amd64-bin syslinux-common \
+            mtools dosfstools zip gnu-efi xz-utils grub-common grub-pc-bin grub-efi-amd64-bin syslinux-common qemu-utils \
             bison upx-ucl   # bash and the Unix tools (DJGPP): bc's grammar, compression
 
       # bash and the Unix tools are built from source into deps/ (with the DJGPP
@@ -106,6 +106,10 @@ jobs:
         run: |
           mkdir -p out
           tools/mkupdate.sh esp.img out/vmdos-update.zip   # the files, to update a stick in place
+          # the same disk for VirtualBox (it grows as it fills), zipped so any host opens it
+          make vdi -o esp.img FRESH=1 VDI=vmdos-virtualbox.vdi
+          qemu-img compare -f raw -F vdi esp.img vmdos-virtualbox.vdi
+          zip -9 -m out/vmdos-virtualbox.zip vmdos-virtualbox.vdi
           mv esp.img out/vmdos-usb.img
           xz -T0 -6 out/vmdos-usb.img
           cp vmdos.efi out/
@@ -166,6 +170,9 @@ jobs:
           Then pick the stick in the PC's boot menu, UEFI (Secure Boot off) or legacy BIOS. The stick is drive C:
           (a 2000 MiB FAT partition; changes are kept). Add games by copying them onto the stick
           from any computer, and ISO files (e.g. to C:\\ISOS) for \`VMCD D: C:\\ISOS\\GAME.ISO\`.
+
+          **VirtualBox: vmdos-virtualbox.zip.** Unzip it and give vmdos-virtualbox.vdi to a new VM as its existing
+          hard disk: it is the same disk as the stick, GRUB and all, nothing to install (see the README).
 
           Your own boot-menu entries go in /boot/grub/custom.cfg on the stick (both modes).
 

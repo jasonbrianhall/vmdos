@@ -6,6 +6,7 @@ dos.img
 *.o
 *.d
 esp.img
+*.vdi
 vmdos.efi
 vmdos.wav
 tools/t/

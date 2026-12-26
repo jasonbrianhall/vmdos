@@ -776,6 +776,20 @@ esp.img: vmdos.efi $(RAM_IMG) $(FLOPPY) $(DOS_DEPS) $(BUILD)/fat16.bin $(BUILD)/
 	$(if $(USE_RAM),,@MTOOLS_SKIP_CHECK=1 mdel -i $@@@1M ::/EFI/BOOT/dos.img ::/EFI/vmdos/dos.img 2>/dev/null || true)
 	@touch $@
 
+# make vdi: esp.img as a VirtualBox disk, vmdos.vdi (ESP_FREE=2000: that many
+# MB free on it). Not over an existing one: that is the VM's C:, with what
+# DOS wrote on it (FRESH=1 replaces it).
+VDI ?= vmdos.vdi
+vdi: esp.img
+	@if [ -e "$(VDI)" ] && [ -z "$(FRESH)" ]; then \
+	   echo "$(VDI) is there already, with what DOS wrote on it. FRESH=1 makes a new one, or VDI=other.vdi another."; exit 1; fi
+	@command -v qemu-img >/dev/null || command -v VBoxManage >/dev/null || \
+	  { echo "make vdi needs qemu-img (Debian/Ubuntu qemu-utils, Fedora qemu-img) or VirtualBox's VBoxManage"; exit 1; }
+	rm -f "$(VDI)"
+	if command -v qemu-img >/dev/null; then qemu-img convert -f raw -O vdi esp.img "$(VDI)"; \
+	else VBoxManage convertfromraw esp.img "$(VDI)" --format VDI; fi
+	@echo "$(VDI): give it to a VirtualBox VM as its hard disk (README.md, In VirtualBox)"
+
 OVMF     ?= $(firstword $(wildcard /usr/share/ovmf/OVMF.fd /usr/share/OVMF/OVMF_CODE.fd /usr/share/edk2/ovmf/OVMF_CODE.fd /usr/share/qemu/OVMF.fd))
 QDISPLAY ?=
 QEMU_MEM ?= $(shell echo $$(( 512 + $(if $(ISO_RAM),$(ISO_MB),0) * 2 )))
@@ -918,7 +932,7 @@ desk: watcom
 	rm -f dos/desk/desk.o
 .PHONY: desk
 
-.PHONY: FORCE all iso efi esp run run-hv run-iso run-efi run-efi-app run-usb run-bios clean
+.PHONY: FORCE all iso efi esp vdi run run-hv run-iso run-efi run-efi-app run-usb run-bios clean
 -include $(OBJS:.o=.d)
 
 # ---- loadable modules (.VMD: src/vmd.h, src/module.cpp, modules/) ----
