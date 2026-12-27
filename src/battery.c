@@ -558,30 +558,43 @@ static int report(int verbose)                        /* the batteries it could 
     return shown;
 }
 
+/* The batteries read now, with interrupts on. */
+static int busy, found;
+static void read_now(int verbose)
+{
+    u32 fl = irq_save();
+    busy = 1;
+    sti();
+    found = report(verbose);
+    cli();
+    busy = 0;
+    irq_restore(fl);
+}
+
+/* vmpower in the media console (media.c), from the timer tick: 0 when the
+   tick came in the middle of VMPOWER.COM's. */
+const char *battery_text(int verbose)
+{
+    if (busy) return 0;
+    read_now(verbose);
+    return text;
+}
+
 /* INT 2Fh AX=5655h (VMPOWER.COM), as LSPCI's 5649h: BH = bit 0 the details,
    EDX = position (0: read the batteries now), CX = size of the buffer at
    ES:DI. Returns CX = bytes, EDX = the next position, BX = 'VM', AX = the
    batteries read (0: none, the text says why). */
 void battery_api(struct regs *r)
 {
-    static int busy, shown;
     u32 pos = r->edx, room = CX(r);
     int verbose = BH(r) & 1;
     BX(r) = 0x564D;
     if (busy) { CX(r) = 0; AX(r) = 0; return; }
-    if (!pos) {
-        u32 fl = irq_save();
-        busy = 1;
-        sti();
-        shown = report(verbose);
-        cli();
-        busy = 0;
-        irq_restore(fl);
-    }
+    if (!pos) read_now(verbose);
     u32 n = pos < text_len ? text_len - pos : 0;
     if (n > room) n = room;
     memcpy(gptr(LIN(r->v86_es, DI(r))), text + pos, n);
     CX(r) = (u16)n;
     r->edx = pos + n;
-    AX(r) = (u16)shown;
+    AX(r) = (u16)found;
 }

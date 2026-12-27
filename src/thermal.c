@@ -385,6 +385,26 @@ static void report(void)
     if (sensor == S_INTEL && ((u32)rdmsr_(has_pkg ? 0x1B1 : 0x19C) & 2)) add("The CPU has hit its limit and throttled itself since it was powered on.\r\n");
 }
 
+static void set_mode(int m)
+{
+    mode = m;
+    hot = cool_secs = 0;
+    rest_level = 0;
+    turbo_want = mode == COOL_ON;
+    thermal_cpu();
+}
+
+/* vmtemp in the media console (media.c), from the timer tick. */
+const char *thermal_text(int set)
+{
+    u32 fl;
+    __asm__ volatile("pushf; pop %0; cli" : "=r"(fl) :: "memory");
+    if (set >= 0) set_mode(set);
+    report();
+    if (fl & EFL_IF) sti();
+    return text;
+}
+
 /* INT 2Fh AX=5654h: BL = 0 the text above: EDX = position (0: made anew),
    CX = size of the buffer at ES:DI; returns CX = bytes, EDX = the next
    position. BL = 1: CL = 0 automatic, 1 turbo off, 2 off.
@@ -397,13 +417,7 @@ void thermal_api(struct regs *r)
     u32 fl;
     __asm__ volatile("pushf; pop %0; cli" : "=r"(fl) :: "memory");   /* the tick reads the same registers */
     if (fn == 1) {
-        if ((room & 0xFF) <= COOL_OFF) {
-            mode = (int)(room & 0xFF);
-            hot = cool_secs = 0;
-            rest_level = 0;
-            turbo_want = mode == COOL_ON;
-            thermal_cpu();
-        }
+        if ((room & 0xFF) <= COOL_OFF) set_mode((int)(room & 0xFF));
     } else {
         if (!pos) report();
         u32 n = pos < text_len ? text_len - pos : 0;

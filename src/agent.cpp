@@ -205,7 +205,8 @@ const char* const commands[] = {
     "guest-get-osinfo", "guest-get-host-name", "guest-network-get-interfaces",
 };
 
-void host_name(char* h, int max)
+} // namespace
+extern "C" void host_name(char* h, int max)          // (media.c's uname too)
 {
     const char* c = strstr(cmdline, "hostname=");
     int n = 0;
@@ -213,6 +214,7 @@ void host_name(char* h, int max)
     if (!n) for (const char* d = "vmdos"; *d && n < max - 1; d++) h[n++] = *d;
     h[n] = 0;
 }
+namespace {
 
 void request(const char* p, const char* e)
 {

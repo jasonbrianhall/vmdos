@@ -25,7 +25,8 @@
 
    LSPCI and LSUSB show what LSPCI.COM and LSUSB.COM do (sysinfo.cpp);
    RESCAN looks at every disk again (USB disks plugged in since, new
-   partitions, new file systems). */
+   partitions, new file systems). VMTEMP, VMSB, VMVOLUME, VMMIC, VMSPEED,
+   VMPOWER, VMCACHE and UNAME are there too, as in DOS. */
 #include "kernel.h"
 
 int cd_con_ready(void);
@@ -394,6 +395,16 @@ static void help(void)
     pr("  rescan                    look at every disk again (newly formatted, plugged in)");
     pr("  lspci [-v] [-x]           the PCI devices (as LSPCI.COM)");
     pr("  lsusb [-v]                the USB controllers and devices (as LSUSB.COM)");
+    pr("  vmtemp [cool|auto|off]    the CPU's temperature and load; turbo");
+    pr("  vmsb [16|pro]             the Sound Blaster DOS sees, the sound outputs");
+    pr("  vmsb out 2                play through output 2 (or hdmi, hda, usb ...)");
+    pr("  vmsb mic   vmsb boost 20  the microphone's level, its boost");
+    pr("  vmmic [N|off|auto]        which microphone");
+    pr("  vmvolume [40|mute|on]     the volume");
+    pr("  vmspeed [386|50|full]     how fast DOS runs (/? lists the PCs it knows)");
+    pr("  vmpower [/V]              how much battery is left");
+    pr("  vmcache [/Z]              the disk caches");
+    pr("  uname [-a]                vmdos's version (ver: the same as uname -a)");
     pr("  reboot [2] [A:]           restart DOS on vmdos as it is (the PC isn't");
     pr("                            reset; drives stay): menu choice 2, from A:");
     pr("  reboot /hard              restart the whole PC (as Ctrl+Alt+Del)");
@@ -819,6 +830,27 @@ static void do_rescan(void)
     for (int k = 0; k < np; k++) { hd_con_describe_part(k, b, sizeof b); pr("  [%d] %s", k + 1, b); }
 }
 
+/* A tool's text, with its CR LFs and tabs; the lines. */
+static int pr_text(const char *p)
+{
+    int lines = 0;
+    while (*p) {
+        char line[200];
+        int k = 0;
+        for (; *p && *p != '\r' && *p != '\n'; p++) {
+            if (*p == '\t') { do line[k++] = ' '; while (k % 4 && k < (int)sizeof line - 1); }
+            else if (k < (int)sizeof line - 1) line[k++] = *p;
+            if (k >= (int)sizeof line - 1) k = sizeof line - 2;
+        }
+        line[k] = 0;
+        if (*p == '\r') p++;
+        if (*p == '\n') p++;
+        pr("%s", line);
+        lines++;
+    }
+    return lines;
+}
+
 /* LSPCI [-v] [-x], LSUSB [-v]: as LSPCI.COM and LSUSB.COM. */
 static char sys_text[48 * 1024];
 static void do_sys(int which, int argc, char **argv)
@@ -834,28 +866,228 @@ static void do_sys(int which, int argc, char **argv)
     }
     int n = sysinfo_text(which, flags, sys_text, sizeof sys_text);
     sys_text[n < (int)sizeof sys_text ? n : (int)sizeof sys_text - 1] = 0;
-    int lines = 0;
-    for (const char *p = sys_text; *p; ) {
-        char line[200];
-        int k = 0;
-        for (; *p && *p != '\r' && *p != '\n'; p++) {
-            if (*p == '\t') { do line[k++] = ' '; while (k % 4 && k < (int)sizeof line - 1); }
-            else if (k < (int)sizeof line - 1) line[k++] = *p;
-            if (k >= (int)sizeof line - 1) k = sizeof line - 2;
-        }
-        line[k] = 0;
-        if (*p == '\r') p++;
-        if (*p == '\n') p++;
-        pr("%s", line);
-        lines++;
-    }
+    int lines = pr_text(sys_text);
     if (lines > 16) pr("(%d lines: PgUp/PgDn scroll)", lines);
 }
 
-/* The queued command, at a timer tick with the disk and USB quiet. */
+/* ---------------- vmdos's own tools: as their .COMs do in DOS ----------------
+   vmtemp, vmsb, vmvolume, vmmic, vmspeed, vmpower, vmcache, uname. They call
+   what those reach through INT 2Fh, so a setting is the same one. */
+int sound_sb_api(int bx);
+int sound_out_list(char (*names)[64], int max, int *cur, int *state);
+int sound_out_pick(int sel);
+int audio_vol(void);
+int audio_is_muted(void);
+void audio_vol_set(int v);
+void audio_mute_set(int m);
+int audio_mic_list(char names[9][64], int *n, int *choice);
+int audio_mic_choose(int c);
+int audio_capture_stats(u32 *peak, u32 *clips, u32 *resyncs);
+int audio_capture_boost(int db);
+void host_name(char *h, int max);
+
+/* A command that takes a while: looked at again each tick until it returns
+   0; the next command waits for it. */
+static int (*more)(void);
+static u32 more_t0, more_t;
+
+static const char *opt(const char *s) { return *s == '/' || *s == '-' ? s + 1 : s; }   /* /V, -v, v */
+
+static void do_temp(int argc, char **argv)
+{
+    int set = -1;
+    if (argc > 1) {
+        const char *a = opt(argv[1]);
+        set = is(a, "auto") ? 0 : is(a, "cool") ? 1 : is(a, "off") ? 2 : -1;
+        if (set < 0 || argc > 2) { pr("vmtemp [cool | auto | off]   temperature, load; turbo off, as at boot, never"); return; }
+    }
+    pr_text(thermal_text(set));
+}
+
+static void do_power(int argc, char **argv)
+{
+    int v = argc > 1 && is(opt(argv[1]), "v");
+    if (argc > 1 + v) { pr("vmpower [/V]   how much battery is left (/V: capacity, power, voltage)"); return; }
+    const char *t = battery_text(v);
+    if (t) pr_text(t);
+    else pr("VMPOWER is reading the battery right now: try again.");
+}
+
+static void do_speed(int argc, char **argv)
+{
+    static char t[1024];
+    speed_text(argc > 1 ? argv[1] : "", t, sizeof t);
+    pr_text(t);
+}
+
+static void size_str(u32 kb, char *b, int n) { if (kb && kb < 1024) snprintf(b, n, "%u KB", kb); else snprintf(b, n, "%u MB", kb >> 10); }
+static void do_cache(int argc, char **argv)
+{
+    int z = argc > 1 && is(opt(argv[1]), "z");
+    if (argc > 1 + z) { pr("vmcache [/Z]   the disk caches for C: (/Z: then the hit counts back to zero)"); return; }
+    u32 v[9];
+    char a[16], h[16], u[16], d[16];
+    cache_stats(v, z);
+    if (!v[0]) pr("Read cache:  off");
+    else {
+        size_str(v[0], a, sizeof a); size_str(v[1], h, sizeof h); size_str(v[2], u, sizeof u); size_str(v[8], d, sizeof d);
+        pr("Read cache:  %s (above 4 GB: %s), %s in use, of %s on the disk", a, h, u, d);
+        u32 all = v[3] + v[4];
+        if (all) pr("Hits:        %u of %u (%u%%)", v[3], all, (u32)((u64)v[3] * 100 / all));
+        else pr("Hits:        0 of 0");
+        if (v[5]) pr("Big reads straight from the disk: %u KB", v[5] / 2);
+    }
+    size_str(v[6], a, sizeof a);
+    if (v[6]) pr("Write-back:  %s, %u KB waiting to be written", a, v[7]);
+    else pr("Write-back:  off (writes go straight to the disk)");
+    if (z) pr("Hit counts set to zero.");
+}
+
+static void do_volume(int argc, char **argv)
+{
+    if (argc > 1) {
+        const char *a = argv[1];
+        int n = (int)strlen(a);
+        if (n > 1 && a[n - 1] == '%') argv[1][n - 1] = 0;
+        if (argc == 2 && n < 6 && all_digits(a)) { int v = num(a); audio_vol_set(v > 100 ? 100 : v); audio_mute_set(0); }
+        else if (argc == 2 && (is(a, "mute") || is(a, "off"))) audio_mute_set(1);
+        else if (argc == 2 && (is(a, "on") || is(a, "unmute"))) audio_mute_set(0);
+        else { pr("vmvolume [percent | mute | on]"); return; }
+    }
+    pr("Volume: %d%%%s", audio_vol(), audio_is_muted() ? ", muted (vmvolume on: sound again)" : "");
+}
+
+static void show_mics(void)
+{
+    char names[9][64];
+    int n, choice, use = audio_mic_list(names, &n, &choice);
+    if (!n) pr("No microphones: a USB one, or HD Audio's while it plays through its analog output.");
+    else pr("Microphones (* in use):");
+    for (int i = 0; i < n; i++) pr(" %c%2d  %s", i + 1 == use ? '*' : ' ', i + 1, names[i]);
+    pr(choice < 0 ? "Picked automatically (vmmic N to choose)." : choice ? "Chosen with vmmic (vmmic auto: vmdos picks)." : "Microphone off (vmmic auto: on again).");
+}
+static void do_mic(int argc, char **argv)
+{
+    if (argc > 1) {
+        const char *a = argv[1];
+        int c = is(a, "auto") ? -1 : is(a, "off") ? 0 : all_digits(a) && strlen(a) < 3 ? num(a) : -2;
+        if (c == -2 || argc > 2) { pr("vmmic [N | off | auto]"); return; }
+        if (!audio_mic_choose(c) && c > 0) pr("No such microphone.");
+    }
+    show_mics();
+}
+
+#define MAX_OUTS 24
+static char outs[MAX_OUTS][64];
+static void show_outs(void)
+{
+    int c, state, n = sound_out_list(outs, MAX_OUTS, &c, &state);
+    pr(n ? "Sound outputs (* playing; vmsb out N switches):" : "No sound outputs (audio=off?)");
+    for (int i = 0; i < n; i++) pr(" %c%2d  %s", i == c ? '*' : ' ', i + 1, outs[i]);
+}
+static int out_wait(void)                                             /* the switch is made at a sound tick */
+{
+    int c, state;
+    sound_out_list(outs, MAX_OUTS, &c, &state);
+    if (state == 1 && ticks - more_t0 < 5000) return 1;
+    if (state) pr("That output would not start.");
+    show_outs();
+    return 0;
+}
+static int mic_meter(void)                                            /* 10 s, four times a second, on one line */
+{
+    if (!on) return 0;                                                /* Esc: closed */
+    if (ticks - more_t < 250) return 1;
+    more_t = ticks;
+    u32 pk, cl, rs;
+    char bar[51];
+    audio_capture_stats(&pk, &cl, &rs);
+    u32 p = pk >= 32768 ? 100 : pk * 100 / 32768;
+    for (u32 i = 0; i < 50; i++) bar[i] = i < p / 2 ? '#' : '.';
+    bar[50] = 0;
+    rlock_take(&mc_lock);
+    if (out_n) snprintf(mc_out[(out_n - 1) % MC_LINES], MC_W + 1, "%3u%% %s%s", p, bar, cl ? " clipped" : "");
+    rlock_drop(&mc_lock);
+    return ticks - more_t0 < 10000;
+}
+static void wait_for(int (*fn)(void)) { more_t0 = more_t = ticks; more = fn; }
+
+static void do_sb(int argc, char **argv)
+{
+    static const char *const kind[] = { "speaker", "hda", "hdmi", "ac97", "sb", "usb" };
+    const char *a = argc > 1 ? argv[1] : "", *b = argc > 2 ? argv[2] : "";
+    if (argc > 3) goto usage;
+    if (is(a, "out")) {
+        if (!*b) { show_outs(); return; }
+        int sel = -1;
+        if (all_digits(b) && strlen(b) < 3) sel = num(b) - 1;
+        else for (int i = 0; i < 6; i++) if (is(b, kind[i])) sel = 0x100 + i;
+        if (sel < 0 && !all_digits(b)) goto usage;
+        if (sel < 0 || !sound_out_pick(sel)) { pr("No such sound output."); show_outs(); return; }
+        wait_for(out_wait);
+    } else if (is(a, "mic") && argc == 2) {
+        static const char *const src[] = { "", "Mic jack", "Internal mic", "Line in", "USB mic" };
+        u32 x, y, z;
+        int s = audio_capture_stats(&x, &y, &z);
+        if (!s) { pr("No microphone (vmmic lists them)."); return; }
+        pr("%s: talk, for 10 seconds.", src[s]);
+        pr(" ");
+        wait_for(mic_meter);
+    } else if (is(a, "boost") && all_digits(b) && strlen(b) < 4) {
+        int g = audio_capture_boost(num(b));
+        if (g < 0) pr("No microphone with a boost (vmmic lists them)."); else pr("Mic boost %d dB", g);
+    } else if (argc < 3 && (!*a || is(a, "16") || is(a, "pro"))) {
+        int m = sound_sb_api(!*a ? 0 : is(a, "16") ? 16 : 2);
+        if (!m) { pr("No Sound Blaster: vmdos's sound is off."); return; }
+        pr(m == 16 ? "Sound Blaster 16 (DSP 4.05)       SET BLASTER=A220 I5 D1 H5 P330 T6"
+                   : "Sound Blaster Pro 2.0 (DSP 3.02)  SET BLASTER=A220 I5 D1 T4 P330");
+        if (!*a) show_outs();
+    } else goto usage;
+    return;
+usage:
+    pr("vmsb [16 | pro]           the Sound Blaster DOS sees; the sound outputs");
+    pr("vmsb out [N | hdmi | hda | usb | ac97 | sb | speaker]   play through it");
+    pr("vmsb mic   vmsb boost N   the microphone's level; its boost in dB");
+}
+
+/* uname [-asnrvm]: as C:\BIN's, but for -s, whose name only DOS knows. */
+static void do_uname(int argc, char **argv)
+{
+    int f = 0;
+    for (int i = 1; i < argc; i++) {
+        if (argv[i][0] != '-' || !argv[i][1]) f = -1;
+        for (const char *p = argv[i] + 1; f >= 0 && *p; p++) {
+            const char *k = "snrvm";
+            while (*k && *k != *p) k++;
+            if (*p == 'a') f |= 31;
+            else if (*k) f |= 1 << (k - "snrvm");
+            else f = -1;
+        }
+        if (f < 0) { pr("uname [-asnrvm]"); return; }
+    }
+    if (!f) f = 1;
+    char h[64], b[200] = "";
+    host_name(h, sizeof h);
+    const char *v[5] = { "DOS", h, vmdos_version(), "vmdos", "i686" };
+    for (int i = 0, k = 0; i < 5; i++) if (f & 1 << i) k += snprintf(b + k, sizeof b - k, "%s%s", k ? " " : "", v[i]);
+    pr("%s", b);
+}
+
+/* The queued command, at a timer tick with the disk and USB quiet. (vmpower
+   turns interrupts on, so ticks come while it runs: not a second time.) */
+static void run_cmd(void);
 void media_run(void)
 {
-    if (!cmd_req) return;
+    static int running;
+    if (!cmd_req || running) return;
+    running = 1;
+    if (!more) run_cmd();
+    if (more && !more()) more = 0;
+    if (!more) cmd_req = 0;
+    running = 0;
+}
+static void run_cmd(void)
+{
     char line[IN_MAX + 1];
     memcpy(line, cmd, sizeof line);
     char *argv[8];
@@ -891,9 +1123,16 @@ void media_run(void)
         else if (is(c, "reboot") || is(c, "softreboot") || is(c, "restart")) do_reboot(argc, argv);
         else if (is(c, "lspci")) do_sys(0, argc, argv);
         else if (is(c, "lsusb")) do_sys(1, argc, argv);
+        else if (is(c, "vmtemp") || is(c, "temp")) do_temp(argc, argv);
+        else if (is(c, "vmsb") || is(c, "sb")) do_sb(argc, argv);
+        else if (is(c, "vmvolume") || is(c, "volume") || is(c, "vol")) do_volume(argc, argv);
+        else if (is(c, "vmmic") || is(c, "mic")) do_mic(argc, argv);
+        else if (is(c, "vmspeed") || is(c, "speed")) do_speed(argc, argv);
+        else if (is(c, "vmpower") || is(c, "power")) do_power(argc, argv);
+        else if (is(c, "vmcache") || is(c, "cache")) do_cache(argc, argv);
+        else if (is(c, "uname") || is(c, "ver")) do_uname(is(c, "ver") ? 2 : argc, is(c, "ver") ? (char *[]){ "ver", "-a" } : argv);
         else if (is(c, "cls") || is(c, "clear")) cls();
         else if (is(c, "exit") || is(c, "close") || is(c, "quit")) on = 0;
         else pr("Unknown command %s (type help).", c);
     }
-    cmd_req = 0;
 }

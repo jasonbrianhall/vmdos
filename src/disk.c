@@ -476,13 +476,20 @@ void disk_idle(void)
    of it above 4 GiB KiB, in use KiB, line hits, lines loaded, sectors read
    past it, write-back KiB, waiting to be written KiB, C: and the partitions
    after it KiB. BX = 'VM'. BX=1 first: the counts back to 0. */
-void cache_api(struct regs *r)
+void cache_stats(u32 v[9], int zero)              /* the nine; zero: then the counts back to 0 */
 {
-    if (BX(r) == 1) st_hit = st_load = st_direct = 0;
     u64 secs = on_dev ? psize : 0;
     for (int k = 0; k < n_log && on_dev; k++) secs += lg[k].size;
-    u32 v[9] = { n_lines * 32, high_lines * 32, st_used * 32, st_hit, st_load, st_direct,
-                 wb_cap / 2, wb_n / 2, (u32)(secs / 2) };
+    u32 now[9] = { n_lines * 32, high_lines * 32, st_used * 32, st_hit, st_load, st_direct,
+                   wb_cap / 2, wb_n / 2, (u32)(secs / 2) };
+    memcpy(v, now, sizeof now);
+    if (zero) st_hit = st_load = st_direct = 0;
+}
+void cache_api(struct regs *r)
+{
+    u32 v[9];
+    if (BX(r) == 1) cache_stats(v, 1);
+    cache_stats(v, 0);
     u32 a = LIN(r->v86_es, DI(r)), n = 0;
     for (u32 i = 0; i < 9 && n + 4 <= CX(r); i++, n += 4) wr32(a + n, v[i]);
     CX(r) = (u16)n;

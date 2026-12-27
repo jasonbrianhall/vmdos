@@ -431,6 +431,11 @@ void thermal_tick(void);                      /* boot CPU, each timer tick */
 void thermal_cpu(void);                       /* any CPU, now and then: its turbo as wanted, its load */
 void thermal_rest(void);                      /* boot CPU, about to go back to DOS: rests it when the CPU is too hot */
 void thermal_api(struct regs *r);             /* INT 2Fh AX=5654h, VMTEMP.COM */
+const char *thermal_text(int set);            /* the media console's vmtemp: what VMTEMP prints; set: 0 auto, 1 cool, 2 off, -1 as it is */
+const char *battery_text(int verbose);        /* the media console's vmpower (battery.c); 0: VMPOWER is at it */
+void cache_stats(u32 v[9], int zero);         /* disk.c: VMCACHE's nine figures; then the counts back to 0 */
+const char *vmdos_version(void);              /* cpu.c: git describe */
+void version_api(struct regs *r);             /* INT 2Fh AX=5651h: the same, for uname */
 void info_api(struct regs *r);                /* INT 2Fh AX=5649h: LSPCI.COM / LSUSB.COM (sysinfo.cpp) */
 int ne2k_port(u16 port, int size, int write, u32 *val);   /* ne2k.c: the emulated NE2000 (PCI RTL8029, or ISA) */
 

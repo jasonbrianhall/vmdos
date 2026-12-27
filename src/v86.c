@@ -436,6 +436,7 @@ static void do_int(struct regs *r, int n, u16 ip0)
     if (n == 0x2F && AX(r) == 0x5649) { info_api(r); return; }        /* LSPCI / LSUSB */
     if (n == 0x2F && AX(r) == 0x5655) { battery_api(r); return; }     /* VMPOWER */
     if (n == 0x2F && AX(r) == 0x5654) { thermal_api(r); return; }     /* VMTEMP */
+    if (n == 0x2F && AX(r) == 0x5651) { version_api(r); return; }     /* uname */
     if (n == 0x2F && AX(r) == 0x5653) { speed_call(r); return; }      /* VMSPEED */
     /* The mouse driver too, unless a DOS mouse driver has taken INT 33h
        (DOS leaves unused vectors on a bare IRET). */

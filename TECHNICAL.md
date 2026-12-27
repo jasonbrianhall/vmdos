@@ -669,8 +669,16 @@ backslash; quote names with spaces, except after cd):
     vmhd D: eject              take it out of D:
     rescan                     look at every disk again (formatted since, plugged in since)
     lspci [-v] [-x], lsusb [-v]  what LSPCI.COM and LSUSB.COM show
+    vmtemp [cool|auto|off]     what VMTEMP shows and sets
+    vmsb [16|pro], vmsb out [N|hdmi|usb...], vmsb mic, vmsb boost N   the Sound Blaster, outputs, microphone level
+    vmvolume, vmmic, vmspeed, vmpower [/V], vmcache [/Z]   as in DOS
+    uname [-asnrvm], ver       vmdos's version (ver: uname -a)
     reboot [n] [A:|B:]         soft restart: DOS again on vmdos as it is (menu choice n, or a floppy)
     reboot /hard               restart the whole PC, as Ctrl+Alt+Del
+
+`uname -r` in C:\BIN gives vmdos's version too (`uname -a`: `FreeDOS pc v20261226a vmdos
+(DOS 7.10) i686`), from INT 2Fh AX=5651h: up to CX bytes at ES:DI, NUL-ended; CX = its
+length, BX = 'VM'.
 
 They do what the DOS commands VMCD, VMFD and VMHD do (`cdrom`, `fd` and
 `hd` work as short names), so DOS and Windows see a disk change as usual. Up/Down bring

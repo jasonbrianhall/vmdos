@@ -653,6 +653,7 @@ int bios_service(struct regs *r, int id, int via_stub)
         else if (AX(r) == 0x5655) battery_api(r);               /* VMPOWER.COM: likewise */
         else if (AX(r) == 0x5654) thermal_api(r);               /* VMTEMP.COM: likewise */
         else if (AX(r) == 0x5642) sound_api(r);                 /* VMSB / VMMIC / VMVOLUME: likewise */
+        else if (AX(r) == 0x5651) version_api(r);               /* uname: likewise */
         else if (AX(r) == 0x5653) speed_call(r);                /* VMSPEED.COM: likewise */
         else if (AX(r) == 0x5650) video_shot_api(r);            /* VMSHOT.COM: likewise */
         else if (AX(r) == 0x5652) { void kdos_fs9p_api(struct regs *r); kdos_fs9p_api(r); }   /* VMDOSNET.COM: likewise (kdos_host.c) */

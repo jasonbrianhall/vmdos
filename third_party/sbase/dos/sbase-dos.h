@@ -42,6 +42,15 @@ typedef int clockid_t;
 /* nanosecond times: DOS has 2 seconds */
 #define DOS_TS(t)	((struct timespec){ (t), 0 })
 
+/* uname: vmdos's version in it, and room for that (DJGPP's fields are 9) */
+#include <sys/utsname.h>
+struct dos_utsname {
+  char sysname[16], nodename[64], release[64], version[64], machine[16];
+};
+int dos_uname (struct dos_utsname *);
+#define utsname		dos_utsname
+#define uname		dos_uname
+
 /* directories as file descriptors */
 #define open		dos_open
 #define close		dos_close

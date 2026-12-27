@@ -179,7 +179,7 @@ more options are in [TECHNICAL.md → Build and run](TECHNICAL.md#build-and-run)
 
 | Keys | What it does |
 |---|---|
-| `Ctrl+Shift+F6` | Media console: change CDs, floppies and disks while a program runs |
+| `Ctrl+Shift+F6` | Media console: change CDs, floppies and disks while a program runs; `vmtemp`, `vmsb`, `vmvolume`, `vmspeed` ... work there too |
 | `Ctrl+Shift+Del` | Restart DOS in half a second without resetting the PC (drives stay); twice: the whole PC. Also `reboot` in the media console, `REBOOT /S` in DOS |
 | `Ctrl+Shift+F8` | Cycle scaling: sharp, smooth, xBRZ, widescreen, none (and GPU, with a video driver module) |
 | `Alt+Enter` or `Ctrl+Shift+Enter` | In DESK's DOS Prompt window: the whole screen, and back. A game started from DESK: into a window (`Ctrl+Shift+Enter`) |

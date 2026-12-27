@@ -41,6 +41,9 @@ updated; bash adds C:\BIN by itself either way.)
                    at once with spawn; waitpid gets its status)
   LICENSE          sbase's (MIT)
 
+uname: under vmdos, -r is vmdos's version and -v says "vmdos (DOS 7.10)"
+(INT 2Fh AX=5651h); on another DOS they are DOS's major and minor version.
+
 Files are read and written as they are (binary); the screen and keyboard
 stay text, so lines end where they should.
 

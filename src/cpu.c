@@ -805,6 +805,17 @@ static struct { u32 start, end; char name[64]; } cdmod[8];
 static u32 vgarom_start, vgarom_end;
 static int n_cdmod;
 
+const char *vmdos_version(void) { return VMDOS_VERSION; }
+
+/* INT 2Fh AX=5651h (uname in C:\BIN): the version vmdos was built as, NUL-ended,
+   at ES:DI (CX bytes at most); CX = its length, BX = 'VM'. */
+void version_api(struct regs *r)
+{
+    if (CX(r)) snprintf((char *)gptr(LIN(r->v86_es, DI(r))), CX(r), "%s", VMDOS_VERSION);
+    CX(r) = (u16)strlen(VMDOS_VERSION);
+    BX(r) = 0x564D;
+}
+
 void kmain(u32 magic, struct mb_info *mb)
 {
     serial_init(magic == 0x2BADB002 && (mb->flags & 4) && mb->cmdline ? (const char *)(uintptr_t)mb->cmdline : 0);

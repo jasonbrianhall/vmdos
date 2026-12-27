@@ -21,6 +21,8 @@
 #undef execvp
 #undef _exit
 #undef waitpid
+#undef utsname
+#undef uname
 
 #include <stdlib.h>
 #include <limits.h>
@@ -34,6 +36,10 @@
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <dos.h>
+#include <dpmi.h>
+#include <go32.h>
+#include <sys/farptr.h>
+#include <sys/movedata.h>
 
 int _fmode = O_BINARY;
 
@@ -612,4 +618,58 @@ tsearch (const void *key, void **rootp, int (*cmp) (const void *, const void *))
   (*t)->key = key;
   (*t)->l = (*t)->r = 0;
   return *t;
+}
+
+/* uname: DJGPP's says which DOS (sysname) and its version, major in
+   release and minor in version.  Under vmdos the kernel is vmdos: release
+   is its version (git describe, as at boot), version "vmdos (DOS 7.10)".
+   INT 2Fh AX=5651h, src/cpu.c; called at the stub of vmdos's BIOS where
+   there is one, as dos/vmapi.inc does (in VMHV the INT 2Fh chain ends in
+   DOS). */
+static int
+vmdos_version (char *buf, size_t size)
+{
+  __dpmi_regs r;
+  unsigned short off;
+  size_t n = size - 1 < _go32_info_block.size_of_transfer_buffer
+	     ? size - 1 : _go32_info_block.size_of_transfer_buffer;
+  memset (&r, 0, sizeof r);
+  r.x.ax = 0x5651;
+  r.x.cx = n;
+  r.x.es = __tb >> 4;
+  r.x.di = __tb & 15;
+  off = _farpeekw (_dos_ds, 0xf0000 + 0x2f * 2);
+  if (off < 0x8000 && _farpeekw (_dos_ds, 0xf0000 + off) == 0x2ff4)
+    {
+      r.x.cs = 0xf000;
+      r.x.ip = off;
+      if (__dpmi_simulate_real_mode_procedure_iret (&r))
+	return 0;
+    }
+  else if (__dpmi_int (0x2f, &r))
+    return 0;
+  if (r.x.bx != 0x564d)		/* 'VM' */
+    return 0;
+  dosmemget (__tb, n, buf);
+  buf[n] = 0;
+  return buf[0] != 0;
+}
+
+int
+dos_uname (struct dos_utsname *u)
+{
+  struct utsname d;
+  if (uname (&d) < 0)
+    return -1;
+  snprintf (u->sysname, sizeof u->sysname, "%s", d.sysname);
+  snprintf (u->nodename, sizeof u->nodename, "%s", d.nodename);
+  snprintf (u->machine, sizeof u->machine, "%s", d.machine);
+  if (vmdos_version (u->release, sizeof u->release))
+    snprintf (u->version, sizeof u->version, "vmdos (DOS %s.%s)", d.release, d.version);
+  else
+    {
+      snprintf (u->release, sizeof u->release, "%s", d.release);
+      snprintf (u->version, sizeof u->version, "%s", d.version);
+    }
+  return 0;
 }
