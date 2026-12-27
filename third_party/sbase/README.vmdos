@@ -30,6 +30,7 @@ updated; bash adds C:\BIN by itself either way.)
                    which   DOS's PATH (C:\BIN;C:\DOS) and .EXE/.COM/.BAT
                    bc      dc runs on bc's output when bc's input ends (DOS
                            runs one program at a time): echo 2^64 | bc
+                   uname   without options on the screen, as -a
                    ls, cp, touch: file times without nanoseconds;
                    du: sizes from st_size (DJGPP has no st_blocks)
   dos/sbase-dos.h, sbase-dos.c
@@ -42,7 +43,8 @@ updated; bash adds C:\BIN by itself either way.)
   LICENSE          sbase's (MIT)
 
 uname: under vmdos, -r is vmdos's version and -v says "vmdos (DOS 7.10)"
-(INT 2Fh AX=5651h); on another DOS they are DOS's major and minor version.
+(INT 2Fh AX=5651h); on another DOS they are DOS's major and minor version. Without options
+it prints everything (-a) on the screen, only the name (-s) in a pipe or $(uname).
 
 Files are read and written as they are (binary); the screen and keyboard
 stay text, so lines end where they should.

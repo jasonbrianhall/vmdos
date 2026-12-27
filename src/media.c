@@ -404,7 +404,7 @@ static void help(void)
     pr("  vmspeed [386|50|full]     how fast DOS runs (/? lists the PCs it knows)");
     pr("  vmpower [/V]              how much battery is left");
     pr("  vmcache [/Z]              the disk caches");
-    pr("  uname [-a]                vmdos's version (ver: the same as uname -a)");
+    pr("  uname [-r]                vmdos's version (-r: only that; ver: the same)");
     pr("  reboot [2] [A:]           restart DOS on vmdos as it is (the PC isn't");
     pr("                            reset; drives stay): menu choice 2, from A:");
     pr("  reboot /hard              restart the whole PC (as Ctrl+Alt+Del)");
@@ -1065,7 +1065,7 @@ static void do_uname(int argc, char **argv)
         }
         if (f < 0) { pr("uname [-asnrvm]"); return; }
     }
-    if (!f) f = 1;
+    if (!f) f = 31;                                                  /* as C:\BIN's on the screen: all of it */
     char h[64], b[200] = "";
     host_name(h, sizeof h);
     const char *v[5] = { "DOS", h, vmdos_version(), "vmdos", "i686" };

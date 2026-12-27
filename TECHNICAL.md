@@ -672,11 +672,11 @@ backslash; quote names with spaces, except after cd):
     vmtemp [cool|auto|off]     what VMTEMP shows and sets
     vmsb [16|pro], vmsb out [N|hdmi|usb...], vmsb mic, vmsb boost N   the Sound Blaster, outputs, microphone level
     vmvolume, vmmic, vmspeed, vmpower [/V], vmcache [/Z]   as in DOS
-    uname [-asnrvm], ver       vmdos's version (ver: uname -a)
+    uname [-asnrvm], ver       vmdos's version (all of it without options; ver: the same)
     reboot [n] [A:|B:]         soft restart: DOS again on vmdos as it is (menu choice n, or a floppy)
     reboot /hard               restart the whole PC, as Ctrl+Alt+Del
 
-`uname -r` in C:\BIN gives vmdos's version too (`uname -a`: `FreeDOS pc v20261226a vmdos
+`uname -r` in C:\BIN gives vmdos's version too (`uname -a`, or just `uname` on the screen: `FreeDOS pc v20261226a vmdos
 (DOS 7.10) i686`), from INT 2Fh AX=5651h: up to CX bytes at ES:DI, NUL-ended; CX = its
 length, BX = 'VM'.
 

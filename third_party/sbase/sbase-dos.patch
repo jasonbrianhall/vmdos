@@ -366,6 +366,31 @@ index 637a7d5..67dc777 100644
  		break;
  	case 'T':
  		times[0].tv_sec = estrtonum(EARGF(usage()), 0, LLONG_MAX);
+diff --git a/uname.c b/uname.c
+index 122c172..58dae56 100644
+--- a/uname.c
++++ b/uname.c
+@@ -2,6 +2,7 @@
+ #include <sys/utsname.h>
+ 
+ #include <stdio.h>
++#include <unistd.h>
+ 
+ #include "util.h"
+ 
+@@ -43,6 +44,12 @@ main(int argc, char *argv[])
+ 	if (argc)
+ 		usage();
+ 
++#ifdef __DJGPP__
++	/* no options, on the screen: all of it, vmdos's version too; in a
++	   pipe or $(uname) just the name, as scripts expect */
++	if (!(sflag || nflag || rflag || vflag || mflag) && isatty(1))
++		mflag = nflag = rflag = sflag = vflag = 1;
++#endif
+ 	if (uname(&u) < 0)
+ 		eprintf("uname:");
+ 
 diff --git a/which.c b/which.c
 index abd030e..ac1f267 100644
 --- a/which.c
