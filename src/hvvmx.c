@@ -42,6 +42,7 @@
 #define S_CPL     0x4CB
 #define S_EFER    0x4D0
 #define S_CR4     0x548
+#define S_CR2     0x640
 #define S_CR3     0x550
 #define S_CR0     0x558
 #define S_DR7     0x560
@@ -591,7 +592,16 @@ void vmx_run(u8 *shadow, u32 *g)
     vpid_flush = 0;
 
     u32 r[7] = { V32(S_RAX), g[0], g[1], g[2], g[3], g[4], g[5] };
-    if (vmx_enter(r, launched)) {
+    /* CR2 isn't in the VMCS: VT-x leaves it to us (AMD-V's VMCB has it).
+       Without this a #PF hv.c raises for the guest (a page DOS needs that
+       Windows hasn't mapped yet) told of some old address, and one of our
+       own in between left ours there. */
+    __asm__ volatile("mov %0,%%cr2" :: "r"(V32(S_CR2)));
+    int failed = vmx_enter(r, launched);
+    u32 cr2;
+    __asm__ volatile("mov %%cr2,%0" : "=r"(cr2));
+    V64(S_CR2) = cr2;
+    if (failed) {
         u32 e = vmread(INSN_ERR);
         V32(C_EXIT) = X_FAIL; V64(C_INFO1) = 0x10000 | e; V64(C_INFO2) = 0;
         V64(C_EXITINT) = 0;
