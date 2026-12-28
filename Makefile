@@ -933,7 +933,7 @@ desk: watcom
 .PHONY: desk
 
 .PHONY: FORCE all iso efi esp vdi run run-hv run-iso run-efi run-efi-app run-usb run-bios clean
--include $(OBJS:.o=.d)
+-include $(OBJS:.o=.d) $(KDOS_OBJS:.o=.d) $(LWEXT4_OBJS:.o=.d)
 
 # ---- loadable modules (.VMD: src/vmd.h, src/module.cpp, modules/) ----
 # Each is one relocatable object (ld -r) with vmdlib and libgcc in it; on C:

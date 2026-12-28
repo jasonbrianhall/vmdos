@@ -373,7 +373,7 @@ static_assert(offsetof(direntry_lfn,LDIR_Name3) == 0x1C,"Oops");
 class imageDisk;
 class fatDrive : public DOS_Drive {
 public:
-	void vmdos_forget_fat(void) { curFatSect = 0xffffffff; }   /* vmdos: INT 13h wrote to the disk (drive_fat.cpp) */
+	void vmdos_forget_fat(void) { curFatSect = 0xffffffff; freeKnown = false; dirBufN = 0; dirCcmClust = 0; }   /* vmdos: INT 13h wrote to the disk (drive_fat.cpp) */
 #if !defined(OSFREE)
 	fatDrive(const char * sysFilename, uint32_t bytesector, uint32_t cylsector, uint32_t headscyl, uint32_t cylinders, std::vector<std::string> &options);
 	fatDrive(imageDisk *sourceLoadedDisk, std::vector<std::string> &options);
@@ -504,6 +504,17 @@ private:
 
 	uint8_t fatSectBuffer[SECTOR_SIZE_MAX * 2] = {};
 	uint32_t curFatSect = 0;
+	/* vmdos: the free clusters, counted once and then kept (a big partition's
+	   FAT is long to go through, and programs ask often); a piece of the
+	   directory being searched, and how far down its clusters that is */
+	uint32_t freeClusters = 0;
+	bool freeKnown = false;
+	uint32_t countFreeClusters(void);
+	uint8_t dirBuf[16 * 512];
+	uint32_t dirBufSect = 0, dirBufN = 0;
+	void readDirSector(uint32_t sect, uint32_t left, void *data);
+	clusterChainMemory dirCcm;
+	uint32_t dirCcmClust = 0;
 
 	DOS_Drive_Cache labelCache;
 public:

@@ -969,7 +969,7 @@ struct DOS_Block {
         uint16_t dpb_size = 0x21; // bytes per DPB entry (MS-DOS 4.x-6.x size)
         uint16_t mediaid_offset = 0x17; // media ID offset in DPB (MS-DOS 4.x-6.x case)
     } tables;
-    uint16_t loaded_codepage = 0;
+    uint16_t loaded_codepage = 437;   /* vmdos: the PC's own; 0 is none, and Windows Setup wants one that is */
 #if !defined(OSFREE)
     bool set_jdosv_enabled = false;
     bool set_kdosv_enabled = false;

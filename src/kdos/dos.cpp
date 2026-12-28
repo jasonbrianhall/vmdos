@@ -1904,6 +1904,21 @@ static Bitu DOS_21Handler(void) {
 				reg_ax = 0;
 				CALLBACK_SCF(false);
 				break;
+            } else {                            /* vmdos: another country's information */
+				uint16_t c = reg_al==0xff?reg_bx:reg_al;
+				bool known = c == countryNo;
+				for (auto &i : COUNTRY_INFO) if (i.country_number == c) known = true;
+				if (known) {
+					DOS_SetCountry(c);
+					MEM_BlockWrite(SegPhys(ds)+reg_dx,dos.tables.country,0x18);
+					DOS_SetCountry(countryNo);
+					reg_ax = c<0xff?c:0xff;
+					reg_bx = c;
+					CALLBACK_SCF(false);
+					break;
+				}
+				dos.errorcode = DOSERR_FILE_NOT_FOUND;
+				reg_ax = dos.errorcode;
             }
             CALLBACK_SCF(true);
             break;
@@ -2933,7 +2948,9 @@ static Bitu DOS_21Handler(void) {
                         CALLBACK_SCF(false);
                         break;
                     default:
-                        E_Exit("DOS:0x65:Unhandled country information call %2X",reg_al);   
+                        DOS_SetError(DOSERR_FUNCTION_NUMBER_INVALID);   /* vmdos: not a reason to stop the PC */
+                        reg_ax = dos.errorcode;
+                        CALLBACK_SCF(true);
                 }
                 break;
             }
@@ -2949,6 +2966,10 @@ static Bitu DOS_21Handler(void) {
 #if !defined(OSFREE)
                 case 2:
                 {
+                    if (reg_bx == dos.loaded_codepage) {   /* vmdos: the one it is */
+                        CALLBACK_SCF(false);
+                        break;
+                    }
 #if defined(USE_TTF)
                     if (!ttf.inUse)
 #endif

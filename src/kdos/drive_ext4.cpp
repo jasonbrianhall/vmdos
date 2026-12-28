@@ -744,6 +744,22 @@ again:
     if (!stat_follow(p, st)) goto again;
     uint32_t ty = st.mode & EXT4_INODE_MODE_TYPE_MASK;
     if (ty != EXT4_INODE_MODE_DIRECTORY && ty != EXT4_INODE_MODE_FILE) goto again;
+    /* A link to a directory this search is already in (/usr/bin/X11 -> .,
+       link -> /): not listed, or a program that looks through the whole
+       drive goes round in it. It can still be used by name. */
+    if (ty == EXT4_INODE_MODE_DIRECTORY && strcmp(dir_entcopy, ".") && strcmp(dir_entcopy, "..")) {
+        Ext4Stat l;
+        if (lstat(p, l) && (l.mode & EXT4_INODE_MODE_TYPE_MASK) == EXT4_INODE_MODE_SOFTLINK) {
+            bool loop = false;
+            size_t top = strlen(mp);
+            for (size_t e = p.rfind('/'); !loop && e != std::string::npos && e + 1 >= top; e = p.rfind('/', e - 1)) {
+                Ext4Stat up;
+                if (stat_follow(e + 1 <= top ? std::string(mp) : p.substr(0, e), up) && up.ino == st.ino) loop = true;
+                if (!e || e + 1 <= top) break;
+            }
+            if (loop) goto again;
+        }
+    }
     uint8_t find_attr = (uint8_t)dos_attr(st, ldir_entcopy);
     if (!strcmp(dir_entcopy, ".") || !strcmp(dir_entcopy, "..")) find_attr &= ~DOS_ATTR_HIDDEN;
     if (~srch_attr & (find_attr & (DOS_ATTR_HIDDEN | DOS_ATTR_SYSTEM | DOS_ATTR_DIRECTORY))) goto again;

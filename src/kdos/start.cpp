@@ -51,6 +51,8 @@ public:
     }
     Int13Status Read_AbsoluteSector(uint32_t s, void *data) override
     { return kh_disk_read(s, 1, data) ? Int13Status::SectorNotFound : Int13Status::NoError; }
+    Int13Status Read_Many(uint32_t s, uint32_t n, uint8_t *data) override
+    { return kh_disk_read(s, n, data) ? Int13Status::SectorNotFound : Int13Status::NoError; }
     Int13Status Write_AbsoluteSector(uint32_t s, const void *data) override
     { return kh_disk_write(s, 1, data) ? Int13Status::WriteProtected : Int13Status::NoError; }
 };

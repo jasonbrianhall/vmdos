@@ -110,6 +110,11 @@ class imageDisk {
 		virtual Int13Status Read_Sector(uint32_t head,uint32_t cylinder,uint32_t sector,void * data,unsigned int req_sector_size=0);
 		virtual Int13Status Write_Sector(uint32_t head,uint32_t cylinder,uint32_t sector,const void * data,unsigned int req_sector_size=0);
 		virtual Int13Status Read_AbsoluteSector(uint32_t sectnum, void * data);
+		/* vmdos: n sectors at once */
+		virtual Int13Status Read_Many(uint32_t sectnum, uint32_t n, uint8_t *data) {
+			for (; n; n--, sectnum++, data += sector_size) { Int13Status e = Read_AbsoluteSector(sectnum, data); if (e != Int13Status::NoError) return e; }
+			return Int13Status::NoError;
+		}
 		virtual Int13Status Write_AbsoluteSector(uint32_t sectnum, const void * data);
 
 		virtual void UpdateFloppyType(void);

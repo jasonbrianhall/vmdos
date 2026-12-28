@@ -784,6 +784,45 @@ uint32_t fatDrive::getClustFirstSect(uint32_t clustNum)  const {
 	return ((clustNum - 2) * BPB.v.BPB_SecPerClus) + firstDataSector;
 }
 
+/* vmdos: how many are free. Every free-space call went through the whole FAT
+   an entry at a time, with a disk read for each of its sectors: on a disk of
+   some size the PC stood still for as long. */
+uint32_t fatDrive::countFreeClusters(void) {
+	if (freeKnown) return freeClusters;
+	uint32_t n = 0, i = 0;
+	static uint32_t buf[128 * 512 / 4];
+	if (fattype != FAT12 && !absolute && BPB.v.BPB_BytsPerSec == 512) {
+		const uint32_t per = fattype == FAT32 ? 128 : 256, end = CountOfClusters + 2;
+		const uint32_t fat = BPB.v.BPB_RsvdSecCnt + partSectOff;
+		uint32_t left = BPB.is_fat32() ? BPB.v32.BPB_FATSz32 : BPB.v.BPB_FATSz16;
+		for (uint32_t sect = 0, c = 0; c < end && left; ) {
+			uint32_t k = (end - c + per - 1) / per;
+			if (k > 128) k = 128;
+			if (k > left) k = left;
+			if (loadedDisk->Read_Many(fat + sect, k, (uint8_t *)buf) != Int13Status::NoError) break;
+			for (uint32_t j = 0; j < k * per && c < end; j++, c++)
+				if (c >= 2 && !(fattype == FAT32 ? buf[j] & 0x0FFFFFFFu : ((uint16_t *)buf)[j])) n++;
+			sect += k; left -= k;
+		}
+	} else
+		for (i = 0; i < CountOfClusters; i++) if (!getClusterValue(i + 2)) n++;
+	freeClusters = n;
+	freeKnown = true;
+	return n;
+}
+
+/* vmdos: a directory's sector, with up to 15 after it (left: to its cluster's end) */
+void fatDrive::readDirSector(uint32_t sect, uint32_t left, void *data) {
+	if (absolute || BPB.v.BPB_BytsPerSec != 512 || !left) { readSector(sect, data); return; }
+	if (sect < dirBufSect || sect >= dirBufSect + dirBufN) {
+		uint32_t n = left > 16 ? 16 : left;
+		dirBufN = 0;
+		if (loadedDisk->Read_Many(sect, n, dirBuf) != Int13Status::NoError) { readSector(sect, data); return; }
+		dirBufSect = sect; dirBufN = n;
+	}
+	memcpy(data, dirBuf + (sect - dirBufSect) * 512, 512);
+}
+
 uint32_t fatDrive::getClusterValue(uint32_t clustNum) {
 	uint32_t fatoffset=0;
 	uint32_t fatsectnum;
@@ -891,6 +930,13 @@ void fatDrive::setClusterValue(uint32_t clustNum, uint32_t clustValue) {
 		if (fattype==FAT12)
 			readSector(fatsectnum+1, &fatSectBuffer[BPB.v.BPB_BytsPerSec]);
 		curFatSect = fatsectnum;
+	}
+
+	dirCcmClust = 0;
+	if (freeKnown) {
+		const uint32_t was = getClusterValue(clustNum), is = clustValue & (fattype == FAT12 ? 0xFFFu : fattype == FAT16 ? 0xFFFFu : 0x0FFFFFFFu);
+		if (!was && is) freeClusters--;
+		else if (was && !is) freeClusters++;
 	}
 
 	switch(fattype) {
@@ -1252,6 +1298,7 @@ uint8_t fatDrive::readSector(uint32_t sectnum, void * data) {
 }
 
 uint8_t fatDrive::writeSector(uint32_t sectnum, void * data) {
+	if (sectnum >= dirBufSect && sectnum < dirBufSect + dirBufN) dirBufN = 0;
 	if (absolute) return Write_AbsoluteSector(sectnum, data);
     assert(!IS_PC98_ARCH);
 #ifdef OLD_CHS_CONVERSION
@@ -2574,15 +2621,9 @@ void fatDrive::fatDriveInit(const char *sysFilename, uint32_t bytesector, uint32
 #endif
 
 bool fatDrive::AllocationInfo32(uint32_t * _bytes_sector,uint32_t * _sectors_cluster,uint32_t * _total_clusters,uint32_t * _free_clusters) {
-	uint32_t countFree = 0;
-	uint32_t i;
-
 	if (unformatted) return false;
 
-	for(i=0;i<CountOfClusters;i++) {
-		if(!getClusterValue(i+2))
-			countFree++;
-	}
+	uint32_t countFree = countFreeClusters();
 
 	*_bytes_sector = getSectSize();
 	*_sectors_cluster = BPB.v.BPB_SecPerClus;
@@ -2604,13 +2645,7 @@ bool fatDrive::AllocationInfo(uint16_t *_bytes_sector, uint8_t *_sectors_cluster
 		return false;
 	}
 	else {
-		uint32_t countFree = 0;
-		uint32_t i;
-
-		for(i=0;i<CountOfClusters;i++) {
-			if(!getClusterValue(i+2))
-				countFree++;
-		}
+		uint32_t countFree = countFreeClusters();
 
 		/* FAT12/FAT16 should never allow more than 0xFFF6 clusters and partitions larger than 2GB */
 		*_bytes_sector = (uint16_t)getSectSize();
@@ -3104,7 +3139,7 @@ static bool VolumeLabelCmp(const char* label11, const char* pattern)
 bool fatDrive::FindNextInternal(uint32_t dirClustNumber, DOS_DTA &dta, direntry *foundEntry) {
 	if (unformatted) return false;
 
-	clusterChainMemory dir_ccm;
+	if (dirCcmClust != dirClustNumber) { dirCcm = clusterChainMemory(); dirCcmClust = dirClustNumber; }   /* vmdos: kept from call to call */
 	bool sectbuf_valid = false;
 	uint32_t sectbuf_sector = 0;
 	direntry sectbuf[MAX_DIRENTS_PER_SECTOR]; /* 16 directory entries per 512 byte sector */
@@ -3132,6 +3167,16 @@ bool fatDrive::FindNextInternal(uint32_t dirClustNumber, DOS_DTA &dta, direntry 
 	lfnRange.clear();
 
 nextfile:
+	/* vmdos: a directory full to its last entry (65536) has no end mark, and
+	   the 16-bit position went round to its start, for ever */
+	if (dirPos == 0xFFFF) {
+		if (lfn_filefind_handle<LFN_FILEFIND_MAX) {
+			dpos[lfn_filefind_handle]=0;
+			dnum[lfn_filefind_handle]=0;
+		}
+		DOS_SetError(DOSERR_NO_MORE_FILES);
+		return false;
+	}
 	logentsector = (uint32_t)((size_t)dirPos / dirent_per_sector);
 	entryoffset = (uint32_t)((size_t)dirPos % dirent_per_sector);
 
@@ -3156,7 +3201,7 @@ nextfile:
 			sectbuf_valid = true;
 		}
 	} else {
-		tmpsector = getAbsoluteSectFromChain(dirClustNumber, logentsector, &dir_ccm);
+		tmpsector = getAbsoluteSectFromChain(dirClustNumber, logentsector, &dirCcm);
 		/* A zero sector number can't happen */
 		if(tmpsector == 0) {
 			if (lfn_filefind_handle<LFN_FILEFIND_MAX) {
@@ -3169,7 +3214,7 @@ nextfile:
 
 		if (!sectbuf_valid || sectbuf_sector != tmpsector) {
 			//LOG_MSG("read %lu",(unsigned long)tmpsector);
-			readSector(tmpsector,sectbuf);
+			readDirSector(tmpsector,BPB.v.BPB_SecPerClus - logentsector % BPB.v.BPB_SecPerClus,sectbuf);
 			sectbuf_sector = tmpsector;
 			sectbuf_valid = true;
 		}
@@ -3622,7 +3667,7 @@ bool fatDrive::addDirectoryEntry(uint32_t dirClustNumber, const direntry& useEnt
 					if (len < LFN_NAMELENGTH) lfnw[len++] = *scan&0xFF;
 				}
 			} else if (*(scan+1) && ((IS_PC98_ARCH && shiftjis_lead_byte(*scan&0xFF)) || (isDBCSCP() && isKanji1_gbk(*scan&0xFF)))) lead = true;
-			else if (dos.loaded_codepage != 437) {
+			else if (true) {   /* vmdos: 437 too: a long name is Unicode on the disk */
 				text[0]=*scan&0xFF;
 				text[1]=0;
 				lfnw[len++] = CodePageGuestToHostUTF16(uname,text)&&uname[0]!=0&&uname[1]==0 ? uname[0] : (uint16_t)((unsigned char)(*scan));
