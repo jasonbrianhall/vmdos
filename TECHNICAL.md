@@ -1572,7 +1572,10 @@ V86 mode goes on where the VM left off. DOS isn't restarted.
   AX=3306h). While Windows pages, the shell's DOS sees memory through
   Windows' tables; a buffer page that isn't there yet is faulted in first
   (`kdos_buffer_fault`, `src/hv.c`), and "DOS used page ..., not mapped by
-  Windows" in the log means one that wasn't caught.
+  Windows" in the log means one that wasn't caught. The text screen is the
+  same: Windows leaves a DOS session's unmapped until it's touched, so DOS
+  and INT 10h raise that fault before they write (`screen_fault`; test:
+  `tests/v86page.asm`).
 - FreeDOS's kernel needs WIN31SUPPORT for Enhanced mode (`third_party/fdkernel`).
 
 `tests/wintake.asm` goes through the same steps as Windows (locked XMS by

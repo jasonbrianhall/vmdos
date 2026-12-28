@@ -262,12 +262,33 @@ static u8 *glin(u32 lin)
    0-1 MiB+64K is what the guest's page tables make of it. */
 static int gview;
 static u8 gview_absent[(GUEST_TOP + 0xFFF) >> 12];
+static u32 gview_gpa[(GUEST_TOP + 0xFFF) >> 12];              /* the guest-physical page each shows */
+
+/* What the host sees at guest-physical page gpa (below 2 MiB). A page of
+   the VGA window that is trapped (the planes are there: not present) would
+   fault in vmdos itself: the VM's RAM behind it instead. */
+static u64 gview_entry(u32 gpa)
+{
+    u64 e = hv_host_pt0()[gpa >> 12];
+    return (e & 1) || gpa >= GUEST_TOP ? e : guest_phys(gpa) | 7;
+}
+/* map_page (cpu.c) while the BIOS code runs in the guest's view: a mode set
+   puts the text memory back at B8000h, say, and clears it at once. */
+void hv_gview_remap(u32 lin)
+{
+    if (!gview) return;
+    for (u32 i = 0; i < (GUEST_TOP + 0xFFF) >> 12; i++)
+        if (gview_gpa[i] == (lin & ~0xFFFu)) {
+            gview_pt[i] = gview_entry(gview_gpa[i]) & ~0x20ull;
+            __asm__ volatile("invlpg (%0)" :: "r"(i << 12) : "memory");
+        }
+}
 static int gview_begin(void)
 {
     if (gview || !(V32(S_CR0) & 0x80000000u)) return 0;
     u32 cr4 = V32(S_CR4);
     if (cr4 & 0x20) return -1;
-    u64 *pt0 = hv_host_pt0();
+    u64 *pt0 = hv_host_pt0();                                  /* (512 entries: the rest as they are) */
     /* Every BIOS call (each INT 13h sector read DOS asks for) comes
        through here, so this is gwalk() unrolled: linear 0-1 MiB+64K is
        all under the guest's first PDE, read once, then its page table
@@ -285,12 +306,14 @@ static int gview_begin(void)
            in its DOS sessions to catch the first touch): the VM's own page
            at that address, where the write would go once it is mapped.
            The host must never fault on the guest's behalf. */
-        u64 e = pt0[i];
+        u64 e = gview_entry(i << 12);
         u32 gpa = 0, ok = 0;
+        gview_gpa[i] = i << 12;
         if (big) { gpa = (pde & 0xFFC00000u) | (i << 12); ok = 1; }
         else if (gpt && (gpt[i] & 1)) { gpa = gpt[i] & ~0xFFFu; ok = 1; }
         if (ok) {
-            if (gpa < 0x200000) e = pt0[gpa >> 12];             /* as the VM sees it (A20, VGA window) */
+            gview_gpa[i] = gpa;
+            if (gpa < 0x200000) e = gview_entry(gpa);           /* as the VM sees it (A20, VGA window) */
             else { u8 *p = gpa_ptr(gpa); if (p) e = (u32)(uintptr_t)p | 7; }
         }
         gview_absent[i] = !ok;
@@ -575,10 +598,31 @@ static int page_fault_for(u32 lin, u32 len, int write)
     }
     return 0;
 }
+/* DOS or the BIOS is about to write to the text screen, and the guest has no
+   page there: Windows leaves a DOS session's out until it's touched, and
+   gives it the real one or one of its own (a session in a window) then. */
+static int screen_fault(void)
+{
+    static u32 at, tries;
+    u8 *m = glin(0x449), *o = glin(0x44E), *o1 = glin(0x44F);
+    if (!(V32(S_CR0) & 0x80000000u) || !m || !o || !o1 || (*m > 3 && *m != 7)) return 0;   /* not a text mode */
+    u32 a = (*m == 7 ? 0xB0000 : 0xB8000) + (*o | *o1 << 8), here = V32(S_CS + 8) + V32(S_RIP);
+    for (u32 p = a & ~0xFFFu; p < a + 4000 && p < 0xC0000; p += 4096) {
+        if (gpage_ok(p, 1)) continue;
+        if (at != here) { at = here; tries = 0; }
+        if (++tries > 4) return 0;                                /* the guest won't have it: on without */
+        V64(S_CR2) = p < a ? a : p;
+        V64(C_EVENT) = 14 | EV_EXC | EV_ERR | EV_VALID | (u64)(6u | (gpage_ok(p, 0) ? 1u : 0u)) << 32;
+        return 1;
+    }
+    tries = 0;
+    return 0;
+}
 static int kdos_buffer_fault(struct regs *r)
 {
     if (page_fault_for(LIN(r->ss, SP(r)), 6, 1)) return 1;
-    if (!kdos_is_int21(r)) return 0;
+    if (!kdos_is_int21(r)) return screen_fault();                 /* INT 29h, the shell */
+    if ((AH(r) && AH(r) <= 0x0C) || AH(r) == 0x3F || AH(r) == 0x40) if (screen_fault()) return 1;   /* CON */
     u32 dsdx = LIN(r->v86_ds, DX(r)), dssi = LIN(r->v86_ds, SI(r)), esdi = LIN(r->v86_es, DI(r)), esbx = LIN(r->v86_es, BX(r));
     switch (AH(r)) {
     case 0x3F: return page_fault_for(dsdx, CX(r), 1);                            /* read */
@@ -618,6 +662,7 @@ static void gview_missed(const struct regs *r)
 /* "HLT; db id" at F000:xxxx? Then run the service. 1 if it was one. */
 static int win_is_gone(void);
 static int leaving;                    /* back to V86 mode after this exit */
+static int screen_fault(void);
 static int hv_reset_done;              /* hv_restart_floppy: the VM restarted inside a BIOS call */
 static int bios_stub(void)
 {
@@ -649,6 +694,8 @@ static int bios_stub(void)
                     CX(&r), DX(&r), r.v86_es, r.v86_ds, SI(&r), DI(&r));
     }
     if (id == 0x16 && win_is_gone()) return 1;                    /* V86 mode runs this stub instead */
+    if (id == 0x10 && (AH(&r) == 0 ? (AL(&r) & 0x7F) <= 3 || (AL(&r) & 0x7F) == 7 : (AH(&r) >= 6 && AH(&r) <= 0x0A) || AH(&r) == 0x0E || AH(&r) == 0x13))
+        if (screen_fault()) return 1;                             /* INT 10h: text written */
     if (buffer_fault(&r, id)) return 1;                           /* the guest maps the page, then INT 13h again */
     int res = bios_service(&r, id, 1);
     if (hv_reset_done) { hv_reset_done = 0; return 1; }       /* VMFD /BOOT: the VM restarted, its registers are new */

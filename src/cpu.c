@@ -156,6 +156,7 @@ static void map_page64(u32 lin, u64 phys, u32 flags)
     if (pae) ((u64 *)pt_for(lin))[(lin >> 12) & 511] = (phys & ~0xFFFull) | flags;
     else ((u32 *)pt_for(lin))[(lin >> 12) & 1023] = ((u32)phys & ~0xFFFu) | flags;
     if (hv_map_hook && lin < (10u << 20)) hv_map_hook(lin);
+    if (pde0_temp_on && lin < 0x200000) { void hv_gview_remap(u32 lin); hv_gview_remap(lin); }
 }
 
 int v3_map_own;                        /* voodoo3: v3.c maps the VGA's window itself */
