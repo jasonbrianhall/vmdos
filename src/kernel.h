@@ -389,7 +389,7 @@ void hv_dump_here(const char *why);
 void hv_dump_lin(u32 a, u32 len);           /* VMHV: code and stack at the guest's CS:EIP, for vgalog */           /* VMHV: the guest is in protected mode, at CS:EIP */
 int hv_start(int key);                        /* only returns on failure: an error code */
 int hv_win_prepare(char *msg, u32 max);       /* Windows 3.x starts: 0 the VM can take DOS over, else why not */
-u32 hv_win_enter(struct regs *r, int iflag);  /* DOS as it is, into the VM; back (r new, its flags) when Windows returns the CPU */
+u32 hv_win_enter(struct regs *r, int iflag, int std);  /* DOS as it is, into the VM; back (r new, its flags) when Windows returns the CPU */
 int hv_win_leave(void);                       /* called in the VM: 0, and hv_win_enter returns after this BIOS call */
 void hv_win_done(void);                       /* Windows has ended */
 void hv_hotkey(void);                         /* Ctrl+Alt+End */

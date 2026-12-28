@@ -542,6 +542,8 @@ static int buffer_fault(struct regs *r, int id)
 }
 
 /* "HLT; db id" at F000:xxxx? Then run the service. 1 if it was one. */
+static int win_is_gone(void);
+static int leaving;                    /* back to V86 mode after this exit */
 static int hv_reset_done;              /* hv_restart_floppy: the VM restarted inside a BIOS call */
 static int bios_stub(void)
 {
@@ -572,6 +574,7 @@ static int bios_stub(void)
             kprintf("hole: BIOS %02x AX=%04x BX=%04x CX=%04x DX=%04x ES=%04x DS=%04x SI=%04x DI=%04x\n", id, AX(&r), BX(&r),
                     CX(&r), DX(&r), r.v86_es, r.v86_ds, SI(&r), DI(&r));
     }
+    if (id == 0x16 && win_is_gone()) return 1;                    /* V86 mode runs this stub instead */
     if (buffer_fault(&r, id)) return 1;                           /* the guest maps the page, then INT 13h again */
     int res = bios_service(&r, id, 1);
     if (hv_reset_done) { hv_reset_done = 0; return 1; }       /* VMFD /BOOT: the VM restarted, its registers are new */
@@ -1137,12 +1140,14 @@ static void hole_make(void)
 /* The VM's machine as at power-on: vmdos's devices and BIOS reset, its
    extended memory cleared, the upper memory area empty and the video ROM
    at C000h as the VM has them. */
-static int takeover;                          /* the VM runs the DOS V86 mode had (hv_win_enter) */
+static int takeover;                          /* the VM runs the DOS V86 mode had (hv_win_enter): 1 Enhanced mode, 2 Standard */
+static int win_ran;                           /* ... and protected mode has been seen, or time enough for it */
+static u32 win_t0;
 void xms_pool(u8 *mem, u32 len, u32 gpa);
 void xms_pool_off(void);
 static void vm_reset_machine(void)
 {
-    takeover = 0;                                                 /* (restarted while Windows ran: VMHV's from now on) */
+    takeover = 0;
     xms_pool_off();
     disk_flush();
     rlock_take(&sound_lock);                     /* the helper CPU's render */
@@ -1261,12 +1266,32 @@ int hv_start(int key)
 }
 
 /* Run the VM. Returns only when Windows gives the CPU back (hv_win_leave). */
-static int leaving;
+/* Windows ended without a word (no AX=1, no INT 2Fh 1606h)? In Enhanced
+   mode the CPU isn't in real mode again until Windows is done with it: DOS
+   looking at the keyboard there is DOS on its own, and goes back to V86
+   mode. (Standard mode runs DOS programs in real mode: 1606h only.) */
+static int win_is_gone(void)
+{
+    if (takeover != 1 || !win_ran || (V32(S_CR0) & 1)) return 0;
+    kprintf("VMHV: Windows is gone without giving the CPU back\n");
+    xms_pool_off();
+    leaving = 1;
+    return 1;
+}
 static void hv_loop(void)
 {
     for (;;) {
         if (hv_force) force_exit();
-        if (soft_boot_req && usb_quiet() && !disk_busy() && !hd_busy()) hv_soft_boot();
+        if (soft_boot_req && usb_quiet() && !disk_busy() && !hd_busy()) {
+            if (takeover) {                                       /* restarted while Windows ran: in V86 mode, as DOS was */
+                wr16(0x7C00, 0xFEEB);                             /* (v86.c does it on the way out; till then DOS stands still) */
+                put_seg(S_CS, 0); put_seg(S_SS, 0);
+                V32(S_RIP) = 0x7C00; V32(S_RSP) = 0x7C00; V32(S_RFLAGS) = 2;
+                return;
+            }
+            hv_soft_boot();
+        }
+        if (takeover && !win_ran && ((V32(S_CR0) & 1) || ticks - win_t0 > 3000)) win_ran = 1;
         if (debug_level >= 3 && !v3_on) {                         /* debug=3: the text screen to the log, every 20 s */
             static u32 last_dump;
             if (ticks - last_dump >= 20000) {
@@ -1463,7 +1488,7 @@ static void win_upper(int on)
     tlb_flush();
 }
 
-u32 hv_win_enter(struct regs *r, int iflag)
+u32 hv_win_enter(struct regs *r, int iflag, int std)
 {
     kprintf("VMHV: Windows takes the CPU: DOS goes on in the virtual machine (%s, %u MB)\n", vmx ? "Intel VT-x" : "AMD-V", VM_TOP >> 20);
     disk_flush();
@@ -1473,7 +1498,9 @@ u32 hv_win_enter(struct regs *r, int iflag)
     guest_a20(1);                                                 /* Windows 3.1 counts on it before it asks */
     menu_key = 0;
     vm_go(r);
-    takeover = 1;
+    takeover = std ? 2 : 1;
+    win_ran = 0;
+    win_t0 = ticks;
     V32(S_RFLAGS) = (r->eflags & 0x0CD5u) | 2 | (iflag ? EFL_IF : 0);
 
     hv_loop();

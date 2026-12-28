@@ -9,6 +9,8 @@
 ;   WINTAKE T    takes the CPU as Standard mode does and exits, leaving DOS in
 ;                the VM: JEMM386 LOAD, CWSDPMI programs and so on can run there
 ;   WINTAKE U    gives it back
+;   WINTAKE A    Enhanced mode, but ends without giving the CPU back: DOS's
+;                prompt has to be in V86 mode again all the same
 ;
 ; Prints a line per step and "ALL OK" or "FAILED: n". Run it twice: the
 ; second time goes the same way.
@@ -41,7 +43,11 @@ start:  mov ax, cs                      ; stack in the segment, memory above it 
         mov di, 0x1606
         cmp al, 'U'
         je .only
-        cmp al, 'S'
+        cmp al, 'A'
+        jne .notab
+        mov byte [aband], 1
+        jmp .go
+.notab: cmp al, 'S'
         jne .arg
         mov byte [std], 1
         jmp .go
@@ -220,6 +226,8 @@ start:  mov ax, cs                      ; stack in the segment, memory above it 
         check m_file2
 
         ; ---- and back ----
+        cmp byte [aband], 0
+        jne near quit
         cmp byte [std], 0
         jne .end
         cli
@@ -504,6 +512,7 @@ gdt:    dq 0
         dw 0xFFFF, 0, 0x9200, 0         ; 18h: 64 KB
 
 std:    db 0
+aband:  db 0
 had_emm: db 0
 bad:    dw 0
 xms:    dd 0

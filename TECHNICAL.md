@@ -1562,6 +1562,9 @@ V86 mode goes on where the VM left off. DOS isn't restarted.
 - VMEMS.SYS hides its device name meanwhile. There is no EMS/UMB import
   (IOCTL read) and no VCPI: Windows finds no EMM386 and does EMS itself.
 - Standard mode (`WIN /S`) is in real mode as soon as 1605h returns.
+- However Windows ends, DOS is in V86 mode again: if it says nothing (a
+  crash), the first look at the keyboard from real mode does it (Enhanced
+  mode). A soft restart while it runs boots DOS in V86 mode too.
 - `shell=kernel` doesn't have this: it loads no VMXMS.SYS.
 - FreeDOS's kernel needs WIN31SUPPORT for Enhanced mode (`third_party/fdkernel`).
 

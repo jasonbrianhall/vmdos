@@ -69,7 +69,7 @@ win_start:
         pop ds
         mov si, win_cpu
         jmp .out
-.std:   mov bx, 1                       ; Standard mode: real mode from here on
+.std:   mov bx, 4                       ; Standard mode: real mode from here on
         call vmdos
 .out:   pop es
         pop bx

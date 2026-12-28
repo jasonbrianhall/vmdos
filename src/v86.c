@@ -385,8 +385,8 @@ void speed_call(struct regs *r)
 
 /* INT 2Fh AX=5659h, from VMXMS.SYS (straight to the BIOS stub: V86 mode and
    the VM both come here). BX=0: can Windows have the CPU? AX=0 yes, else
-   the reason as a $ string at ES:DI (CX bytes). 1: DOS as it is into the
-   VM, real mode; returns there. 2: back to V86 mode. 3: Windows has ended.
+   the reason as a $ string at ES:DI (CX bytes). 1 (Standard mode: 4): DOS as it
+   is into the VM, real mode; returns there. 2: back to V86 mode. 3: Windows has ended.
    BX=564Dh on return: this is vmdos. */
 int win_api(struct regs *r)
 {
@@ -402,10 +402,10 @@ int win_api(struct regs *r)
             for (; msg[n] && n + 4u < CX(r); n++) wr8(a + n, (u8)msg[n]);
             wr8(a + n, 13); wr8(a + n + 1, 10); wr8(a + n + 2, '$');
         }
-    } else if (fn == 1) {
+    } else if (fn == 1 || fn == 4) {
         if (!hv_active) {
             iret16(r, 0);                             /* the VM goes on where this call returns */
-            set_guest_flags(r, hv_win_enter(r, vif));
+            set_guest_flags(r, hv_win_enter(r, vif, fn == 4));
             return BIOS_SWITCH;                       /* r is where the VM left off */
         }
     } else if (fn == 2) {
