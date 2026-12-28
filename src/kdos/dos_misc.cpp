@@ -98,9 +98,25 @@ void DOS_DelMultiplexHandler(MultiplexHandler * handler) {
 	}
 }
 
+/* vmdos: its own calls (AX=56xxh). In V86 mode the monitor takes them off
+   INT 2Fh before they get here; in the VM (VMHV, Windows 3.x) nobody does, so
+   programs that can't call vmdos's BIOS directly (SSH, SFTP and SCP, through
+   DPMI) had no network there. kdos_host.c kh_vm_int2f. */
+extern "C" int kh_vm_int2f(uint32_t *r, uint16_t *ds, uint16_t *es);
+static bool VMDOS_Multiplex(void) {
+	if (reg_ah != 0x56) return false;
+	uint32_t r[6] = { reg_eax, reg_ebx, reg_ecx, reg_edx, reg_esi, reg_edi };
+	uint16_t d = (uint16_t)SegValue(ds), e = (uint16_t)SegValue(es);
+	if (!kh_vm_int2f(r, &d, &e)) return false;
+	reg_eax = r[0]; reg_ebx = r[1]; reg_ecx = r[2]; reg_edx = r[3]; reg_esi = r[4]; reg_edi = r[5];
+	SegSet16(ds, d); SegSet16(es, e);
+	return true;
+}
+
 static Bitu INT2F_Handler(void) {
 	for(Multiplex_it it = Multiplex.begin();it != Multiplex.end();++it)
 		if( (*it)() ) return CBRET_NONE;
+	if (VMDOS_Multiplex()) return CBRET_NONE;
    
 	LOG(LOG_DOSMISC,LOG_DEBUG)("DOS:INT 2F Unhandled call AX=%4X",reg_ax);
 

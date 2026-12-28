@@ -134,6 +134,23 @@ void kh_win_hook(void)
     wr32(0xF0000u + next, rd32(0x2F * 4));
     wr32(0x2F * 4, 0xF000u << 16 | hook);
 }
+/* An INT 2Fh AX=56xxh that reached kdos in the VM: done as the BIOS's INT 2Fh
+   stub would (bios.c). Not those that restart DOS, start the VM or mount a
+   drive in kdos (it is in the middle of a call here): their programs call
+   the stub directly (dos/vmapi.inc, net/lib/vmapi.h). r: EAX EBX ECX EDX ESI EDI. */
+int kh_vm_int2f(u32 *r, u16 *ds, u16 *es)
+{
+    u8 fn = (u8)r[0];
+    if (!hv_active || fn == 0x46 || fn == 0x48 || fn == 0x52 || fn == 0x57 || fn == 0x59) return 0;
+    struct regs t;
+    memset(&t, 0, sizeof t);
+    t.eax = r[0]; t.ebx = r[1]; t.ecx = r[2]; t.edx = r[3]; t.esi = r[4]; t.edi = r[5];
+    t.v86_ds = *ds; t.v86_es = *es; t.eflags = EFL_VM | 2;
+    bios_service(&t, 0x2F, 0);
+    r[0] = t.eax; r[1] = t.ebx; r[2] = t.ecx; r[3] = t.edx; r[4] = t.esi; r[5] = t.edi;
+    *ds = (u16)t.v86_ds; *es = (u16)t.v86_es;
+    return 1;
+}
 int kh_a20(void) { return a20_on; }
 /* The monitor's EMS (ems.c), for kdos's EMMXXXX0 (dos_devices.cpp): pages
    (0: none, ems=0) and the INT 67h trap's offset in F000h, as VMEMS.SYS
