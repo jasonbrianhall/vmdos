@@ -156,7 +156,7 @@ static void realloc_kb(struct regs *r, u16 hd, u32 kb)
 void xms_call(struct regs *r)
 {
     u8 fn = AH(r);
-    BL(r) = 0;
+    if (fn != 0x0F && fn != 0x8F) BL(r) = 0;      /* those two: BX/EBX is the new size */
     dbg(2, "XMS %02x BX=%04x DX=%04x\n", fn, BX(r), DX(r));
     switch (fn) {
     case 0x00: AX(r) = 0x0300; BX(r) = 0x0001; DX(r) = 1; return;

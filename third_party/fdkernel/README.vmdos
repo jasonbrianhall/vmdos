@@ -1,0 +1,13 @@
+The FreeDOS kernel 2.46 (build 2046), GPL-2.0-or-later (COPYING), built with
+WIN31SUPPORT for Windows 3.1's 386 Enhanced mode. BETA: only used by
+make ... WIN31=1; other builds keep the stock kernel (tools/fetch-freedos.sh).
+Source: https://github.com/FDOS/kernel, tag ke2046, commit 5ffb550, unmodified.
+
+KERNEL.SYS is prebuilt by tools/build-fdkernel.sh (Open Watcom; 386, FAT32).
+
+It answers the calls (INT 2Fh AX=1605h-1607h) without which Windows stops at
+"Unsupported MS-DOS version". For VMHV 3 (FDCONFIG.SYS menu choice 3): in
+vmdos's own virtual-8086 mode Enhanced mode still can't take the CPU.
+Reported by others to need as well: SHARE loaded before WIN, and
+InDOSPolling=TRUE under [386Enh] in SYSTEM.INI. Windows for Workgroups 3.11 is
+reported not to work with it.
