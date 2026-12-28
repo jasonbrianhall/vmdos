@@ -261,6 +261,7 @@ static u8 *glin(u32 lin)
 /* While the BIOS code runs for a guest that pages, the host's linear
    0-1 MiB+64K is what the guest's page tables make of it. */
 static int gview;
+static u8 gview_absent[(GUEST_TOP + 0xFFF) >> 12];
 static int gview_begin(void)
 {
     if (gview || !(V32(S_CR0) & 0x80000000u)) return 0;
@@ -292,7 +293,8 @@ static int gview_begin(void)
             if (gpa < 0x200000) e = pt0[gpa >> 12];             /* as the VM sees it (A20, VGA window) */
             else { u8 *p = gpa_ptr(gpa); if (p) e = (u32)(uintptr_t)p | 7; }
         }
-        gview_pt[i] = e;
+        gview_absent[i] = !ok;
+        gview_pt[i] = e & ~0x20ull;                             /* (accessed: gview_missed looks) */
     }
     for (; i < 512; i++) gview_pt[i] = pt0[i];
     hv_swap_pde0((u32)(uintptr_t)gview_pt | 7);
@@ -340,12 +342,28 @@ static int real_or_v86(void) { return !(V32(S_CR0) & 1) || (V32(S_RFLAGS) & EFL_
 extern int kdos_on;
 int kdos_wanted(void);
 int kdos_hv_ud(struct regs *r);
+int kdos_is_cb(struct regs *r);
+int kdos_is_int21(struct regs *r);
 void kdos_boot(u32 *cs, u32 *eip, u32 *ss, u32 *esp);
+static u8 *glin(u32 lin);
+static int kdos_buffer_fault(struct regs *r);
+static void gview_missed(const struct regs *r);
 static int kdos_vm_ud(void)
 {
+    /* The guest pages (Windows): kdos sees its memory through its tables,
+       as the BIOS does; a page of a buffer that isn't there yet is the
+       guest's to bring in first (kdos can't be stopped half way). */
+    {   /* (Windows' own invalid opcodes in V86 code are many: a cheap look first) */
+        u32 a = (u32)V64(S_CS + 8) + (V32(S_RIP) & 0xFFFF);
+        u8 *p = glin(a), *q = glin(a + 1);
+        if (!p || !q || *p != 0xFE || *q != 0x38) return 0;
+    }
+    if (gview_begin()) return 0;
     struct regs r;
     get_regs(&r);
+    if (gview && kdos_is_cb(&r) && kdos_buffer_fault(&r)) return 1;
     if (!kdos_hv_ud(&r)) return 0;
+    if (gview) gview_missed(&r);
     put_regs(&r);
     return 1;
 }
@@ -539,6 +557,62 @@ static int buffer_fault(struct regs *r, int id)
         return 1;
     }
     return 0;
+}
+
+/* A page kdos is about to use that the guest hasn't mapped: a #PF at the
+   callback, as DOS's own code would take; it runs again after. By INT 21h
+   function: the buffers and names it reads and writes. */
+static int page_fault_for(u32 lin, u32 len, int write)
+{
+    if (!len) return 0;
+    if (len > 0x10000) len = 0x10000;
+    for (u32 a = lin & ~0xFFFu; a < lin + len && a < 0xA0000; a += 4096) {
+        u32 at = a < lin ? lin : a;
+        if (gpage_ok(at, write)) continue;
+        V64(S_CR2) = at;
+        V64(C_EVENT) = 14 | EV_EXC | EV_ERR | EV_VALID | (u64)(4u | (write ? 2u : 0u) | (gpage_ok(at, 0) ? 1u : 0u)) << 32;
+        return 1;
+    }
+    return 0;
+}
+static int kdos_buffer_fault(struct regs *r)
+{
+    if (page_fault_for(LIN(r->ss, SP(r)), 6, 1)) return 1;
+    if (!kdos_is_int21(r)) return 0;
+    u32 dsdx = LIN(r->v86_ds, DX(r)), dssi = LIN(r->v86_ds, SI(r)), esdi = LIN(r->v86_es, DI(r)), esbx = LIN(r->v86_es, BX(r));
+    switch (AH(r)) {
+    case 0x3F: return page_fault_for(dsdx, CX(r), 1);                            /* read */
+    case 0x40: return page_fault_for(dsdx, CX(r), 0);                            /* write */
+    case 0x09: case 0x39: case 0x3A: case 0x3B: case 0x3C: case 0x3D: case 0x41: /* a string or name */
+    case 0x43: case 0x4E: case 0x5A: case 0x5B: return page_fault_for(dsdx, 128, 0);
+    case 0x0F: case 0x10: case 0x13: case 0x14: case 0x15: case 0x16: case 0x17: /* FCBs */
+    case 0x21: case 0x22: case 0x27: case 0x28: case 0x0A: return page_fault_for(dsdx, 256, 1);
+    case 0x4B: return page_fault_for(dsdx, 128, 0) || page_fault_for(esbx, 32, 1);
+    case 0x56: return page_fault_for(dsdx, 128, 0) || page_fault_for(esdi, 128, 0);
+    case 0x60: return page_fault_for(dssi, 128, 0) || page_fault_for(esdi, 128, 1);
+    case 0x6C: return page_fault_for(dssi, 128, 0);
+    case 0x47: return page_fault_for(dssi, 64, 1);
+    case 0x44:
+        if (AL(r) == 2 || AL(r) == 4) return page_fault_for(dsdx, CX(r), 1);
+        if (AL(r) == 3 || AL(r) == 5) return page_fault_for(dsdx, CX(r), 0);
+        return 0;
+    case 0x71:
+        if (AL(r) == 0x4E || AL(r) == 0x4F) return (AL(r) == 0x4E && page_fault_for(dsdx, 260, 0)) || page_fault_for(esdi, 0x13E, 1);
+        return page_fault_for(dsdx, 260, 0);
+    }
+    return 0;
+}
+/* Pages kdos used all the same though the guest had none there: what it read
+   and wrote is not what the guest sees. In the log (the first 40). */
+static void gview_missed(const struct regs *r)
+{
+    static int n;
+    for (u32 i = 0; i < 0xA0 && n < 40; i++)
+        if (gview_absent[i] && (gview_pt[i] & 0x20)) {
+            n++;
+            kprintf("VMHV: DOS used page %x, not mapped by Windows (AX=%04x BX=%04x CX=%04x DX=%04x DS=%04x ES=%04x after the call)\n",
+                    i << 12, r->eax & 0xFFFF, r->ebx & 0xFFFF, r->ecx & 0xFFFF, r->edx & 0xFFFF, r->v86_ds & 0xFFFF, r->v86_es & 0xFFFF);
+        }
 }
 
 /* "HLT; db id" at F000:xxxx? Then run the service. 1 if it was one. */
@@ -1142,7 +1216,7 @@ static void hole_make(void)
    at C000h as the VM has them. */
 static int takeover;                          /* the VM runs the DOS V86 mode had (hv_win_enter): 1 Enhanced mode, 2 Standard */
 static int win_ran;                           /* ... and protected mode has been seen, or time enough for it */
-static u32 win_t0;
+static u32 win_t0, win_pm;                    /* when it started; protected mode last seen */
 void xms_pool(u8 *mem, u32 len, u32 gpa);
 void xms_pool_off(void);
 static void vm_reset_machine(void)
@@ -1272,7 +1346,7 @@ int hv_start(int key)
    mode. (Standard mode runs DOS programs in real mode: 1606h only.) */
 static int win_is_gone(void)
 {
-    if (takeover != 1 || !win_ran || (V32(S_CR0) & 1)) return 0;
+    if (takeover != 1 || !win_ran || (V32(S_CR0) & 1) || ticks - win_pm < 500) return 0;   /* (a DPMI program's visits to real mode are short) */
     kprintf("VMHV: Windows is gone without giving the CPU back\n");
     xms_pool_off();
     leaving = 1;
@@ -1291,7 +1365,8 @@ static void hv_loop(void)
             }
             hv_soft_boot();
         }
-        if (takeover && !win_ran && ((V32(S_CR0) & 1) || ticks - win_t0 > 3000)) win_ran = 1;
+        if (takeover && (V32(S_CR0) & 1)) { win_ran = 1; win_pm = ticks; }
+        if (takeover && ticks - win_t0 > 3000) win_ran = 1;
         if (debug_level >= 3 && !v3_on) {                         /* debug=3: the text screen to the log, every 20 s */
             static u32 last_dump;
             if (ticks - last_dump >= 20000) {
@@ -1500,7 +1575,7 @@ u32 hv_win_enter(struct regs *r, int iflag, int std)
     vm_go(r);
     takeover = std ? 2 : 1;
     win_ran = 0;
-    win_t0 = ticks;
+    win_t0 = win_pm = ticks;
     V32(S_RFLAGS) = (r->eflags & 0x0CD5u) | 2 | (iflag ? EFL_IF : 0);
 
     hv_loop();

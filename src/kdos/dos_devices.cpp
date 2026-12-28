@@ -1045,7 +1045,18 @@ public:
 	uint8_t GetStatus(bool input_flag) override { (void)input_flag; return 0xFF; }   /* ready */
 };
 
+static device_EMM *emm_dev;
+static uint16_t emm_seg;
+/* While Windows 3.x runs there is no EMMXXXX0, as with VMEMS.SYS: it would
+   take it for a memory manager whose page tables it can import. */
+void VMDOS_HideEMS(bool hide) {
+	if (!emm_dev) return;
+	emm_dev->SetName(hide ? "$MMXXXX0" : "EMMXXXX0");
+	real_writeb(emm_seg, 0x0A, hide ? '$' : 'E');
+}
+
 void VMDOS_SetupEMS(void) {
+	emm_dev = nullptr;
 	uint16_t trap = 0;
 	if (!kh_ems_pages(&trap)) return;                      /* ems=0, or none here */
 	const uint16_t seg = DOS_GetMemory(2, "EMS (EMMXXXX0)");
@@ -1056,7 +1067,9 @@ void VMDOS_SetupEMS(void) {
 	real_writew(seg, 0x13, trap);
 	real_writew(seg, 0x15, 0xF000);
 	RealSetVec(0x67, RealMake(seg, 0x12));
-	DOS_AddDevice(new device_EMM());
+	emm_seg = seg;
+	emm_dev = new device_EMM();
+	DOS_AddDevice(emm_dev);
 }
 
 /* PC-98 INT DC CL=0x10 AH=0x00 DL=cjar */

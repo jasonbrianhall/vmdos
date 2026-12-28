@@ -4256,6 +4256,9 @@ void InitBdevBuf(void) {
 		bdevbuf_seg = DOS_GetMemory(bdevbuf_sz >> 4u,"block device buffer");
 }
 
+static int vmdos_int21_cb = -1;            /* for hv.c: a program's INT 21h under Windows 3.x */
+extern "C" int kdos_int21_cb(void) { return vmdos_int21_cb; }
+
 class DOS:public Module_base{
 private:
 	CALLBACK_HandlerObject callback[9];
@@ -4673,6 +4676,7 @@ public:
 		callback[0].Set_RealVec(0x20);
 
 		callback[1].Install(DOS_21Handler,CB_INT21,"DOS Int 21");
+		vmdos_int21_cb = (int)callback[1].Get_callback();
 		callback[1].Set_RealVec(0x21);
 		//Pseudo code for int 21
 		// sti

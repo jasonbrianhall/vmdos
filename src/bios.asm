@@ -79,6 +79,8 @@ mouse_handler: dd 0                      ; 020A: the program's INT 33h/0Ch handl
         dw pnp_nodes                     ; 0244  its device nodes (vpci.c writes them)
         dw v3_int10                      ; 0246  voodoo3: the card's INT 10h entry comes here first (v3.c v3_rom_patch)
         dw v3_win                        ; 0248  voodoo3: and its WinFuncPtr
+        dw win_int2f                     ; 024A  shell=kernel: INT 2Fh, for Windows 3.x (kdos_host.c kh_win_hook)
+        dw win_old2f                     ; 024C  its next handler (DOS's)
 
 ; ---- stubs ----
 dummy:  iret
@@ -236,6 +238,17 @@ redir_hook:
         TRAP 0x5C
 .chain: jmp far [cs:redir_old]
 redir_old: dd 0
+
+; shell=kernel: Windows 3.x starts and ends, as VMXMS.SYS has it under FreeDOS
+win_int2f:
+        cmp ax, 0x1605
+        je win_start
+        cmp ax, 0x1606
+        je win_end
+        jmp far [cs:win_old2f]
+win_old2f: dd 0
+stub2f: dw int2f, 0xF000
+%include "winhook.inc"
 
 ; voodoo3: VBE 4F05h (the window's bank) in the monitor (v3.c v3_vbe_bank)
 ; instead of the card's BIOS, whose code makes five port accesses, each a

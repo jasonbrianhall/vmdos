@@ -100,11 +100,19 @@ void kh_vif_set(int v)
 {
     extern int vif;
     if (!hv_trap_r) { vif = v; return; }
+    if (hv_trap_r->eflags & EFL_VM) return;       /* V86 mode in the VM (Windows): the real flag, not DOS's to change */
     if (v) hv_trap_r->eflags |= EFL_IF; else hv_trap_r->eflags &= ~EFL_IF;
 }
 
 /* #UD in VMHV's VM, in real or virtual-8086 mode (hv.c): one of kdos's
    callbacks? (1: handled, r updated) */
+int kdos_is_cb(struct regs *r)
+{
+    u32 a = LIN(r->cs, IP(r));
+    return kdos_on && rd8(a) == 0xFE && rd8(a + 1) == 0x38;
+}
+int kdos_int21_cb(void);                       /* dos.cpp: INT 21h's callback number */
+int kdos_is_int21(struct regs *r) { return kdos_is_cb(r) && rd16(LIN(r->cs, IP(r)) + 2) == kdos_int21_cb(); }
 int kdos_hv_ud(struct regs *r)
 {
     if (!kdos_on) return 0;
@@ -116,6 +124,15 @@ int kdos_hv_ud(struct regs *r)
     kh_depth--;
     hv_trap_r = 0;
     return 1;
+}
+/* Windows 3.x's start and end reach vmdos through the BIOS's hook in front
+   of kdos's INT 2Fh (dos/winhook.inc), as VMXMS.SYS does it for FreeDOS. */
+void kh_win_hook(void)
+{
+    u16 hook = rd16(0xF0000u + 0x24A), next = rd16(0xF0000u + 0x24C);
+    if (xms_hidden) return;                       /* (noxms, VMHV: no XMS for Windows) */
+    wr32(0xF0000u + next, rd32(0x2F * 4));
+    wr32(0x2F * 4, 0xF000u << 16 | hook);
 }
 int kh_a20(void) { return a20_on; }
 /* The monitor's EMS (ems.c), for kdos's EMMXXXX0 (dos_devices.cpp): pages

@@ -1565,7 +1565,14 @@ V86 mode goes on where the VM left off. DOS isn't restarted.
 - However Windows ends, DOS is in V86 mode again: if it says nothing (a
   crash), the first look at the keyboard from real mode does it (Enhanced
   mode). A soft restart while it runs boots DOS in V86 mode too.
-- `shell=kernel` doesn't have this: it loads no VMXMS.SYS.
+- `shell=kernel` has it too, without VMXMS.SYS: the same handshake
+  (`dos/winhook.inc`) is in vmdos's BIOS, in front of the shell's INT 2Fh.
+  Its DOS (DOSBox-X's) answers Windows' calls itself and reports the
+  version you like: `VER 6.22` before SETUP or WIN (both INT 21h AH=30h and
+  AX=3306h). While Windows pages, the shell's DOS sees memory through
+  Windows' tables; a buffer page that isn't there yet is faulted in first
+  (`kdos_buffer_fault`, `src/hv.c`), and "DOS used page ..., not mapped by
+  Windows" in the log means one that wasn't caught.
 - FreeDOS's kernel needs WIN31SUPPORT for Enhanced mode (`third_party/fdkernel`).
 
 `tests/wintake.asm` goes through the same steps as Windows (locked XMS by

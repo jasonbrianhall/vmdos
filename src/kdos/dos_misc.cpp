@@ -311,6 +311,8 @@ char regpath[CROSS_LEN+1]="C:\\WINDOWS\\SYSTEM.DAT";
    that reaches DOS's INT 2Fh another way (reflected from a DPMI client,
    or a TSR's pushf / call far down the chain) lands here. */
 extern "C" uint32_t kh_xms_entry(void);
+extern "C" void kh_win_hook(void);         /* vmdos: Windows 3.x takes the CPU (kdos_host.c) */
+void VMDOS_HideEMS(bool hide);
 static bool VMDOS_XMS_Multiplex(void) {
 	const uint32_t e = kh_xms_entry();
 	if (!e) return false;
@@ -517,8 +519,7 @@ static bool DOS_MultiplexFunctions(void) {
 		}
 #endif
 
-		/* TODO: Maybe future parts of DOSBox-X will do something with this */
-		/* TODO: Don't show this by default. Show if the user wants it by a) setting something to "true" in dosbox-x.conf or b) running a builtin command in Z:\ */
+		VMDOS_HideEMS(true);
 		LOG_MSG("DEBUG: INT 2Fh Windows 286/386 DOSX init broadcast issued (ES:BX=%04x:%04x DS:SI=%04x:%04x CX=%04x DX=%04x DI=%04x(aka version %u.%u))",
 			SegValue(es),reg_bx,
 			SegValue(ds),reg_si,
@@ -568,8 +569,7 @@ static bool DOS_MultiplexFunctions(void) {
 
 		return false; /* pass it on to other INT 2F handlers */
 	case 0x1606:	/* Windows exit broadcast */
-		/* TODO: Maybe future parts of DOSBox-X will do something with this */
-		/* TODO: Don't show this by default. Show if the user wants it by a) setting something to "true" in dosbox-x.conf or b) running a builtin command in Z:\ */
+		VMDOS_HideEMS(false);
 		LOG_MSG("DEBUG: INT 2Fh Windows 286/386 DOSX exit broadcast issued (DX=0x%04x)",reg_dx);
 		if (reg_dx & 0x0001)
 			LOG_MSG(" [286 DOS extender]");
@@ -980,6 +980,7 @@ void DOS_SetupMisc(void) {
 	call_int2f=CALLBACK_Allocate();
 	CALLBACK_Setup(call_int2f,&INT2F_Handler,CB_IRET,"DOS Int 2f");
 	RealSetVec(0x2f,CALLBACK_RealPointer(call_int2f));
+	kh_win_hook();
 	DOS_AddMultiplexHandler(DOS_MultiplexFunctions);
 	DOS_AddMultiplexHandler(VMDOS_XMS_Multiplex);
 	/* Setup the dos network interrupt */

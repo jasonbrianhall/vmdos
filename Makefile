@@ -200,8 +200,8 @@ $(BUILD)/voodoo/v3rom.o: src/voodoo/v3rom.S $(V3ROM) | $(BUILD)
 $(BUILD)/boot.o: src/boot.S | $(BUILD)
 	$(CC) -m32 -DFB_W=$(FB_W) -DFB_H=$(FB_H) -c $< -o $@
 
-$(BUILD)/bios.bin: src/bios.asm | $(BUILD)
-	nasm -f bin $< -o $@
+$(BUILD)/bios.bin: src/bios.asm dos/winhook.inc | $(BUILD)
+	nasm -f bin -i dos/ $< -o $@
 
 $(BUILD)/biosblob.o: src/biosblob.S $(BUILD)/bios.bin
 	$(CC) -m32 -DBIOS_BIN='"$(BUILD)/bios.bin"' -c $< -o $@
@@ -343,8 +343,8 @@ $(BUILD)/SHSUCDX.COM: third_party/shsucd/shsucdx.nsm | $(BUILD)
 $(BUILD)/SUBST.COM: dos/subst.asm | $(BUILD)
 	nasm -f bin $< -o $@
 
-$(BUILD)/VMXMS.SYS: dos/vmxms.asm | $(BUILD)
-	nasm -f bin $< -o $@
+$(BUILD)/VMXMS.SYS: dos/vmxms.asm dos/winhook.inc | $(BUILD)
+	nasm -f bin -i dos/ $< -o $@
 
 $(BUILD)/VMEMS.SYS: dos/vmems.asm | $(BUILD)
 	nasm -f bin $< -o $@
