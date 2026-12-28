@@ -12,6 +12,14 @@
 ; address is its destination node. Sockets, listen ECBs with
 ; scatter/gather fragments, ESRs (at interrupt time, as Novell's), IPX
 ; and AES timed events, cancel, interval marker.
+;
+; Loaded before Windows 3.x, this one VMIPX is in every DOS box, but a game's
+; ECBs, buffers and ESRs are only in the game's own: in another box their
+; addresses are something else's memory, and packets and timer ticks come in
+; whichever box runs just then. So sockets, events and finished sends know
+; their box (0: no Windows, or from before it). A packet for another box waits
+; in the pool while Windows switches there (INT 2Fh AX=1685h, vm_call); ticks
+; come in every box, and each looks after its own.
         cpu 286
         org 100h
         jmp install
@@ -19,9 +27,25 @@
 MAXS    equ 32                          ; open sockets
 S_SOCK  equ 0                           ; word, network order (0: free)
 S_HEAD  equ 2                           ; dword: first listening ECB
-S_SIZE  equ 6
+S_VM    equ 6                           ; word: its DOS box
+S_SIZE  equ 8
 MAXE    equ 32                          ; timed events waiting
 MAXD    equ 32                          ; send completions waiting for their ESR
+D_VM    equ 4                           ; both: dword ECB, word box
+D_SIZE  equ 6
+
+; received packets
+POOL    equ 4
+RXMAX   equ 1514
+P_ST    equ 0                           ; byte: 0 free, 1 being filled, 2 waits for its box, 3 on its way
+P_CC    equ 1
+P_VM    equ 2
+P_SEQ   equ 4                           ; which came first
+P_LEN   equ 6                           ; the frame
+P_IPX   equ 8                           ; the IPX header in it, its length
+P_ILEN  equ 10
+P_DATA  equ 12
+P_SIZE  equ P_DATA + RXMAX
 
 ; the ECB
 E_LINK  equ 0
@@ -43,6 +67,8 @@ F_CX    equ 12
 F_AX    equ 14
 F_ES    equ 16
 F_DS    equ 18
+L_VM    equ -2                          ; the box calling
+L_CRIT  equ -4                          ; in Windows' critical section
 
 ; ---------------- resident ----------------
 far_entry:                              ; what INT 2Fh AX=7A00h hands out
@@ -72,14 +98,31 @@ ipx_main:
         cld
         mov ax, cs
         mov ds, ax
+        push 0                          ; L_VM
+        push 0                          ; L_CRIT
         mov bx, [bp + F_BX]
         cmp bx, 1Bh
         ja .bad
-        shl bx, 1
+        cmp bx, 8                       ; those that deal with ECBs
+        jae .do
+        call now_vm
+        mov [bp + L_VM], ax
+        or ax, ax
+        jz .do
+        mov byte [had_win], 1
+        mov byte [bp + L_CRIT], 1       ; one box at a time at the tables, tx_ipx
+        mov ax, 1681h
+        call win2f
+.do:    shl bx, 1
         call [cs:ftab + bx]
+        cmp byte [bp + L_CRIT], 0
+        je .out
+        mov ax, 1682h
+        call win2f
         jmp .out
 .bad:   mov byte [bp + F_AX], 0FFh
-.out:   popa
+.out:   mov sp, bp
+        popa
         pop es
         pop ds
         popf
@@ -89,6 +132,107 @@ ftab:   dw f_open, f_close, f_target, f_send, f_listen, f_sched, f_cancel, f_aes
         dw f_marker, f_addr, f_nop, f_nop, f_none, f_none, f_none, f_none
         dw f_nospx, f_none, f_none, f_none, f_none, f_none, f_none, f_none
         dw f_none, f_none, f_maxsize, f_maxsize
+
+win2f:  pusha
+        push ds
+        push es
+        int 2Fh
+        pop es
+        pop ds
+        popa
+        ret
+
+; AX = the DOS box this is, 0: no Windows. Windows' programs went with it.
+now_vm: pusha
+        push ds
+        push es
+        xor bx, bx
+        mov ax, 1683h
+        int 2Fh
+        pop es
+        pop ds
+        mov bp, sp
+        mov [bp + F_AX], bx
+        or bx, bx
+        jnz .x
+        cmp byte [had_win], 0
+        je .x
+        mov byte [had_win], 0
+        mov ax, 0FFFFh
+        call purge
+.x:     popa
+        ret
+
+; The same for the IRQs: not asked until a program in Windows has used IPX
+irq_vm: xor ax, ax
+        cmp byte [had_win], 0
+        jne now_vm
+        ret
+
+; Forget what box AX (FFFFh: any) had. Its memory isn't there to be told.
+purge:  pusha
+        mov bx, sockets
+        mov cx, MAXS
+.s:     mov dx, [bx + S_VM]
+        call .its
+        jne .sn
+        mov word [bx + S_SOCK], 0
+        mov word [bx + S_HEAD], 0
+        mov word [bx + S_HEAD + 2], 0
+.sn:    add bx, S_SIZE
+        loop .s
+        mov bx, events                  ; and done_q, behind it
+        mov cx, MAXE + MAXD
+.e:     mov dx, [bx + D_VM]
+        call .its
+        jne .en
+        mov word [bx], 0
+        mov word [bx + 2], 0
+.en:    add bx, D_SIZE
+        loop .e
+        mov bx, pool
+        mov cx, POOL
+.p:     mov dx, [bx + P_VM]
+        call .its
+        jne .pn
+        cmp byte [bx + P_ST], 2
+        jb .pn
+        mov byte [bx + P_ST], 0
+.pn:    add bx, P_SIZE
+        loop .p
+        popa
+        ret
+.its:   or dx, dx                       ; ZF: DX is that box
+        jz .no
+        cmp ax, 0FFFFh
+        je .y
+        cmp dx, ax
+.y:     ret
+.no:    cmp dx, 1                       ; NZ
+        ret
+
+; Have Windows call CS:DI in box AX, when it has interrupts on (CX = 1) or
+; at once (0). CF: there's no such box any more; it's forgotten.
+ask_vm: pusha
+        push ds
+        push es
+        push cs
+        pop es
+        mov bx, ax
+        push ax
+        xor dx, dx
+        mov si, 1000h                   ; High_Pri_Device_Boost
+        mov ax, 1685h
+        int 2Fh
+        pop ax
+        pop es
+        pop ds
+        jnc .x
+        call purge
+        stc
+.x:     popa
+        ret
+vm_nop: iret
 
 f_nop:  ret
 f_none: mov byte [bp + F_AX], 0FFh
@@ -130,7 +274,16 @@ f_open: mov dx, [bp + F_DX]
         jmp .take
 .given: call find_sock
         jc .take
-        mov byte [bp + F_AX], 0FFh
+        mov ax, [si + S_VM]             ; open in another box: is that still there?
+        or ax, ax
+        jz .open
+        cmp ax, [bp + L_VM]
+        je .open
+        xor cx, cx
+        mov di, vm_nop
+        call ask_vm
+        jc .take
+.open:  mov byte [bp + F_AX], 0FFh
         ret
 .take:  push dx
         xor dx, dx
@@ -139,9 +292,11 @@ f_open: mov dx, [bp + F_DX]
         jnc .ok
         mov byte [bp + F_AX], 0FEh
         ret
-.ok:    mov [si + S_SOCK], dx
-        mov word [si + S_HEAD], 0
+.ok:    mov word [si + S_HEAD], 0
         mov word [si + S_HEAD + 2], 0
+        mov ax, [bp + L_VM]
+        mov [si + S_VM], ax
+        mov [si + S_SOCK], dx
         mov [bp + F_DX], dx
         mov byte [bp + F_AX], 0
         ret
@@ -153,6 +308,9 @@ f_close:
         jz .x
         call find_sock
         jc .x
+        mov ax, [bp + L_VM]
+        cmp [si + S_VM], ax
+        jne .x
         les di, [si + S_HEAD]
 .c:     mov ax, es
         or ax, di
@@ -165,7 +323,10 @@ f_close:
         ; and its IPX events
         mov bx, events
         mov cx, MAXE
-.e:     les di, [bx]
+.e:     mov ax, [bp + L_VM]
+        cmp [bx + D_VM], ax
+        jne .en
+        les di, [bx]
         mov ax, es
         or ax, di
         jz .en
@@ -177,7 +338,7 @@ f_close:
         mov byte [es:di + E_CC], 0FCh
         mov word [bx], 0
         mov word [bx + 2], 0
-.en:    add bx, 4
+.en:    add bx, D_SIZE
         loop .e
 .x:     ret
 
@@ -332,12 +493,14 @@ pkt_int1 equ $ - 1
         ; its ESR runs from the timer, not inside this call
         mov bx, [done_tail]
         mov ax, bx
-        add ax, 4
+        add ax, D_SIZE
         cmp ax, done_end
         jb .w
         mov ax, done_q
 .w:     cmp ax, [done_head]
         je .x                           ; full: no ESR
+        mov cx, [bp + L_VM]
+        mov [bx + D_VM], cx
         mov [bx], di
         mov [bx + 2], es
         mov [done_tail], ax
@@ -349,8 +512,11 @@ f_listen:
         mov di, [bp + F_SI]
         mov dx, [es:di + E_SOCK]
         call find_sock
-        jnc .open
-        mov byte [es:di + E_INUSE], 0
+        jc .not
+        mov ax, [bp + L_VM]
+        cmp [si + S_VM], ax
+        je .open
+.not:   mov byte [es:di + E_INUSE], 0
         mov byte [es:di + E_CC], 0FFh
         mov byte [bp + F_AX], 0FFh
         ret
@@ -390,11 +556,13 @@ sched:  mov es, [bp + F_ES]
 .f:     mov ax, [bx]
         or ax, [bx + 2]
         jz .put
-        add bx, 4
+        add bx, D_SIZE
         loop .f
         mov byte [es:di + E_INUSE], 0   ; no room: done at once
         ret
-.put:   mov [bx], di
+.put:   mov ax, [bp + L_VM]
+        mov [bx + D_VM], ax
+        mov [bx], di
         mov [bx + 2], es
         ret
 
@@ -414,16 +582,22 @@ f_cancel:
         mov ax, es
         cmp [bx + 2], ax
         jne .en
+        mov ax, [bp + L_VM]
+        cmp [bx + D_VM], ax
+        jne .en
         mov word [bx], 0
         mov word [bx + 2], 0
         jmp .gone
-.en:    add bx, 4
+.en:    add bx, D_SIZE
         loop .e
         ; listening on a socket?
         mov si, sockets
         mov cx, MAXS
 .s:     cmp word [si + S_SOCK], 0
         je .sn
+        mov ax, [bp + L_VM]
+        cmp [si + S_VM], ax
+        jne .sn
         lea bx, [si + S_HEAD]
         push ds
 .walk:  mov ax, [bx]
@@ -501,14 +675,38 @@ receiver:
         jnz .full
         cmp cx, RXMAX
         ja .none
-        cmp byte [cs:rx_busy], 0
-        jne .none
-        mov byte [cs:rx_busy], 1
-        mov [cs:rx_len], cx
+        push ds
+        push si
+        push cs
+        pop ds
+        mov si, pool
+        xor di, di                      ; the packet waiting longest
+.f:     cmp byte [si + P_ST], 0
+        je .got
+        cmp byte [si + P_ST], 2
+        jne .n
+        or di, di
+        jz .old
+        mov ax, [si + P_SEQ]
+        sub ax, [di + P_SEQ]
+        jns .n
+.old:   mov di, si
+.n:     add si, P_SIZE
+        cmp si, pool_end
+        jb .f
+        mov si, di                      ; none free: its box doesn't come for it
+        or si, si
+        jz .no
+.got:   mov byte [si + P_ST], 1
+        mov [si + P_LEN], cx
+        lea di, [si + P_DATA]
         push cs
         pop es
-        mov di, rxbuf
+        pop si
+        pop ds
         retf
+.no:    pop si
+        pop ds
 .none:  xor di, di
         mov es, di
         retf
@@ -518,29 +716,102 @@ receiver:
         mov ax, cs
         mov ds, ax
         cld
+        lea bp, [si - P_DATA]           ; (DS:SI: the buffer it got)
         call got_frame
-        mov byte [cs:rx_busy], 0
         popa
         pop es
         pop ds
         retf
 
-; the frame in rxbuf: to the first ECB listening on its socket
+; BP = a packet from the pool: to its socket's box, or where it waits for it
 got_frame:
-        mov cx, [rx_len]
+        call parse
+        jnc .ipx
+.free:  mov byte [ds:bp + P_ST], 0
+        ret
+.ipx:   mov si, [ds:bp + P_IPX]
+        mov dx, [si + 16]
+        call find_sock
+        jc .free
+        mov bx, [si + S_VM]
+        or bx, bx
+        jz .now                         ; from before Windows: in every box
+        call irq_vm
+        or ax, ax
+        jz .free
+        mov [ds:bp + P_VM], bx
+        cmp ax, bx
+        je .here
+        mov ax, [rx_seq]
+        inc word [rx_seq]
+        mov [ds:bp + P_SEQ], ax
+        mov byte [ds:bp + P_ST], 2
+        mov ax, bx
+        mov cx, 1
+        mov di, vm_call
+        jmp ask_vm
+.here:  push bp
+        call drain                      ; what came before it
+        pop bp
+.now:   jmp deliver
+
+; Windows calls this in the box asked for.
+vm_call:
+        push ds
+        push es
+        pusha
+        push cs
+        pop ds
+        cld
+        cli
+        call now_vm
+        call drain
+        popa
+        pop es
+        pop ds
+        iret
+
+; The packets waiting for box AX, which this is, oldest first
+drain:  or ax, ax
+        jz .x
+.again: xor bp, bp
+        mov si, pool
+.f:     cmp byte [si + P_ST], 2
+        jne .n
+        cmp [si + P_VM], ax
+        jne .n
+        or bp, bp
+        jz .old
+        mov dx, [si + P_SEQ]
+        sub dx, [ds:bp + P_SEQ]
+        jns .n
+.old:   mov bp, si
+.n:     add si, P_SIZE
+        cmp si, pool_end
+        jb .f
+        or bp, bp
+        jz .x
+        push ax
+        call deliver
+        pop ax
+        jmp .again
+.x:     ret
+
+; BP = a packet: P_IPX, P_ILEN; CF: it isn't IPX for us
+parse:  mov cx, [ds:bp + P_LEN]
         cmp cx, 14 + 30
-        jb .x
-        mov si, rxbuf + 14
-        mov ax, [rxbuf + 12]
+        jb .no
+        lea si, [bp + P_DATA + 14]
+        mov ax, [si - 2]
         xchg al, ah
         mov bl, 0
         cmp ax, 8137h                   ; Ethernet II
         je .ipx
         cmp ax, 1500
-        ja .x
+        ja .no
         add ax, 14                      ; 802.3: the frame without padding
         cmp ax, cx
-        ja .x
+        ja .no
         mov cx, ax
         mov bl, 1
         cmp word [si], 0FFFFh           ; raw 802.3: IPX's checksum right away
@@ -549,31 +820,34 @@ got_frame:
         cmp word [si], 0E0E0h           ; 802.2
         jne .snap
         cmp byte [si + 2], 3
-        jne .x
+        jne .no
         add si, 3
         jmp .ipx
+.no:    stc
+        ret
 .snap:  mov bl, 3
         cmp word [si], 0AAAAh
-        jne .x
+        jne .no
         cmp word [si + 2], 0003h
-        jne .x
+        jne .no
         cmp word [si + 4], 0
-        jne .x
+        jne .no
         cmp word [si + 6], 3781h
-        jne .x
+        jne .no
         add si, 8
-.ipx:   mov [rx_ipx], si
-        add cx, rxbuf                   ; CX = bytes from the IPX header on
+.ipx:   mov [ds:bp + P_IPX], si
+        lea ax, [bp + P_DATA]           ; CX = bytes from the IPX header on
+        add cx, ax
         sub cx, si
         mov ax, [si + 2]                ; the IPX length
         xchg al, ah
         cmp ax, 30
-        jb .x
+        jb .no
         cmp ax, cx
-        ja .x
-        mov [ipx_len], ax
+        ja .no
+        mov [ds:bp + P_ILEN], ax
         ; for this node, this MAC (or everyone)?
-        mov bp, si
+        mov dx, si
         add si, 10
         mov di, node
         push cs
@@ -581,52 +855,68 @@ got_frame:
         mov cx, 3
         repe cmpsw
         je .mine
-        lea si, [ds:bp + 10]
+        mov si, dx
+        add si, 10
         mov di, mac
         mov cx, 3
         repe cmpsw
         je .mine
-        cmp word [ds:bp + 10], 0FFFFh
-        jne .x
-        cmp word [ds:bp + 12], 0FFFFh
-        jne .x
-        cmp word [ds:bp + 14], 0FFFFh
-        jne .x
+        mov si, dx
+        cmp word [si + 10], 0FFFFh
+        jne .no
+        cmp word [si + 12], 0FFFFh
+        jne .no
+        cmp word [si + 14], 0FFFFh
+        jne .no
 .mine:  ; the framing to send in: Ethernet II, unless IPX only comes in another
         cmp bl, 0
         jne .other
         mov byte [seen_ii], 1
-        jmp .learned
+        jmp .yes
 .other: cmp byte [fmt_fixed], 0
-        jne .learned
+        jne .yes
         cmp byte [seen_ii], 0
-        jne .learned
+        jne .yes
         mov [tx_fmt], bl
-.learned:
-        mov dx, [ds:bp + 16]
-        call find_sock
-        jc .x
-        les di, [si + S_HEAD]
+.yes:   clc
+        ret
+
+; BP = a packet, in its box: to the first ECB listening on its socket. Its
+; place in the pool is free then.
+deliver:
+        mov byte [ds:bp + P_ST], 3
+        mov si, [ds:bp + P_IPX]
+        mov dx, [si + 16]
+        call find_sock                  ; (it may have been closed since)
+        jc .drop
+        mov ax, [si + S_VM]
+        or ax, ax
+        jz .its
+        cmp ax, [ds:bp + P_VM]
+        jne .drop
+.its:   les di, [si + S_HEAD]
         mov ax, es
         or ax, di
-        jz .x
-        mov ax, [es:di + E_LINK]        ; take it off the list
+        jnz .ecb
+.drop:  mov byte [ds:bp + P_ST], 0
+        ret
+.ecb:   mov ax, [es:di + E_LINK]        ; take it off the list
         mov [si + S_HEAD], ax
         mov ax, [es:di + E_LINK + 2]
         mov [si + S_HEAD + 2], ax
         ; the sender's MAC
-        mov ax, [rxbuf + 6]
+        mov ax, [ds:bp + P_DATA + 6]
         mov [es:di + E_IMM], ax
-        mov ax, [rxbuf + 8]
+        mov ax, [ds:bp + P_DATA + 8]
         mov [es:di + E_IMM + 2], ax
-        mov ax, [rxbuf + 10]
+        mov ax, [ds:bp + P_DATA + 10]
         mov [es:di + E_IMM + 4], ax
         ; scatter into the fragments
-        mov dx, [ipx_len]               ; left to copy
-        mov si, [rx_ipx]
+        mov dx, [ds:bp + P_ILEN]        ; left to copy
+        mov si, [ds:bp + P_IPX]
         mov cx, [es:di + E_FRAGN]
         lea bx, [di + E_FRAG]
-        mov byte [cc], 0
+        mov byte [ds:bp + P_CC], 0
         jcxz .over
 .frag:  or dx, dx
         jz .copied
@@ -647,14 +937,14 @@ got_frame:
         loop .frag
         or dx, dx
         jz .copied
-.over:  mov byte [cc], 0FDh             ; it didn't fit
+.over:  mov byte [ds:bp + P_CC], 0FDh   ; it didn't fit
 .copied:
-        mov al, [cc]
+        mov al, [ds:bp + P_CC]
+        mov byte [ds:bp + P_ST], 0
         mov [es:di + E_CC], al
         mov byte [es:di + E_INUSE], 0
         mov al, 0FFh
-        call run_esr
-.x:     ret
+        jmp run_esr
 
 ; ES:DI = ECB, AL = FFh (IPX) / 0 (AES): call its ESR, if it has one
 run_esr:
@@ -666,13 +956,13 @@ run_esr:
         push bp
         push di
         mov si, di
-        mov dx, [es:di + E_ESR]
-        mov [esr_ptr], dx
-        mov dx, [es:di + E_ESR + 2]
-        mov [esr_ptr + 2], dx
         cli
-        call far [cs:esr_ptr]
-        cli
+        push cs                         ; it returns to .back
+        push .back
+        push word [es:di + E_ESR + 2]
+        push word [es:di + E_ESR]
+        retf
+.back:  cli
         pop di
         pop bp
         pop es
@@ -690,13 +980,20 @@ int8_entry:
         mov ax, cs
         mov ds, ax
         cmp byte [t_busy], 0
-        jne .out
-        mov byte [t_busy], 1
+        je .go
+        cmp byte [had_win], 0
+        je .out
+        inc byte [t_stuck]              ; a DOS box closed in the middle of it?
+        jnz .out
+.go:    mov byte [t_busy], 1
+        mov byte [t_stuck], 0
         mov [t_ss], ss
         mov [t_sp], sp
         mov ss, ax
         mov sp, t_stack_top
         cld
+        call irq_vm
+        mov bp, ax                      ; this box: its events, its sends
         ; timed events
         mov bx, events
         mov cx, MAXE
@@ -704,7 +1001,12 @@ int8_entry:
         mov ax, es
         or ax, di
         jz .en
-        dec word [es:di + E_WORK]
+        mov ax, [bx + D_VM]
+        or ax, ax
+        jz .mine
+        cmp ax, bp
+        jne .en
+.mine:  dec word [es:di + E_WORK]
         jnz .en
         mov word [bx], 0
         mov word [bx + 2], 0
@@ -718,23 +1020,41 @@ int8_entry:
         pop bx
         mov ax, cs
         mov ds, ax
-.en:    add bx, 4
+.en:    add bx, D_SIZE
         loop .e
         ; finished sends
 .d:     mov bx, [done_head]
-        cmp bx, [done_tail]
+.d1:    cmp bx, [done_tail]
         je .dd
         les di, [bx]
-        add bx, 4
-        cmp bx, done_end
-        jb .w
-        mov bx, done_q
-.w:     mov [done_head], bx
+        mov ax, es
+        or ax, di
+        jz .dn                          ; done, but one before it wasn't
+        mov ax, [bx + D_VM]
+        or ax, ax
+        jz .dmine
+        cmp ax, bp
+        jne .dn
+.dmine: mov word [bx], 0
+        mov word [bx + 2], 0
+        push bx
         mov al, 0FFh
         call run_esr
         mov ax, cs
         mov ds, ax
-        jmp .d
+        pop bx
+.dn:    mov si, bx
+        add bx, D_SIZE
+        cmp bx, done_end
+        jb .w
+        mov bx, done_q
+.w:     cmp si, [done_head]
+        jne .d1
+        mov ax, [si]
+        or ax, [si + 2]
+        jnz .d1
+        mov [done_head], bx
+        jmp .d1
 .dd:    cli
         mov ss, [t_ss]
         mov sp, [t_sp]
@@ -744,36 +1064,33 @@ int8_entry:
         pop ds
         iret
 
-RXMAX   equ 1514
 old2f:      dd 0
 old7a:      dd 0
 old8:       dd 0
-esr_ptr:    dd 0
 net:        dd 0                        ; network 00000000h
 node:       times 6 db 0                ; (follows net: GetInternetworkAddress copies both)
 mac:        times 6 db 0                ; the card's, as frames go out
 next_dyn:   dw 3FFFh
 handle:     dw 0
-rx_busy:    db 0
+had_win:    db 0                        ; a program in Windows has used IPX
+t_stuck:    db 0
+rx_seq:     dw 0
 t_busy:     db 0
-cc:         db 0
-rx_len:     dw 0
-ipx_len:    dw 0
 t_ss:       dw 0
 t_sp:       dw 0
 done_head:  dw done_q
 done_tail:  dw done_q
-done_q:     times MAXD dd 0
+events:     times MAXE * D_SIZE db 0
+done_q:     times MAXD * D_SIZE db 0    ; (behind events: purge)
 done_end:
-events:     times MAXE dd 0
 sockets:    times MAXS * S_SIZE db 0
 tx_fmt:     db 0                        ; 0 Ethernet II, 1 raw 802.3, 2 802.2, 3 SNAP
 fmt_fixed:  db 0
 seen_ii:    db 0
-rx_ipx:     dw 0
 txbuf:      times 22 db 0               ; the link header goes in front of
 tx_ipx:     times 1500 db 0             ; the IPX packet
-rxbuf:      times RXMAX db 0
+pool:       times POOL * P_SIZE db 0
+pool_end:
             align 2
             times 1024 db 0
 t_stack_top:
