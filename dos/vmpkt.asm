@@ -25,7 +25,8 @@ H_USED  equ 0                           ; byte
 H_TLEN  equ 1                           ; byte: type length (0: everything)
 H_TYPE  equ 2                           ; 8 bytes
 H_RECV  equ 10                          ; dword: the receiver
-H_SIZE  equ 14
+H_VM    equ 14                          ; word: the Windows DOS box that has it, 0: no Windows
+H_SIZE  equ 16
 
 ; frame on the stack after push ds / push es / pusha / mov bp, sp
 F_DI    equ 0
@@ -160,8 +161,12 @@ f_access:
         cmp bx, MAXH
         jb .free
         jmp no_space
-.got:   mov byte [di + H_USED], 1
-        mov [di + H_TLEN], cl
+.got:   mov [di + H_TLEN], cl
+        push bx
+        call cur_vm
+        mov [di + H_VM], bx
+        pop bx
+        push di
         mov ax, [bp + F_DI]
         mov [di + H_RECV], ax
         mov ax, [bp + F_ES]
@@ -174,6 +179,8 @@ f_access:
         mov si, [bp + F_SI]
         rep movsb
         pop ds
+        pop di
+        mov byte [di + H_USED], 1       ; last: a frame can come in another DOS box meanwhile
         inc bx
         mov [bp + F_AX], bx             ; the handle
         jmp ok
@@ -279,20 +286,126 @@ irq_entry:
         out 0A0h, al
 .m:     out 20h, al
         cmp byte [busy], 0
-        jne .out
-        mov byte [busy], 1
-        mov [old_ss], ss
+        je .start
+        cmp byte [waiting], 0           ; waiting for a DOS box to take a frame?
+        je .out
+        inc word [waits]                ; it doesn't: this frame isn't for it, then
+        cmp word [waits], 500
+        jb .out
+        mov byte [waiting], 0
+        mov word [hand], 0
+.start: mov byte [busy], 1
+        call run
+.out:   pop ds
+        pop ax
+        iret
+
+; Windows 3.x, VMPKT loaded before it: every DOS box has this same VMPKT, and
+; the IRQ comes in whichever box runs just then. A program's receiver is only
+; there in the program's own box; in another one its address is something
+; else's memory. So a handle knows its box (H_VM), and a frame for another box
+; waits in rxbuf, busy set, while Windows switches there and calls vm_call
+; (INT 2Fh AX=1685h), which goes on where the IRQ left off.
+;
+; DS = CS, AX free, interrupts off, busy set: frames to their receivers.
+run:    mov [old_ss], ss
         mov [old_sp], sp
-        cli
         mov ax, cs
         mov ss, ax
         mov sp, stack_top
         push es
         pusha
         cld
-        mov byte [budget], 32
-.next:  push cs
+        call pump
+        popa
+        pop es
+        cli
+        mov ss, [old_ss]
+        mov sp, [old_sp]
+        cmp word [hand], 0
+        jne .other
+        mov byte [busy], 0
+        ret
+.other: pusha                           ; on the program's stack: vm_call uses ours,
+        push es                         ; and may be done before this INT returns
+        mov word [waits], 0
+        mov byte [waiting], 1
+        mov bx, [hand_vm]
+        push cs
+        pop es
+        mov di, vm_call
+        mov cx, 1                       ; when that box has interrupts on
+        xor dx, dx
+        mov si, 1000h                   ; High_Pri_Device_Boost
+        mov ax, 1685h
+        int 2Fh
+        pop es
+        popa
+        jc .gone
+        ret
+.gone:  mov byte [waiting], 0           ; no such box any more: nor its handle
+        push si
+        mov si, [hand]
+        mov byte [si + H_USED], 0
+        pop si
+        mov word [hand], 0
+        jmp run
+
+; Windows calls this in the box asked for.
+vm_call:
+        push ax
+        push ds
+        push cs
         pop ds
+        cld
+        cli
+        cmp byte [waiting], 0
+        je .out
+        push bx
+        call cur_vm
+        cmp bx, [hand_vm]               ; (a late one, given up on)
+        pop bx
+        jne .out
+        mov byte [waiting], 0
+        call run
+.out:   pop ds
+        pop ax
+        iret
+
+; BX = the DOS box this is (0: no Windows)
+cur_vm: pusha
+        push es
+        push ds
+        xor bx, bx
+        mov ax, 1683h
+        int 2Fh
+        pop ds
+        pop es
+        mov bp, sp
+        mov [bp + 8], bx                ; PUSHA's BX
+        popa
+        ret
+
+; Frames, each to who wants it, until there are no more, or one is for
+; another box: hand = its slot, hand_vm = the box.
+pump:   mov byte [budget], 32
+        mov si, [hand]
+        or si, si
+        jz .step
+        mov word [hand], 0              ; the one this box was called for
+        cmp byte [si + H_USED], 0
+        je .step
+        mov ax, [si + H_VM]
+        cmp ax, [hand_vm]
+        jne .step
+        call upcall
+.step:  cmp byte [have], 0
+        je .next
+        call who
+        jc .one
+        mov byte [have], 0
+.next:  dec byte [budget]
+        jz .done
         push cs
         pop es
         mov ax, 564Eh
@@ -305,23 +418,33 @@ irq_entry:
         jbe .len
         mov cx, 1514
 .len:   mov [rxlen], cx
-        call deliver
-        dec byte [budget]
-        jnz .next
-.done:  popa
-        pop es
-        cli
-        mov ss, [cs:old_ss]
-        mov sp, [cs:old_sp]
-        mov byte [cs:busy], 0
-.out:   pop ds
-        pop ax
-        iret
+        mov byte [have], 1
+        mov byte [phase], 0
+        jmp .step
+.one:   mov ax, [si + H_VM]
+        or ax, ax
+        jz .here                        ; from before Windows (VMIPX): in every box
+        call cur_vm
+        cmp ax, bx
+        je .here
+        or bx, bx
+        jz .old
+        mov [hand_vm], ax
+        mov [hand], si
+.done:  ret
+.old:   mov byte [si + H_USED], 0       ; Windows has ended, and that program with it
+        jmp .step
+.here:  call upcall
+        jmp .step
 
-; the frame in rxbuf (rxlen bytes) to the handle whose type matches:
-; a specific type first, else every handle that takes everything (so a
-; TCP/IP program run while VMIPX holds one for 802.3 frames gets them too)
-deliver:
+; the next handle (SI, CF) for the frame in rxbuf (rxlen bytes): the one with
+; its type, else every handle that takes everything (so a TCP/IP program run
+; while VMIPX holds one for 802.3 frames gets them too). NC: no more.
+who:    cmp byte [phase], 1
+        ja .none
+        je .more
+        push cs
+        pop es
         mov si, handles
         mov dx, MAXH
 .spec:  cmp byte [si + H_USED], 0
@@ -334,25 +457,30 @@ deliver:
         add si, H_TYPE
         repe cmpsb
         pop si
-        je upcall
+        jne .snext
+        mov byte [phase], 2
+        stc
+        ret
 .snext: add si, H_SIZE
         dec dx
         jnz .spec
-        mov si, handles
-        mov dx, MAXH
-.any:   cmp byte [si + H_USED], 0
+        mov byte [phase], 1
+        mov word [pos], handles
+.more:  mov si, [pos]
+.any:   cmp si, handles + MAXH * H_SIZE
+        jae .none
+        add word [pos], H_SIZE
+        cmp byte [si + H_USED], 0
         je .anext
         cmp byte [si + H_TLEN], 0
         jne .anext
-        push si
-        push dx
-        call upcall
-        pop dx
-        pop si
+        stc
+        ret
 .anext: add si, H_SIZE
-        dec dx
-        jnz .any
-        ret                             ; nobody wants it
+        jmp .any
+.none:  mov byte [phase], 2
+        clc
+        ret
 
 ; SI = the handle's slot
 upcall: mov bx, si
@@ -408,6 +536,13 @@ handles:    times MAXH * H_SIZE db 0
 irq_no:     db 10
 busy:       db 0
 budget:     db 0
+have:       db 0                        ; rxbuf's frame isn't done
+phase:      db 0                        ; who: 0 by type, 1 those that take all, 2 done
+pos:        dw 0
+hand:       dw 0                        ; the slot whose box is to be called
+hand_vm:    dw 0
+waiting:    db 0                        ; Windows is to call vm_call
+waits:      dw 0                        ; IRQs since
 old_ss:     dw 0
 old_sp:     dw 0
 cur_handle: dw 0
