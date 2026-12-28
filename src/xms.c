@@ -230,7 +230,7 @@ void xms_call(struct regs *r)
     if (fn != 0x0F && fn != 0x8F) BL(r) = 0;      /* those two: BX/EBX is the new size */
     dbg(2, "XMS %02x BX=%04x DX=%04x\n", fn, BX(r), DX(r));
     switch (fn) {
-    case 0x00: AX(r) = 0x0300; BX(r) = 0x0001; DX(r) = 1; return;
+    case 0x00: AX(r) = 0x0300; BX(r) = 0x0325; DX(r) = 1; return;   /* BX: the driver's own revision. As HimemX's: Windows 3.1x Setup seems to turn down an old one */
     case 0x01:
         if (hma_used) { fail(r, 0x91); return; }
         hma_used = 1; AX(r) = 1; return;

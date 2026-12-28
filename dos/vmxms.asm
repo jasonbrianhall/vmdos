@@ -32,7 +32,12 @@ int2f:  cmp ax, 0x1605
         jne .chain
         les bx, [cs:entry]
         iret
-.chain: jmp far [cs:old2f]
+.chain: cmp ax, 0x4308                  ; which way A20 is switched, as HIMEM tells:
+        je .a20                         ; 2 = port 92h. (Not 4309h, the handle table: vmdos's
+        jmp far [cs:old2f]              ; blocks aren't at addresses Windows could take over)
+.a20:   mov al, 0x43
+        mov bx, 0x0002
+        iret
 
 ; Windows starts. The others in the chain first; CX not 0: somebody said no.
 win_start:
