@@ -70,16 +70,30 @@ static int vpic_in_service(int irq)
     return irq < 8 ? (pm.isr >> irq) & 1 : (ps.isr >> (irq - 8)) & 1;
 }
 
+/* IRQ 0s that came while the monitor had DOS halted to cool the CPU
+   (thermal_rest) and the one before was still waiting. A 8259 would drop
+   them, and a game's music (a timer of 100 Hz and up) would play slow; here
+   each follows as soon as DOS is done with the one before. */
+static u32 irq0_owed;
+static void irq0_repay(void)
+{
+    if (!irq0_owed || (pm.irr & 1) || (pm.isr & 1)) return;
+    irq0_owed--;
+    vpic_raise(0);
+}
+
 static void pic_eoi(struct pic *p)
 {
     for (int i = 0; i < 8; i++)
-        if (p->isr & (1 << i)) { p->isr &= ~(1 << i); return; }
+        if (p->isr & (1 << i)) { p->isr &= ~(1 << i); break; }
+    if (p == &pm) irq0_repay();
 }
 void vpic_eoi_master(void) { pic_eoi(&pm); }
 void vpic_eoi_irq(int irq)
 {
     if (irq < 8) pm.isr &= ~(1 << irq);
     else { ps.isr &= ~(1 << (irq - 8)); if (!ps.isr) pm.isr &= ~4; }
+    irq0_repay();
 }
 
 int vpic_busy(int irq)
@@ -94,7 +108,7 @@ static void pic_out(struct pic *p, int a0, u8 v)
         if (v & 0x10) { p->init = 1; p->icw4 = v & 1; p->imr = 0; p->isr = 0; p->irr = 0; serial_guest_eoi(); return; }
         if (v & 0x08) { if ((v & 3) == 2) p->read_isr = 0; else if ((v & 3) == 3) p->read_isr = 1; return; }
         if ((v & 0xE0) == 0x20) pic_eoi(p);                          /* non-specific EOI */
-        else if ((v & 0xE0) == 0x60) p->isr &= ~(1 << (v & 7));      /* specific EOI */
+        else if ((v & 0xE0) == 0x60) { p->isr &= ~(1 << (v & 7)); if (p == &pm) irq0_repay(); }   /* specific EOI */
         serial_guest_eoi();                                          /* serial=dos: a level-triggered UART's line */
         return;
     }
@@ -285,6 +299,7 @@ static void pit_write(int n, u8 v)
         c->wait = c->mode == 1;                   /* mode 1 counts from the gate's next rising edge */
         if (n == 2) { spk_count_written(c->start); spk_event(c->start); }
         if (n == 0) {
+            if (reload_of(c) != old_rl) irq0_owed = 0;
             next_irq0 = c->start + reload_of(c);
             fast_pit_arm(c->start);
             static u32 last_rl;
@@ -344,7 +359,9 @@ static void irq0_check(void)
     if ((int32_t)(now - next_irq0) >= 0) {
         extern u32 stat_irq0;
         stat_irq0++;
-        vpic_raise(0);
+        if ((pm.irr & 1) && !(pm.imr & 1) && (pit[0].mode & 3) >= 2 && (thermal_resting || irq0_owed)) {
+            if (irq0_owed <= 20 * PIT_PER_TICK / (per < FAST_PIT_MIN ? FAST_PIT_MIN : per)) irq0_owed++;   /* 20 ms of them */
+        } else vpic_raise(0);
         next_irq0 += per < FAST_PIT_MIN ? FAST_PIT_MIN : per;
         /* Fell behind: drop the backlog. A fast timer (a sample player)
            catches up a few ms instead, an IRQ each time DOS can take one,

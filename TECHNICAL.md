@@ -669,7 +669,7 @@ backslash; quote names with spaces, except after cd):
     vmhd D: eject              take it out of D:
     rescan                     look at every disk again (formatted since, plugged in since)
     lspci [-v] [-x], lsusb [-v]  what LSPCI.COM and LSUSB.COM show
-    vmtemp [cool|auto|off]     what VMTEMP shows and sets
+    vmtemp [cool|auto|off|75|rest 50]   what VMTEMP shows and sets
     vmsb [16|pro], vmsb out [N|hdmi|usb...], vmsb mic, vmsb boost N   the Sound Blaster, outputs, microphone level
     vmvolume, vmmic, vmspeed, vmpower [/V], vmcache [/Z]   as in DOS
     uname [-asnrvm], ver       vmdos's version (all of it without options; ver: the same)
@@ -1305,10 +1305,15 @@ over the last minute, and whether turbo is on; ERRORLEVEL is the temperature in 
 sensors (Core and later) and AMD's from family 10h to Zen are read; nothing is in a virtual machine.
 
 DOS programs keep a core at its top clock for as long as they run, so near the CPU's limit (within
-10 C, for half a second) vmdos turns its turbo off, and within 4 C it also halts DOS for 1 ms in 5,
-then 4 in 8, then 12 in 16. Both are undone as it cools; the log (DMESG) says when. `VMTEMP COOL`
+10 C, for half a second) vmdos turns its turbo off, and within 4 C it also halts DOS for 20% of the
+time, then 50%, then 75%, a millisecond at a time, in DPMI programs too. Both are undone as it cools; the log (DMESG) says when. `VMTEMP COOL`
 (or `cool=on` on the kernel command line) keeps turbo off, `VMTEMP OFF` (`cool=off`) leaves it all to
 the CPU, `VMTEMP AUTO` is the default. The fan is the firmware's: vmdos doesn't control it.
+
+For a PC that runs hot well before its CPU's limit, `VMTEMP 75` (`cool=75`) does the same to stay
+under about 75 C (40 to 120): turbo off from 6 C under it, DOS halted more and more from there up.
+`VMTEMP REST 50` (`rest=50`) halts DOS that much of the time (10 to 90 percent) whatever
+the temperature, for a CPU whose sensor vmdos can't read. `VMTEMP AUTO` ends both.
 
 `nap` on the command line makes VMSPEED's waits sleep instead of loop, for less heat with a
 slowed-down game; how even the slices are then depends on how fast the CPU wakes up.

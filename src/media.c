@@ -396,6 +396,8 @@ static void help(void)
     pr("  lspci [-v] [-x]           the PCI devices (as LSPCI.COM)");
     pr("  lsusb [-v]                the USB controllers and devices (as LSUSB.COM)");
     pr("  vmtemp [cool|auto|off]    the CPU's temperature and load; turbo");
+    pr("  vmtemp 75                 keep it under about 75 C");
+    pr("  vmtemp rest 50            DOS halted half of the time: less heat, slower");
     pr("  vmsb [16|pro]             the Sound Blaster DOS sees, the sound outputs");
     pr("  vmsb out 2                play through output 2 (or hdmi, hda, usb ...)");
     pr("  vmsb mic   vmsb boost 20  the microphone's level, its boost");
@@ -895,13 +897,20 @@ static const char *opt(const char *s) { return *s == '/' || *s == '-' ? s + 1 : 
 
 static void do_temp(int argc, char **argv)
 {
-    int set = -1;
+    int fn = 0, v = 0;
     if (argc > 1) {
-        const char *a = opt(argv[1]);
-        set = is(a, "auto") ? 0 : is(a, "cool") ? 1 : is(a, "off") ? 2 : -1;
-        if (set < 0 || argc > 2) { pr("vmtemp [cool | auto | off]   temperature, load; turbo off, as at boot, never"); return; }
+        const char *a = opt(argv[1]), *b = argc > 2 ? argv[2] : "";
+        if (is(a, "rest") && argc == 3 && all_digits(b) && strlen(b) < 3) { fn = 3; v = num(b); }
+        else if (argc == 2 && all_digits(a) && strlen(a) < 4 && num(a) >= 40 && num(a) <= 120) { fn = 2; v = num(a); }
+        else if (argc == 2 && (is(a, "auto") || is(a, "cool") || is(a, "off"))) { fn = 1; v = is(a, "cool") ? 1 : is(a, "off") ? 2 : 0; }
+        else {
+            pr("vmtemp [cool | auto | off]   temperature, load; turbo off, as at boot, never");
+            pr("vmtemp 75                    stay under about 75 C (40 to 120)");
+            pr("vmtemp rest 50               DOS halted 50%% of the time (0 to 90)");
+            return;
+        }
     }
-    pr_text(thermal_text(set));
+    pr_text(thermal_text(fn, v));
 }
 
 static void do_power(int argc, char **argv)

@@ -10,12 +10,16 @@
      turbo off    near the limit the CPU's turbo / boost clocks are turned
                   off. DOS doesn't miss them, and the top few hundred MHz
                   cost the most heat.
-     rests        still too hot: DOS is halted (HLT) for 1 ms in 5, then
-                  4 in 8, then 12 in 16. The timer, sound, screen and
+     rests        still too hot: DOS is halted (HLT) for 20% of the time,
+                  then 50%, then 75%, a millisecond at a time. The timer, sound, screen and
                   drivers go on.
 
    Both are undone as it cools. cool=on: turbo off from the start (VMTEMP
    COOL); cool=off: only the readings (VMTEMP OFF).
+
+   cool=75 (VMTEMP 75): the same, but to stay at about 75 C and not only
+   under the CPU's own limit. rest=50 (VMTEMP REST 50): DOS halted half of
+   the time whatever the temperature, for a CPU with no sensor known here.
 
    Sensors: Intel's digital thermal sensor (core and package, Linux's
    coretemp), AMD's Tctl through the northbridge's or SMU's registers
@@ -46,6 +50,8 @@ static int limit_known;                        /* the CPU says so (else a usual 
 static int adjust;                             /* AMD: Tctl reads this much too high on some models */
 static int may_act;                            /* the readings are good enough to act on */
 static int mode;
+static int target;                             /* C, VMTEMP n; 0: near the CPU's limit only */
+static volatile int rest_pct;                  /* VMTEMP REST n: DOS halted this much always, in tens */
 static char brand[49];
 
 static int now_mc, peak_mc = -1000000;
@@ -213,6 +219,10 @@ static void intel_init(u32 leaf6)
     }
 }
 
+static int dec(const char *s) { int n = 0; while (*s >= '0' && *s <= '9' && n < 1000) n = n * 10 + *s++ - '0'; return n; }
+static void set_target(int c) { target = !c ? 0 : c < 40 ? 40 : c > 120 ? 120 : c; }
+static void set_rest(int pct) { rest_pct = pct > 90 ? 90 : (pct + 5) / 10 * 10; }
+
 /* Boot CPU, before the helpers start. */
 void thermal_init(void)
 {
@@ -237,7 +247,10 @@ void thermal_init(void)
         for (int n = (int)strlen(brand); n && brand[n - 1] == ' '; ) brand[--n] = 0;
     }
     const char *o = strstr(cmdline, "cool=");
-    if (o) mode = !strncmp(o + 5, "on", 2) ? COOL_ON : !strncmp(o + 5, "off", 3) ? COOL_OFF : COOL_AUTO;
+    if (o && o[5] >= '0' && o[5] <= '9') set_target(dec(o + 5));
+    else if (o) mode = !strncmp(o + 5, "on", 2) ? COOL_ON : !strncmp(o + 5, "off", 3) ? COOL_OFF : COOL_AUTO;
+    o = strstr(cmdline, "rest=");
+    if (o) set_rest(dec(o + 5));
     if (vm || (!intel && !amd)) return;
     if (maxl >= 6) cpuid_(6, leaf6);
     has_perf = (leaf6[2] & 1) && tsc_khz();
@@ -268,7 +281,7 @@ void thermal_init(void)
 }
 
 /* ---------------- keeping it cool ---------------- */
-static const struct { u8 run, rest; } duty[] = { { 1, 0 }, { 4, 1 }, { 4, 4 }, { 4, 12 } };   /* ms */
+static const u8 level_pct[] = { 0, 20, 50, 75 };                    /* of the time DOS is halted */
 static volatile int rest_level;
 static u32 n_turbo_off, n_rests;
 static int hot, cool_secs, log_left = 40;
@@ -288,6 +301,7 @@ static void govern(void)
         return;
     }
     int room = limit - now_mc;
+    if (target && target * 1000 + 4000 < limit) room = target * 1000 + 4000 - now_mc;   /* turbo off 6 C under it, rests at it */
     hot = room <= 10000 ? hot + 1 : 0;                              /* half a second of it, not a spike */
     if (hot >= 2 && !turbo_want && turbo_msr) {
         turbo_want = 1;
@@ -300,7 +314,7 @@ static void govern(void)
         if (hot >= 2 && rest_level < 3) {
             rest_level++;
             if (!n_rests++) video_osd("CPU too hot: DOS slowed down (VMTEMP)");
-            act(rest_level == 1 ? "DOS rests 1 ms in 5" : rest_level == 2 ? "DOS rests 4 ms in 8" : "DOS rests 12 ms in 16");
+            act(rest_level == 1 ? "DOS rests 20% of the time" : rest_level == 2 ? "DOS rests 50% of the time" : "DOS rests 75% of the time");
         }
     } else if (room >= 9000 && rest_level) {
         rest_level--;
@@ -327,16 +341,24 @@ void thermal_tick(void)
     thermal_cpu();
 }
 
-/* Boot CPU, about to go back to DOS (v86.c, the end of a tick; hv.c, before
-   the VM runs), interrupts off: DOS's rest, if it's due one. */
+/* Boot CPU, about to go back to DOS (v86.c, the end of a tick that came in
+   real or protected mode; hv.c, before the VM runs), interrupts off: DOS's
+   rest, if it's due one. A millisecond at a time, spread evenly (50%: every
+   other one), so a game's frames and sound interrupts stay even. */
+int thermal_resting;
 void thermal_rest(void)
 {
-    static u32 mark;
-    int l = rest_level;
-    if (!l || ticks - mark < duty[l].run) return;
-    u32 t0 = ticks;
-    while (ticks - t0 < duty[l].rest) idle_wait();
-    mark = ticks;
+    static u32 last, due;
+    u32 pct = level_pct[rest_level];
+    if (pct < (u32)rest_pct) pct = (u32)rest_pct;
+    if (!pct || ticks == last) return;
+    thermal_resting = 1;
+    for (due += pct; due >= 100; due += pct) {
+        due -= 100;
+        for (u32 t0 = ticks; ticks == t0; ) idle_wait();
+    }
+    thermal_resting = 0;
+    last = ticks;
 }
 
 /* ---------------- VMTEMP.COM ---------------- */
@@ -358,7 +380,11 @@ static void report(void)
     int t;
     text_len = 0; text[0] = 0;
     if (brand[0]) add("%s\r\n", brand);
-    if (vm) { add("No readings: this is a virtual machine.\r\n"); return; }
+    if (vm) {
+        add("No readings: this is a virtual machine.\r\n");
+        if (rest_pct) add("Rest         DOS halted %d%% of the time (VMTEMP REST)\r\n", rest_pct);
+        return;
+    }
     if (sensor && read_mc(&t)) {
         now_mc = t;
         if (t > peak_mc) { peak_mc = t; peak_at = ticks; }
@@ -379,7 +405,9 @@ static void report(void)
     add("Cooling      %s\r\n", !sensor && mode != COOL_ON ? "none: vmdos can't tell how hot it is" :
         mode == COOL_OFF ? "off (VMTEMP OFF)" : !may_act ? "turbo only, on this CPU" :
         rest_level == 3 ? "DOS slowed to a quarter" : rest_level == 2 ? "DOS slowed to half" : rest_level ? "DOS slowed a little" :
-        mode == COOL_ON ? "turbo off, and DOS slowed down when it's still too hot" : "automatic, near the limit");
+        target ? "automatic" : mode == COOL_ON ? "turbo off, and DOS slowed down when it's still too hot" : "automatic, near the limit");
+    if (target && sensor && may_act && mode != COOL_OFF) add("Keep under   about %d C (VMTEMP %d)\r\n", target, target);
+    if (rest_pct) add("Rest         DOS halted %d%% of the time (VMTEMP REST)\r\n", rest_pct);
     if (n_turbo_off || n_rests) add("So far       turbo turned off %u time%s, DOS slowed %u time%s (DMESG says when)\r\n",
                                     n_turbo_off, n_turbo_off == 1 ? "" : "s", n_rests, n_rests == 1 ? "" : "s");
     if (sensor == S_INTEL && ((u32)rdmsr_(has_pkg ? 0x1B1 : 0x19C) & 2)) add("The CPU has hit its limit and throttled itself since it was powered on.\r\n");
@@ -388,18 +416,28 @@ static void report(void)
 static void set_mode(int m)
 {
     mode = m;
+    if (m != COOL_ON) { target = 0; rest_pct = 0; }
     hot = cool_secs = 0;
     rest_level = 0;
     turbo_want = mode == COOL_ON;
     thermal_cpu();
 }
 
+static void set(int fn, int v)                 /* as BL and CL below */
+{
+    if (fn == 1 && v <= COOL_OFF) set_mode(v);
+    else if (fn == 2) {
+        if (mode == COOL_OFF) set_mode(COOL_AUTO);
+        set_target(v);
+    } else if (fn == 3) set_rest(v);
+}
+
 /* vmtemp in the media console (media.c), from the timer tick. */
-const char *thermal_text(int set)
+const char *thermal_text(int fn, int v)
 {
     u32 fl;
     __asm__ volatile("pushf; pop %0; cli" : "=r"(fl) :: "memory");
-    if (set >= 0) set_mode(set);
+    set(fn, v);
     report();
     if (fl & EFL_IF) sti();
     return text;
@@ -407,7 +445,8 @@ const char *thermal_text(int set)
 
 /* INT 2Fh AX=5654h: BL = 0 the text above: EDX = position (0: made anew),
    CX = size of the buffer at ES:DI; returns CX = bytes, EDX = the next
-   position. BL = 1: CL = 0 automatic, 1 turbo off, 2 off.
+   position. BL = 1: CL = 0 automatic, 1 turbo off, 2 off. BL = 2: CL = the
+   temperature to stay under, C (0: none). BL = 3: CL = percent DOS rests.
    BX = 'VM', AX = the temperature in C (8000h: can't tell). */
 void thermal_api(struct regs *r)
 {
@@ -416,9 +455,8 @@ void thermal_api(struct regs *r)
     BX(r) = 0x564D;
     u32 fl;
     __asm__ volatile("pushf; pop %0; cli" : "=r"(fl) :: "memory");   /* the tick reads the same registers */
-    if (fn == 1) {
-        if ((room & 0xFF) <= COOL_OFF) set_mode((int)(room & 0xFF));
-    } else {
+    if (fn >= 1 && fn <= 3) set(fn, (int)(room & 0xFF));
+    else {
         if (!pos) report();
         u32 n = pos < text_len ? text_len - pos : 0;
         if (n > room) n = room;

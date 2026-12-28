@@ -429,9 +429,10 @@ void net_api(struct regs *r);
 void thermal_init(void);                      /* thermal.c: the CPU's temperature, turbo, load */
 void thermal_tick(void);                      /* boot CPU, each timer tick */
 void thermal_cpu(void);                       /* any CPU, now and then: its turbo as wanted, its load */
+extern int thermal_resting;                   /* in it: IRQ 0s are owed, not lost (vdev.c) */
 void thermal_rest(void);                      /* boot CPU, about to go back to DOS: rests it when the CPU is too hot */
 void thermal_api(struct regs *r);             /* INT 2Fh AX=5654h, VMTEMP.COM */
-const char *thermal_text(int set);            /* the media console's vmtemp: what VMTEMP prints; set: 0 auto, 1 cool, 2 off, -1 as it is */
+const char *thermal_text(int fn, int v);      /* the media console's vmtemp: what VMTEMP prints; first sets fn (0: nothing) to v, as INT 2Fh's BL, CL */
 const char *battery_text(int verbose);        /* the media console's vmpower (battery.c); 0: VMPOWER is at it */
 void cache_stats(u32 v[9], int zero);         /* disk.c: VMCACHE's nine figures; then the counts back to 0 */
 const char *vmdos_version(void);              /* cpu.c: git describe */

@@ -112,14 +112,15 @@ int main(int argc, char **argv)
 {
     int k = argc > 1 ? atoi(argv[1]) : -1;
     if (k < 0) {                                /* each on a fresh copy of thermal.c's state */
-        for (int i = 0; i < 9; i++) { char b[256]; snprintf(b, sizeof b, "%s %d", argv[0], i); fflush(stdout); if (system(b)) return 1; }
+        for (int i = 0; i < 11; i++) { char b[256]; snprintf(b, sizeof b, "%s %d", argv[0], i); fflush(stdout); if (system(b)) return 1; }
         puts("all passed");
         return 0;
     }
     switch (k) {
-    case 0: case 1: case 2: case 8:
+    case 0: case 1: case 2: case 8: case 9: case 10:
         c = (typeof(c)){ INTEL, 0x906EA, 0, 0x77, 1, 0x100, "Intel(R) Core(TM) i7-8750H CPU @ 2.20GHz", 100 };
         if (k == 1) cmdline = "cool=off"; else if (k == 2) cmdline = "debug=1 cool=on";
+        if (k == 9) cmdline = "cool=75"; else if (k == 10) cmdline = "rest=50 cool=off";
         if (k == 8) misc = 1ull << 38, c.leaf6a = 0x75;
         break;
     case 3: c = (typeof(c)){ INTEL, 0x10676, 0, 1, 1, 0, "Intel(R) Core(TM)2 Duo CPU P8600", 100, .core2 = 1 }; break;
@@ -135,6 +136,31 @@ int main(int argc, char **argv)
     if (k == 5) { expect(now_mc == 40000, "the 1800X's 20 C offset taken off"); show(); return 0; }
     expect(now_mc / 1000 == 40, "reads 40 C");
     if (k == 6) expect(limit == 90000, "limit from the northbridge");
+    if (k == 9) {
+        double top = 0;
+        quiet = 1; power = 110; secs(120);
+        for (int i = 0; i < 240; i++) { secs(1); if (temp > top) top = temp; }
+        quiet = 0; show();
+        printf("  at most %.1f C\n", top);
+        expect(turbo_want && rested && top < 79 && temp > 65, "cool=75: kept at about 75 C");
+        struct regs r = { .ebx = 2, .ecx = 60 };
+        thermal_api(&r); quiet = 1; secs(120); quiet = 0;
+        expect(temp < 64, "VMTEMP 60");
+        r = (struct regs){ .ebx = 1, .ecx = 0 };
+        thermal_api(&r); quiet = 1; secs(120); quiet = 0;
+        expect(!target && temp > 80, "VMTEMP AUTO: up to the CPU's limit again");
+        return 0;
+    }
+    if (k == 10) {
+        u32 t0 = ticks, r0 = rested;
+        power = 50; secs(10); show();
+        u32 p = (rested - r0) * 100 / (ticks - t0);
+        expect(p >= 47 && p <= 53, "rest=50: half of the time");
+        struct regs r = { .ebx = 3, .ecx = 0 };
+        thermal_api(&r); r0 = rested; secs(5);
+        expect(rested == r0, "VMTEMP REST 0");
+        return 0;
+    }
     power = 50; secs(60);
     expect(turbo_want == (k == 2) && !rest_level, "75 C: left alone");
     double max = 0;
