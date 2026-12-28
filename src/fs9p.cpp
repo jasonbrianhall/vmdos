@@ -2466,6 +2466,16 @@ bool hv_hook()
     return true;
 }
 
+// Windows takes DOS into the VM with drives mounted: the same hook, once
+// (it stays in the chain, so a second one would go round in circles).
+bool win_hook()
+{
+    bool any = false;
+    for (int i = 0; i < 26; i++) any |= mnts[i].used;
+    u16 next = rd16(0xF0000u + 0x240);
+    return !any || (next && rd32(0xF0000u + next)) || hv_hook();
+}
+
 int mount(struct regs* r)
 {
     u32 pb = LIN(r->v86_es, DI(r));
@@ -2708,6 +2718,8 @@ int fs9p_redir(struct regs* r)
 // error, or -1: not a 9P drive with long names (use the name as it is).
 // kdos: drive dr's CDS entry (0: not a 9P drive), whose current folder
 // fs9p reads for relative names; kdos's DOS keeps it up to date
+extern "C" int fs9p_win_hook(void) { return win_hook(); }
+
 extern "C" u32 fs9p_cds(int dr)
 {
     Mount* m = mount_of(dr);

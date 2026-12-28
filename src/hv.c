@@ -127,6 +127,7 @@ void svm_run(u32 vmcb_pa, u32 host_save_pa, u32 *g);
 int hv_host_pae(void);
 u64 hv_host_pde(u32 lin);
 u64 *hv_host_pt0(void);
+u64 hv_host_pte(u32 lin);
 void hv_swap_pde0(u64 pde);
 extern volatile int hv_tlb_dirty;
 u32 video_vram_base(u32 *size);
@@ -182,12 +183,28 @@ void hv_map_gpa(u32 gpa, u32 host)
     hv_tlb_dirty = 1;
 }
 
+/* host linear 1 MB+64K..9 MB: the VM's extended memory (the DPMI window's
+   place; nothing else runs meanwhile), 9-10 MB unmapped. Off: what was
+   there before, for V86 mode again. */
+static void vm_window(int on)
+{
+    static u64 *was;
+    static int is_on;
+    if (on == is_on) return;
+    if (!was) was = phys_alloc(((10u << 20) - EXT_START) / 4096 * 8);
+    for (u32 a = EXT_START, i = 0; a < 10u << 20; a += 4096, i++) {
+        if (on) {
+            was[i] = hv_host_pte(a);
+            map_page(a, a < VM_TOP ? (u32)(uintptr_t)ext + (a - EXT_START) : 0, a < VM_TOP ? 7 : 0);
+        } else map_page(a, (u32)was[i] & ~0xFFFu, (u32)was[i] & 0xFFF);
+    }
+    is_on = on;
+    tlb_flush();
+}
+
 static int npt_init(void)
 {
-    /* host linear 1 MB+64K..9 MB: the VM's extended memory (the DPMI
-       window's place; nothing else runs now), 9-10 MB unmapped */
-    for (u32 a = EXT_START; a < 10u << 20; a += 4096)
-        map_page(a, a < VM_TOP ? (u32)(uintptr_t)ext + (a - EXT_START) : 0, a < VM_TOP ? 7 : 0);
+    vm_window(1);
     npt_pdpt = phys_alloc(4096);
     for (int i = 0; i < 4; i++) {
         npt_pd[i] = phys_alloc(4096);
@@ -954,8 +971,12 @@ static u8 *vm_ram(u32 mb)
     return p;
 }
 
-static int hv_setup(void)
+/* most: MB at most when vmmem= isn't given. Once: the VM's RAM and tables
+   stay for the next time. */
+static int hv_setup(u32 most)
 {
+    static int ready;
+    if (ready) { vm_window(1); return 0; }
     int e = svm_check();
     if (e == 5) { e = vmx_check(); vmx = !e; }
     if (e) return e;
@@ -969,7 +990,7 @@ static int hv_setup(void)
            up to VM_MAX_MB (the VESA framebuffer's place), if it's there. */
         u32 mb = phys_spare() >> 21;
         if (mb < VM_AUTO_MIN) mb = VM_AUTO_MIN;
-        if (mb > VM_AUTO_MAX) mb = VM_AUTO_MAX;
+        if (mb > most) mb = most;
         const char *m = strstr(cmdline, "vmmem=");
         if (m) { mb = 0; for (m += 6; *m >= '0' && *m <= '9'; m++) if (mb < 100000) mb = mb * 10 + (u32)(*m - '0'); }
         if (mb < 9) mb = 9;
@@ -992,7 +1013,9 @@ static int hv_setup(void)
     if (vmx) {                                                    /* the VMCB is VT-x's shadow of the VMCS */
         vmcb = phys_alloc(4096);
         npt_init();                                               /* (maps the VM's memory into the host) */
-        return vmx_setup(vmcb);
+        if ((e = vmx_setup(vmcb))) { vm_window(0); return e; }
+        ready = 1;
+        return 0;
     }
     vmcb = phys_alloc(4096); hsave = phys_alloc(4096); hvsave = phys_alloc(4096);
     iopm = phys_alloc(12288); msrpm = phys_alloc(8192);
@@ -1004,6 +1027,7 @@ static int hv_setup(void)
     rdmsr(0xC0000080, &lo, &hi);
     wrmsr(0xC0000080, lo | 0x1000, hi);                           /* EFER.SVME */
     wrmsr(0xC0010117, (u32)(uintptr_t)hsave, 0);                  /* VM_HSAVE_PA */
+    ready = 1;
     return 0;
 }
 
@@ -1087,11 +1111,39 @@ void sb_out_stop(void);
 void gus_stop(void);
 extern int xms_hidden;
 
+/* The VM's video ROM. Filled each time, not just the first: on a restart
+   bios_init clears the first MB while this is still mapped at C000h. */
+static void vrom_make(void)
+{
+    if (!vrom) vrom = phys_alloc(VROM_SIZE);
+    memset(vrom, 0xFF, VROM_SIZE);
+    u16 svc10 = rd16(0xF0000u + 0x10 * 2);
+    u8 hdr[] = { 0x55, 0xAA, VROM_SIZE / 512, 0xCB,              /* init entry: RETF */
+                 0xEA, (u8)svc10, (u8)(svc10 >> 8), 0x00, 0xF0 };   /* C000:0004: JMP F000:int10 */
+    memcpy(vrom, hdr, sizeof hdr);
+    memcpy(vrom + 0x1E, "IBM VGA", 7);                            /* where some software looks for the name */
+    u8 sum = 0;
+    for (u32 i = 0; i < VROM_SIZE - 1; i++) sum += vrom[i];
+    vrom[VROM_SIZE - 1] = (u8)-sum;
+}
+
+/* The empty bus: reads FFh (filled each time too). */
+static void hole_make(void)
+{
+    if (!hole_page) hole_page = phys_alloc(4096);
+    memset(hole_page, 0xFF, 4096);
+}
+
 /* The VM's machine as at power-on: vmdos's devices and BIOS reset, its
    extended memory cleared, the upper memory area empty and the video ROM
    at C000h as the VM has them. */
+static int takeover;                          /* the VM runs the DOS V86 mode had (hv_win_enter) */
+void xms_pool(u8 *mem, u32 len, u32 gpa);
+void xms_pool_off(void);
 static void vm_reset_machine(void)
 {
+    takeover = 0;                                                 /* (restarted while Windows ran: VMHV's from now on) */
+    xms_pool_off();
     disk_flush();
     rlock_take(&sound_lock);                     /* the helper CPU's render */
     cdaudio_stop();
@@ -1106,7 +1158,7 @@ static void vm_reset_machine(void)
     vdev_init();
     bios_init();
     memset(ext, 0, VM_TOP - EXT_START);
-    if (!hole_page) { hole_page = phys_alloc(4096); memset(hole_page, 0xFF, 4096); }
+    hole_make();
     for (u32 a = HOLE_LO; a < HOLE_HI; a += 4096) map_page(a, (u32)(uintptr_t)hole_page, 5);   /* read-only */
     /* A video BIOS ROM at C000h (32 KB), as on any PC with a VGA card: the
        55AAh signature, a checksum, and INT 10h entering it (a far jump to
@@ -1117,18 +1169,7 @@ static void vm_reset_machine(void)
         for (u32 a = 0; a < v3len; a += 4096)                    /* video=vbe: writable, as shadow RAM while its init runs again */
             map_page(HOLE_LO + a, guest_phys(HOLE_LO + a), vga_native ? 7 : 5);
     } else {
-    if (!vrom) {
-        vrom = phys_alloc(VROM_SIZE);
-        memset(vrom, 0xFF, VROM_SIZE);
-        u16 svc10 = rd16(0xF0000u + 0x10 * 2);
-        u8 hdr[] = { 0x55, 0xAA, VROM_SIZE / 512, 0xCB,          /* init entry: RETF */
-                     0xEA, (u8)svc10, (u8)(svc10 >> 8), 0x00, 0xF0 };   /* C000:0004: JMP F000:int10 */
-        memcpy(vrom, hdr, sizeof hdr);
-        memcpy(vrom + 0x1E, "IBM VGA", 7);            /* where some software looks for the name */
-        u8 sum = 0;
-        for (u32 i = 0; i < VROM_SIZE - 1; i++) sum += vrom[i];
-        vrom[VROM_SIZE - 1] = (u8)-sum;
-    }
+    vrom_make();
     for (u32 a = 0; a < VROM_SIZE; a += 4096) map_page(HOLE_LO + a, (u32)(uintptr_t)vrom + a, 5);
     wr16(0x10 * 4, 0x0004); wr16(0x10 * 4 + 2, 0xC000);     /* INT 10h into the ROM */
     }
@@ -1194,10 +1235,11 @@ static void hv_soft_boot(void)
     vm_go(&r0);
 }
 
+static void hv_loop(void);
 int hv_start(int key)
 {
     if (kdos_wanted()) kdos_on = 1;                               /* shell=kernel: it, not FreeDOS, in the VM */
-    int e = hv_setup();
+    int e = hv_setup(VM_AUTO_MAX);
     if (e) { kprintf("VMHV: %s\n", hv_err[e]); return e; }
     kprintf("VMHV: restarting DOS in a virtual machine (%s, 640 KB + %u KB)\n", vmx ? "Intel VT-x" : "AMD-V", (VM_TOP >> 10) - 1024);
     smp_park();                                                   /* VMHV on the boot CPU alone */
@@ -1214,7 +1256,14 @@ int hv_start(int key)
         kdos_boot(&r0.cs, &r0.eip, &r0.ss, &r0.esp);
     } else bios_boot(&r0);
     vm_go(&r0);
+    hv_loop();
+    return 4;                                                     /* (never: it only leaves a takeover) */
+}
 
+/* Run the VM. Returns only when Windows gives the CPU back (hv_win_leave). */
+static int leaving;
+static void hv_loop(void)
+{
     for (;;) {
         if (hv_force) force_exit();
         if (soft_boot_req && usb_quiet() && !disk_busy() && !hd_busy()) hv_soft_boot();
@@ -1340,12 +1389,125 @@ int hv_start(int key)
         gview_end();
         if (perf_on) hx_account(code, tsc_read() - hx_t0);
         __asm__ volatile("sti; nop; cli" ::: "memory");          /* the host's interrupts */
+        if (leaving) { leaving = 0; return; }
     }
 }
 
+/* ---------------- Windows 3.x takes the CPU ----------------
+   386 Enhanced mode starts from real mode. When a memory manager has DOS in
+   V86 mode, Windows asks it over INT 2Fh AX=1605h for a routine that turns
+   V86 mode off, and calls it (AX=0) just before it switches to protected
+   mode itself; AX=1 turns it on again when Windows ends. (The interface is
+   in the Windows 3.1 Device Driver Adaptation Guide.) Standard mode has no
+   such routine: real mode by the time INT 2Fh 1605h returns.
+
+   V86 mode is all vmdos can turn off; the BIOS and the devices are its own.
+   So "real mode" is VMHV's VM, not restarted but handed the DOS that is
+   running: its first 1 MB + 64 KB is guest_ram in V86 mode and in the VM
+   alike, and the same BIOS stubs and virtual devices serve both. What
+   changes is extended memory (kernel RAM out of the guest's sight in V86
+   mode): from 1605h on, XMS blocks come from the VM's RAM and Lock gives
+   the address the VM has them at (xms.c, xms_pool).
+
+   It runs in the V86 monitor's own trap (win_api, v86.c): hv_win_enter
+   returns, with the registers the VM left off at, and V86 mode goes on. */
+#define WIN_MB 64                              /* the VM's RAM for it, without vmmem= (XMS 2.0 can't tell of more) */
+int dpmi_client_active(void);
+int ems_idle(void);
+int fs9p_win_hook(void);                      /* fs9p.cpp: mounted drives work in the VM */
+
+int hv_win_prepare(char *msg, u32 max)
+{
+    if (hv_active) { snprintf(msg, max, "vmdos: this is VMHV's virtual machine already."); return 1; }
+    if (dpmi_client_active()) { snprintf(msg, max, "vmdos: a DPMI program is running; exit it, then start Windows."); return 2; }
+    if (!fs9p_win_hook()) { snprintf(msg, max, "vmdos: the network drives can't go along; unmount them."); return 3; }
+    int e = hv_setup(WIN_MB);
+    if (e) {
+        snprintf(msg, max, "vmdos: %s.", hv_err[e]);
+        kprintf("VMHV: Windows can't have the CPU: %s\n", hv_err[e]);
+        return e + 16;
+    }
+    vm_window(0);                                                 /* not yet */
+    xms_pool(ext, VM_TOP - EXT_START, EXT_START);
+    return 0;
+}
+
+/* C0000h-EFFFFh for Windows, on or off. It looks there for ROMs and for
+   room: the video ROM at C000h with INT 10h entering it, as in VMHV; the EMS
+   page frame, if nobody uses it, an empty bus. UMBs stay what they are. */
+static void win_upper(int on)
+{
+    static u8 mine[(HOLE_HI - HOLE_LO) >> 12];
+    static int vec10;
+    u16 svc10 = rd16(0xF0000u + 0x10 * 2);
+    if (on) {
+        hole_make();
+        if (!v3_on && !vga_native) {
+            vrom_make();
+            for (u32 a = 0; a < VROM_SIZE; a += 4096) { map_page(HOLE_LO + a, (u32)(uintptr_t)vrom + a, 5); mine[a >> 12] = 1; }
+            vec10 = rd16(0x10 * 4 + 2) == 0xF000 && rd16(0x10 * 4) == svc10;
+            if (vec10) { wr16(0x10 * 4, 0x0004); wr16(0x10 * 4 + 2, 0xC000); }
+        }
+        if (ems_idle())
+            for (u32 a = 0xE0000; a < 0xF0000; a += 4096) { map_page(a, (u32)(uintptr_t)hole_page, 5); mine[(a - HOLE_LO) >> 12] = 1; }
+    } else {
+        for (u32 a = HOLE_LO; a < HOLE_HI; a += 4096) {
+            u32 i = (a - HOLE_LO) >> 12, p = page_phys(a) & ~0xFFFu;
+            if (mine[i] && (p == (u32)(uintptr_t)hole_page || (vrom && p - (u32)(uintptr_t)vrom < VROM_SIZE)))
+                map_page(a, guest_phys(a), 7);                    /* (else something was mapped there since: EMS) */
+            mine[i] = 0;
+        }
+        if (vec10 && rd16(0x10 * 4 + 2) == 0xC000 && rd16(0x10 * 4) == 4) { wr16(0x10 * 4, svc10); wr16(0x10 * 4 + 2, 0xF000); }
+        vec10 = 0;
+    }
+    tlb_flush();
+}
+
+u32 hv_win_enter(struct regs *r, int iflag)
+{
+    kprintf("VMHV: Windows takes the CPU: DOS goes on in the virtual machine (%s, %u MB)\n", vmx ? "Intel VT-x" : "AMD-V", VM_TOP >> 20);
+    disk_flush();
+    smp_park();
+    vm_window(1);
+    win_upper(1);
+    guest_a20(1);                                                 /* Windows 3.1 counts on it before it asks */
+    menu_key = 0;
+    vm_go(r);
+    takeover = 1;
+    V32(S_RFLAGS) = (r->eflags & 0x0CD5u) | 2 | (iflag ? EFL_IF : 0);
+
+    hv_loop();
+
+    struct regs t;
+    get_regs(&t);
+    r->eax = t.eax; r->ebx = t.ebx; r->ecx = t.ecx; r->edx = t.edx; r->esi = t.esi; r->edi = t.edi; r->ebp = t.ebp;
+    r->eip = t.eip & 0xFFFF; r->esp = t.esp & 0xFFFF; r->cs = t.cs; r->ss = t.ss;
+    r->v86_es = t.v86_es; r->v86_ds = t.v86_ds; r->v86_fs = t.v86_fs; r->v86_gs = t.v86_gs;
+    hv_active = 0;
+    takeover = 0;
+    win_upper(0);
+    vm_window(0);
+    video_b000_map();
+    tss_reload();
+    smp_unpark();
+    kprintf("VMHV: Windows gave the CPU back: V86 mode again\n");
+    return t.eflags;                                              /* (win_api makes them V86 mode's) */
+}
+
+int hv_win_leave(void)
+{
+    if (!takeover) return 1;
+    if ((V32(S_CR0) & 1) || (V32(S_RFLAGS) & EFL_VM)) return 2;   /* from real mode only */
+    leaving = 1;
+    return 0;
+}
+
+void hv_win_done(void) { if (!hv_active) xms_pool_off(); }
+
 /* CMOS extended memory sizes (registers 17h/18h, 30h/31h) and the INT 15h
-   memory calls, for the VM (bios.c, vdev.c). */
-u32 hv_ext_kb(void) { return hv_active ? (VM_TOP >> 10) - 1024 : 0; }
+   memory calls, for the VM (bios.c, vdev.c). None while Windows has V86
+   mode's DOS in the VM: it is all XMS's, as HIMEM reports it. */
+u32 hv_ext_kb(void) { return hv_active && !takeover ? (VM_TOP >> 10) - 1024 : 0; }
 
 int hv_e820(struct regs *r)
 {

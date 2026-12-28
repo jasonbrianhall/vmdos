@@ -1471,7 +1471,7 @@ The VM boots C: again. vmdos's FDCONFIG.SYS has a menu for that: choice 1
 own drivers and loads FreeDOS's HimemX and JEMM386 (in C:\VMDOS,
 `third_party/`) instead. In the VM the menu waits as usual; if no key is
 pressed, VMHV types the choice whose MENU line mentions VMHV just before
-MENUDEFAULT's timeout would pick choice 1. Choice 3 loads HimemX only, for Windows 3.x (`VMHV 3`): JEMM386
+MENUDEFAULT's timeout would pick choice 1. Choice 3 loads HimemX only, for Windows 3.x (`VMHV 3`; or see below): JEMM386
 doesn't do the handshake (INT 2Fh 1605h) by which Windows takes over from
 an EMM386 for 386 Enhanced mode, and Windows says it can't run while
 protected-mode software is running; without EMM386 the CPU is in real
@@ -1543,6 +1543,32 @@ Ctrl+Shift+F10 logs the same state (the VM, the screen's redraws, the
 Voodoo 3) when the screen freezes but the keyboard still works.
 
 Windows 3.x, 95, 98 and ME all run in the VM.
+
+### Windows 3.x from vmdos's own DOS (beta, untested with Windows itself)
+
+`WIN` doesn't need `VMHV 3` first: VMXMS.SYS answers the calls with which
+Windows 3.x takes the CPU from a memory manager (INT 2Fh AX=1605h/1606h and
+the routine returned in DS:SI, as in the Windows 3.1 Device Driver Adaptation
+Guide). When Windows wants V86 mode off, `hv_win_enter` (`src/hv.c`) puts the
+DOS that is running, as it is, into the VM in real mode; when Windows ends,
+V86 mode goes on where the VM left off. DOS isn't restarted.
+
+- It needs what VMHV needs (AMD-V or VT-x). Without it, or with a DPMI
+  program running, VMXMS.SYS says why and Windows doesn't start.
+- Until Windows ends, XMS comes from the VM's own RAM (`xms_pool`, `src/xms.c`),
+  and Lock gives addresses that are real there: 64 MB, or `vmmem=N`. A block
+  from before is moved there when it's locked. vmdos keeps that RAM (and
+  VMHV uses the same, so later the VM is that big) until it restarts.
+- VMEMS.SYS hides its device name meanwhile. There is no EMS/UMB import
+  (IOCTL read) and no VCPI: Windows finds no EMM386 and does EMS itself.
+- Standard mode (`WIN /S`) is in real mode as soon as 1605h returns.
+- `shell=kernel` doesn't have this: it loads no VMXMS.SYS.
+- FreeDOS's kernel needs WIN31SUPPORT for Enhanced mode (`third_party/fdkernel`).
+
+`tests/wintake.asm` goes through the same steps as Windows (locked XMS by
+its physical address, protected mode with paging, DOS and BIOS calls before
+and after, twice or in Standard mode). `WINTAKE T` leaves DOS in the VM, to
+try other software there (`JEMM386 LOAD`), `WINTAKE U` takes it back.
 
 Not yet: SD/32A gets stuck in a loop in DOS/32A's kernel; a
 PAE-paging guest; the CD-ROM (VMCD) inside the VM.

@@ -12,12 +12,30 @@ header: dd -1                   ; next driver
         dw 0xC000               ; character device, IOCTL supported
         dw strategy
         dw interrupt
-        db "EMMXXXX0"
+name:   db "EMMXXXX0"
 
 req:    dd 0
 stub:   dd 0                    ; F000:int67, the monitor's trap
 
 int67:  jmp far [cs:stub]
+
+; While Windows 3.x runs (INT 2Fh AX=1605h to 1606h) the device goes by
+; another name: Windows would take an EMMXXXX0 for a memory manager whose
+; page tables it can import (or that has VCPI), and does EMS itself.
+old2f:  dd 0
+int2f:  cmp ax, 0x1605
+        je .start
+        cmp ax, 0x1606
+        je .end
+        jmp far [cs:old2f]
+.start: pushf
+        call far [cs:old2f]
+        or cx, cx                       ; somebody said no
+        jnz .ret
+        mov byte [cs:name], "$"
+.ret:   iret
+.end:   mov byte [cs:name], "E"
+        jmp far [cs:old2f]
 
 strategy:
         mov [cs:req], bx
@@ -77,6 +95,17 @@ init:   push ds
         mov dx, int67
         mov ax, 0x2567
         int 0x21
+        push es
+        push bx
+        mov ax, 0x352F
+        int 0x21
+        mov [old2f], bx
+        mov [old2f+2], es
+        mov dx, int2f
+        mov ax, 0x252F
+        int 0x21
+        pop bx
+        pop es
         mov dx, msg1
         mov ah, 9
         int 0x21

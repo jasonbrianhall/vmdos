@@ -383,6 +383,38 @@ void speed_call(struct regs *r)
     BX(r) = 0x564D;
 }
 
+/* INT 2Fh AX=5659h, from VMXMS.SYS (straight to the BIOS stub: V86 mode and
+   the VM both come here). BX=0: can Windows have the CPU? AX=0 yes, else
+   the reason as a $ string at ES:DI (CX bytes). 1: DOS as it is into the
+   VM, real mode; returns there. 2: back to V86 mode. 3: Windows has ended.
+   BX=564Dh on return: this is vmdos. */
+int win_api(struct regs *r)
+{
+    u16 fn = BX(r);
+    int e = 0;
+    BX(r) = 0x564D;
+    AX(r) = 0;
+    if (fn == 0) {
+        char msg[96];
+        msg[0] = 0;
+        if ((e = hv_win_prepare(msg, sizeof msg))) {
+            u32 a = LIN(r->v86_es, DI(r)), n = 0;
+            for (; msg[n] && n + 4u < CX(r); n++) wr8(a + n, (u8)msg[n]);
+            wr8(a + n, 13); wr8(a + n + 1, 10); wr8(a + n + 2, '$');
+        }
+    } else if (fn == 1) {
+        if (!hv_active) {
+            iret16(r, 0);                             /* the VM goes on where this call returns */
+            set_guest_flags(r, hv_win_enter(r, vif));
+            return BIOS_SWITCH;                       /* r is where the VM left off */
+        }
+    } else if (fn == 2) {
+        if (hv_active) e = hv_win_leave();
+    } else if (fn == 3) hv_win_done();
+    AX(r) = (u16)e;
+    return BIOS_DONE;
+}
+
 static void do_int(struct regs *r, int n, u16 ip0)
 {
     u32 tgt = (u32)rd16(n * 4 + 2) << 4 | 0;

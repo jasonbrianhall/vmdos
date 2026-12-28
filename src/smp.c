@@ -6,7 +6,7 @@
    and while they run DOS stands still. With a second core, that core does
    both instead, in a loop that follows the timer ticks; the boot CPU keeps
    DOS, the devices, USB, the network and the disks. When VMHV starts, the
-   helper is parked for good (smp_park): VMHV runs on the boot CPU alone,
+   helper is parked (smp_park; smp_unpark when Windows gives the CPU back): VMHV runs on the boot CPU alone,
    as without one (DOOM crashed in VMHV with the helper running), but for
    the Voodoo's triangles on the render helpers.
 
@@ -212,7 +212,7 @@ void ap_main(void)
         last = t;
         thermal_cpu();                                                             /* turbo off when it's hot; the load */
         __atomic_store_n(&ap_busy, 1, __ATOMIC_SEQ_CST);                         /* then look: smp_park's other half */
-        if (ap_park) { ap_busy = 0; ap_watchdog(); }
+        if (ap_park) { ap_busy = 0; ap_watchdog(); last = ticks; frame = 0; continue; }   /* back: smp_unpark */
         if (!smp_active) { ap_busy = 0; continue; }
         ap_tables_sync();                                                          /* the boot CPU's page table changes */
         __asm__ volatile("mov %%cr3,%%eax; mov %%eax,%%cr3" ::: "eax", "memory");
@@ -798,6 +798,7 @@ static void ap_watchdog(void)
     u32 last = ticks, still = 0;
     for (;;) {
         ap_doze();
+        if (!ap_park) return;                                        /* smp_unpark */
         thermal_cpu();
         u32 t = ticks;
         if (t != last || watchdog_quiet) { last = t; still = 0; continue; }
@@ -826,6 +827,18 @@ void smp_park(void)
     kprintf("smp: VMHV runs on one CPU%s%s; the helper is the watchdog%s\n",
             rows ? ", the render helpers share its redraw" : "",
             rh_task ? " and draw the Voodoo's triangles" : "", strstr(cmdline, "nowatchdog") ? " (off: nowatchdog)" : "");
+}
+
+/* DOS is back in V86 mode (hv.c: Windows gave the CPU back): the helper
+   draws and plays again, from its next look (a quarter of a second at
+   most). Without the watchdog it was halted for good: stays so. */
+void smp_unpark(void)
+{
+    if (ap_alive && (strstr(cmdline, "nowatchdog") || !apic_ok)) return;
+    __atomic_store_n(&bsp_rows, 0, __ATOMIC_SEQ_CST);
+    if (!ap_alive) return;
+    __atomic_store_n(&ap_park, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&smp_active, 1, __ATOMIC_SEQ_CST);
 }
 
 /* From kmain, last thing before DOS: the helper takes over. */

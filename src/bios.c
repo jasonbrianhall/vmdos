@@ -650,6 +650,7 @@ int bios_service(struct regs *r, int id, int via_stub)
         else if (AX(r) == 0x564F) { void module_api(struct regs *r); module_api(r); }   /* VMMOD.COM: loadable modules (module.cpp) */
         else if (AX(r) == 0x5677) { void wifi_api(struct regs *r); wifi_api(r); }       /* VMWIFI.EXE: wireless cards (module.cpp) */                   /* VMPKT.COM: likewise */
         else if (AX(r) == 0x5649) info_api(r);                  /* LSPCI.COM / LSUSB.COM: likewise */
+        else if (AX(r) == 0x5659) { int win_api(struct regs *r); return win_api(r); }   /* VMXMS.SYS: Windows 3.x starts, ends (v86.c) */
         else if (AX(r) == 0x5655) battery_api(r);               /* VMPOWER.COM: likewise */
         else if (AX(r) == 0x5654) thermal_api(r);               /* VMTEMP.COM: likewise */
         else if (AX(r) == 0x5642) sound_api(r);                 /* VMSB / VMMIC / VMVOLUME: likewise */

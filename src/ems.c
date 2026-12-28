@@ -25,6 +25,7 @@ static s16 cur[NPHYS][2];                   /* mapped: handle, logical page; -1 
 u16 umb_end = 0xF000;                       /* xms.c: UMBs end below the page frame */
 
 int ems_present(void) { return total != 0; }
+int ems_idle(void) { return total && !used; }   /* there, and nobody has pages: the page frame is empty */
 
 /* Pages a program could still get: what's left of ems=, and of the RAM. */
 static u32 nfree(void)

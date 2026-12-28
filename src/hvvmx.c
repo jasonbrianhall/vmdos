@@ -409,7 +409,8 @@ void vmx_guest_init(void)
     vmwrite(G_ACTIVITY, 0);
     vmwrite(G_PEND_DBG, 0);
     vmwrite(G_SYSENTER_CS, 0); vmwrite(G_SYSENTER_ESP, 0); vmwrite(G_SYSENTER_EIP, 0);
-    launched = 0;
+    hv_tlb_dirty = 1;                                           /* a VMCS already launched (the VM started again) goes on */
+    vpid_flush = 1;                                             /* with VMRESUME: VMLAUNCH refuses it (instruction error 4) */
 }
 
 /* ---------------- exits VT-x has and AMD-V doesn't ---------------- */

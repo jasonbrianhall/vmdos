@@ -21,6 +21,18 @@ static struct { u16 seg, paras; } umbs[8];   /* paras 0: unused */
 
 static int set_size(u16 hd, u32 kb);
 
+/* While Windows 3.x has the CPU (hv.c, the takeover): new blocks come from
+   the VM's own RAM instead of kernel memory, because Windows locks them and
+   then uses the physical address itself, through its own page tables. pool:
+   that RAM as the monitor sees it, pool_gpa: as the VM does. Blocks still
+   there when Windows is gone stay valid (hv.c keeps the RAM). */
+static u8 *pool;
+static u32 pool_len, pool_gpa;
+static int pool_on;
+void xms_pool(u8 *mem, u32 len, u32 gpa) { pool = mem; pool_len = len; pool_gpa = gpa; pool_on = 1; }
+void xms_pool_off(void) { pool_on = 0; }
+static int in_pool(const u8 *p) { return pool && p >= pool && p < pool + pool_len; }
+
 /* A restart (soft, or into a floppy): A20 off, the HMA free, the old DOS's
    blocks and UMBs given back. */
 void xms_restart(void)
@@ -85,9 +97,49 @@ void xms_init(void)
 
 static u32 bytes_of(u32 kb) { return (kb * 1024 + 4095) & ~4095u; }
 
+/* The lowest hole in the pool with room for n bytes, 0 when there is none;
+   the biggest hole and all of them, in bytes. */
+static u8 *pool_find(u32 n, u32 *largest, u32 *total)
+{
+    u32 at = 0;
+    u8 *found = 0;
+    *largest = *total = 0;
+    while (at < pool_len) {
+        u32 next = pool_len, after = pool_len;               /* the first block from at on */
+        for (int i = 1; i <= MAX_HANDLES; i++) {
+            if (!in_pool(h[i].mem)) continue;
+            u32 o = (u32)(h[i].mem - pool);
+            if (o >= at && o < next) { next = o; after = o + bytes_of(h[i].size_kb); }
+        }
+        u32 room = next - at;
+        if (room > *largest) *largest = room;
+        *total += room;
+        if (!found && room && room >= n) found = pool + at;
+        at = after;
+    }
+    return found;
+}
+
+static u8 *blk_alloc(u32 n)
+{
+    u32 lg, tot;
+    return pool_on ? pool_find(n, &lg, &tot) : phys_try_alloc(n);
+}
+static void blk_free(u8 *p, u32 n)
+{
+    if (in_pool(p)) return;                                  /* its handle forgets it: free */
+    set_user((u32)(uintptr_t)p, n, 0);
+    phys_release(p, n);
+}
+
 /* Free KiB: what's left of xms=, and of the RAM; the largest block the RAM can give. */
 static void free_space(u32 *largest, u32 *total)
 {
+    if (pool_on) {
+        pool_find(0, largest, total);
+        *largest >>= 10; *total >>= 10;
+        return;
+    }
     u32 spare = phys_spare() >> 10, big = phys_largest() >> 10;
     *total = cap_kb - used_kb < spare ? cap_kb - used_kb : spare;
     *largest = big < *total ? big : *total;
@@ -103,11 +155,11 @@ static int set_size(u16 hd, u32 kb)
         if (kb - h[hd].size_kb > tot) return 0;
     }
     if (nb != ob) {
-        u8 *m = nb ? phys_try_alloc(nb) : 0;
+        u8 *m = nb ? blk_alloc(nb) : 0;
         if (nb && !m) return 0;
         if (m && h[hd].mem) memcpy(m, h[hd].mem, ob < nb ? ob : nb);
-        if (m) set_user((u32)(uintptr_t)m, nb, 1);          /* DPMI clients use locked blocks by address */
-        if (h[hd].mem) { set_user((u32)(uintptr_t)h[hd].mem, ob, 0); phys_release(h[hd].mem, ob); }
+        if (m && !in_pool(m)) set_user((u32)(uintptr_t)m, nb, 1);   /* DPMI clients use locked blocks by address */
+        if (h[hd].mem) blk_free(h[hd].mem, ob);
         h[hd].mem = m;
     }
     used_kb = used_kb - h[hd].size_kb + kb;
@@ -225,8 +277,16 @@ void xms_call(struct regs *r)
     case 0x0C: {
         u16 hd = DX(r);
         if (!valid(hd)) { fail(r, 0xA2); return; }
+        if (pool_on && !h[hd].locks && h[hd].mem && !in_pool(h[hd].mem)) {   /* from before Windows: somewhere it can reach */
+            u32 n = bytes_of(h[hd].size_kb);
+            u8 *m = blk_alloc(n);
+            if (!m) { fail(r, 0xAD); return; }                /* lock failed */
+            memcpy(m, h[hd].mem, n);
+            blk_free(h[hd].mem, n);
+            h[hd].mem = m;
+        }
         h[hd].locks++;
-        u32 a = (u32)(uintptr_t)h[hd].mem;
+        u32 a = in_pool(h[hd].mem) ? pool_gpa + (u32)(h[hd].mem - pool) : (u32)(uintptr_t)h[hd].mem;
         DX(r) = (u16)(a >> 16); BX(r) = (u16)a; AX(r) = 1;
         return; }
     case 0x0D:

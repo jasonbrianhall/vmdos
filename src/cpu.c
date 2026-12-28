@@ -628,6 +628,14 @@ static void tables_init(void)
     idt_load();
 }
 
+/* Back to V86 mode from the VM (hv.c): a VT-x exit leaves TR with a 103-byte
+   limit, short of the port and INT n bitmaps V86 mode reads. */
+void tss_reload(void)
+{
+    gdt[3] &= ~(0x2ull << 40);                                   /* not busy, or LTR faults */
+    __asm__ volatile("ltr %w0" :: "r"(0x18) : "memory");
+}
+
 /* VME (CR4 bit 0, CPUID.1:EDX bit 1): in virtual-8086 mode the CPU does
    CLI, STI, PUSHF, POPF and IRET (16-bit) itself on EFLAGS.VIF instead of
    trapping each one to the monitor, and an INT n whose bit is clear in the

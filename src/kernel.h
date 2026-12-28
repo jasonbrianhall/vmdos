@@ -388,6 +388,10 @@ extern int host_osfxsr;                       /* cpu.c: vmdos turned SSE on (CR4
 void hv_dump_here(const char *why);
 void hv_dump_lin(u32 a, u32 len);           /* VMHV: code and stack at the guest's CS:EIP, for vgalog */           /* VMHV: the guest is in protected mode, at CS:EIP */
 int hv_start(int key);                        /* only returns on failure: an error code */
+int hv_win_prepare(char *msg, u32 max);       /* Windows 3.x starts: 0 the VM can take DOS over, else why not */
+u32 hv_win_enter(struct regs *r, int iflag);  /* DOS as it is, into the VM; back (r new, its flags) when Windows returns the CPU */
+int hv_win_leave(void);                       /* called in the VM: 0, and hv_win_enter returns after this BIOS call */
+void hv_win_done(void);                       /* Windows has ended */
 void hv_hotkey(void);                         /* Ctrl+Alt+End */
 u32 hv_ext_kb(void);                          /* the VM's extended memory (0: no VM) */
 int hv_e820(struct regs *r);
@@ -456,7 +460,9 @@ int smp_slot(void);                           /* 0..SMP_SLOTS-1: whose per-CPU s
 int par_for(u32 n, u32 chunk, void (*fn)(u32 i, void *arg), void *arg);   /* the helper's rows, shared; 0: some undrawn */
 void smp_start(u32 tramp);                    /* tramp: a free physical page below 1 MiB */
 void smp_go(void);
-void smp_park(void);                          /* VMHV: everything back on the boot CPU, for good */
+void tss_reload(void);
+void smp_unpark(void);                        /* ... and the helper again */
+void smp_park(void);                          /* VMHV: everything back on the boot CPU */
 int smp_render_count(void);                   /* render helpers that take wake-ups */
 int smp_render_take(int n, int (*fn)(int k, int run));   /* other work for n of them (the Voodoo's triangles) */
 int smp_render_kick(int k);                   /* boot CPU: k's work queued; 0: its helper faulted */
