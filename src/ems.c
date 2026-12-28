@@ -169,6 +169,16 @@ static u8 *reg_ptr(struct region *g, u32 i, u32 *left)
     return page_ptr(g->hd, (int)lp) + o % PAGE;
 }
 
+/* Do two regions of len bytes share any? *up: the second starts higher, so
+   a copy into it has to go from the end. */
+static int overlap(const struct region *s, const struct region *d, u32 len, int *up)
+{
+    if (s->type != d->type || (s->type == 1 && s->hd != d->hd)) return 0;
+    u32 unit = s->type ? PAGE : 16, a = s->seg * unit + s->off, b = d->seg * unit + d->off;
+    *up = b > a;
+    return a < b + len && b < a + len;
+}
+
 static int move_region(struct regs *r, int xchg)
 {
     u32 a = LIN(r->v86_ds, SI(r));
@@ -185,6 +195,23 @@ static int move_region(struct regs *r, int xchg)
             if (g->seg >= h[g->hd].n || (u32)g->seg * PAGE + g->off + len > (u32)h[g->hd].n * PAGE) return 0x93;
         } else if (((u32)g->seg << 4) + g->off + len > 0x100000) return 0xA2;
     }
+    int up = 0, over = overlap(&s, &d, len, &up);
+    if (over && xchg) return 0x97;
+    if (over && up) {
+        for (u32 left = len; left;) {                        /* from the end: a chunk ends at byte left - 1 */
+            u32 l1, l2, i = left - 1;
+            u8 *ps = reg_ptr(&s, i, &l1), *pd = reg_ptr(&d, i, &l2);
+            if (!ps || !pd) return 0x93;
+            l1 = (s.type ? PAGE : 4096) - l1 + 1;            /* bytes of its page up to and with this one */
+            l2 = (d.type ? PAGE : 4096) - l2 + 1;
+            u32 n = left;
+            if (n > l1) n = l1;
+            if (n > l2) n = l2;
+            memmove(pd - (n - 1), ps - (n - 1), n);
+            left -= n;
+        }
+        return s.type ? 0x92 : 0;
+    }
     for (u32 i = 0; i < len;) {
         u32 l1, l2;
         u8 *ps = reg_ptr(&s, i, &l1), *pd = reg_ptr(&d, i, &l2);
@@ -196,7 +223,7 @@ static int move_region(struct regs *r, int xchg)
         else memmove(pd, ps, n);
         i += n;
     }
-    return 0;
+    return over && s.type ? 0x92 : 0;                        /* 92h: done, but expanded memory overlapped */
 }
 
 static void write_map(u32 a) { for (int p = 0; p < NPHYS; p++) { wr16(a + p * 4, (u16)cur[p][0]); wr16(a + p * 4 + 2, (u16)cur[p][1]); } }

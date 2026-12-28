@@ -29,10 +29,15 @@ interrupt:
         push bx
         push es
         les bx, [cs:req]
-        mov word [es:bx+3], 0x0100      ; done (open, close, IOCTL, output status: all fine)
+        mov word [es:bx+3], 0x0100      ; done (open, close, output status: all fine)
+        cmp byte [es:bx+2], 3           ; IOCTL read: nothing to tell, so an error,
+        je .ioctl                       ; not success with the buffer untouched
         cmp byte [es:bx+2], 0           ; INIT?
         jne .out
         call init
+        jmp .out
+.ioctl: mov word [es:bx+3], 0x8103      ; done, error: unknown command
+        mov word [es:bx+18], 0          ; no bytes transferred
 .out:   pop es
         pop bx
         pop ax

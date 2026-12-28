@@ -17,16 +17,16 @@ extern u16 umb_end;                         /* ems.c: E000h with an EMS page fra
 static u32 cap_kb, used_kb;                 /* the most there can be (xms=), allocated */
 static struct { u8 *mem; u32 size_kb; u8 used, locks; } h[MAX_HANDLES + 1];  /* handle = index, 1.. */
 static int hma_used, a20_global, a20_local;
-static u16 umb_next;                         /* 0: UMB_START */
-static struct { u16 seg, paras; } umbs[8];
+static struct { u16 seg, paras; } umbs[8];   /* paras 0: unused */
 
 static int set_size(u16 hd, u32 kb);
 
-/* A restart into a floppy: A20 off, the HMA free, the old DOS's blocks
-   given back. */
+/* A restart (soft, or into a floppy): A20 off, the HMA free, the old DOS's
+   blocks and UMBs given back. */
 void xms_restart(void)
 {
     for (int i = 1; i <= MAX_HANDLES; i++) if (h[i].used) { set_size((u16)i, 0); h[i].used = 0; h[i].locks = 0; }
+    memset(umbs, 0, sizeof umbs);
     hma_used = 0; a20_global = a20_local = 0;
     set_a20(0);
 }
@@ -124,7 +124,7 @@ static u8 *move_ptr(u16 hd, u32 off, u32 len, int *err)
 {
     if (!hd) {
         u32 lin = LIN(off >> 16, off & 0xFFFF);
-        if (lin + len > GUEST_TOP) { *err = 0xA5; return 0; }
+        if (len > GUEST_TOP || lin > GUEST_TOP - len) { *err = 0xA7; return 0; }   /* lin + len could wrap */
         return gptr(lin);
     }
     if (!valid(hd)) { *err = 0xA3; return 0; }
@@ -143,6 +143,25 @@ static void alloc_kb(struct regs *r, u32 kb, int wide)
     AX(r) = 1;
     DX(r) = (u16)i;
     (void)wide;
+}
+
+/* The lowest free stretch of upper memory with room for want paragraphs, 0
+   when there is none; *largest: the biggest there is. */
+static u16 umb_find(u16 want, u16 *largest)
+{
+    u32 at = UMB_START, end = UMB_END;
+    u16 found = 0;
+    *largest = 0;
+    while (at < end) {
+        u32 next = end, after = end;                         /* the first block from at on */
+        for (int i = 0; i < 8; i++)
+            if (umbs[i].paras && umbs[i].seg >= at && umbs[i].seg < next) { next = umbs[i].seg; after = next + umbs[i].paras; }
+        u16 room = (u16)(next - at);
+        if (room > *largest) *largest = room;
+        if (!found && room && room >= want) found = (u16)at;
+        at = after;
+    }
+    return found;
 }
 
 static void realloc_kb(struct regs *r, u16 hd, u32 kb)
@@ -195,6 +214,7 @@ void xms_call(struct regs *r)
         u16 sh = rd16(p + 4), dh = rd16(p + 10);
         u32 so = rd32(p + 6), doff = rd32(p + 12);
         int err = 0;
+        if (len & 1) { fail(r, 0xA7); return; }              /* XMS: an even number of bytes */
         u8 *src = move_ptr(sh, so, len, &err);
         if (!src) { fail(r, err == 0xA3 ? 0xA3 : err == 0xA7 ? 0xA4 : err); return; }
         u8 *dst = move_ptr(dh, doff, len, &err);
@@ -226,24 +246,21 @@ void xms_call(struct regs *r)
     case 0x0F: realloc_kb(r, DX(r), BX(r)); return;
     case 0x8F: realloc_kb(r, DX(r), r->ebx); return;
     case 0x10: {                                  /* request UMB: DX paragraphs */
-        if (!umb_next) umb_next = UMB_START;
-        u16 left = UMB_END - umb_next;
-        if (!left) { DX(r) = 0; fail(r, 0xB1); return; }
-        if (DX(r) > left) { DX(r) = left; fail(r, 0xB0); return; }
+        u16 largest, seg = umb_find(DX(r), &largest);
+        if (!largest) { DX(r) = 0; fail(r, 0xB1); return; }
+        if (!seg) { DX(r) = largest; fail(r, 0xB0); return; }
         for (int i = 0; i < 8; i++)
             if (!umbs[i].paras) {
-                umbs[i].seg = umb_next; umbs[i].paras = DX(r);
-                BX(r) = umb_next;
-                umb_next += DX(r);
+                umbs[i].seg = seg; umbs[i].paras = DX(r);
+                BX(r) = seg;
                 AX(r) = 1;
                 return;
             }
         DX(r) = 0; fail(r, 0xB1);
         return; }
-    case 0x11:                                    /* release UMB (only the last one is reused) */
+    case 0x11:                                    /* release UMB */
         for (int i = 0; i < 8; i++)
             if (umbs[i].paras && umbs[i].seg == DX(r)) {
-                if (umbs[i].seg + umbs[i].paras == umb_next) umb_next = umbs[i].seg;
                 umbs[i].paras = 0;
                 AX(r) = 1;
                 return;
