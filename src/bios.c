@@ -3,6 +3,7 @@
 /* The guest's BIOS: data area, IVT, and the services behind the bios.asm stubs
    (INT 08h/09h/11h-17h/1Ah; INT 10h is in video.c). */
 #include "kernel.h"
+extern int kdos_on;
 
 extern const u8 bios_bin[], bios_bin_end[];
 
@@ -361,6 +362,7 @@ static int int13_(struct regs *r)
         if (!sec || head >= DISK_HEADS) { st = 0x04; break; }
         u32 lba = (cyl * DISK_HEADS + head) * DISK_SPT + sec - 1;
         st = disk_rw(lba, AL(r), LIN(r->v86_es, BX(r)), fn == 3);
+        if (fn == 3 && kdos_on) kdos_disk_written();
         if (st) AL(r) = 0;
         break; }
     case 0x08: {
@@ -388,6 +390,7 @@ static int int13_(struct regs *r)
         u32 lba = rd32(p + 8);
         if (rd32(p + 12)) { st = 0x04; break; }
         if (fn != 0x44) st = disk_rw(lba, count, buf, fn == 0x43);
+        if (fn == 0x43 && kdos_on) kdos_disk_written();
         if (st) wr16(p + 2, 0);
         break; }
     case 0x48: {
@@ -911,7 +914,6 @@ u32 kh_xms_entry(void) { return xms_hidden ? 0 : (u32)BIOS_SEG << 16 | rd16(BIOS
    VMHV passes its own). -1: the floppy drive asked for is empty (nothing
    changed). shell=kernel: DOSBox-X's DOS and shell again, not FreeDOS,
    unless a FreeDOS menu choice was asked for (as VMHV's hv_soft_boot). */
-extern int kdos_on;
 void kdos_boot(u32 *cs, u32 *eip, u32 *ss, u32 *esp);
 int bios_soft_boot(struct regs *r, void (*reset)(void))
 {

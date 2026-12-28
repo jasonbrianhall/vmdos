@@ -96,6 +96,8 @@
 #define X_VINTR   0x64
 #define X_HLT     0x78
 #define X_IOIO    0x7B
+#define X_CPUID   0x72
+#define I1_CPUID  (1u << 18)
 #define X_MSR     0x7C
 #define X_SHUT    0x7F
 #define X_NPF     0x400
@@ -262,6 +264,7 @@ static u8 *glin(u32 lin)
    0-1 MiB+64K is what the guest's page tables make of it. */
 static int gview;
 static u8 gview_absent[(GUEST_TOP + 0xFFF) >> 12];
+static u32 *gview_gpt;                                        /* the guest's page table for it */
 static u32 gview_gpa[(GUEST_TOP + 0xFFF) >> 12];              /* the guest-physical page each shows */
 
 /* What the host sees at guest-physical page gpa (below 2 MiB). A page of
@@ -279,7 +282,7 @@ void hv_gview_remap(u32 lin)
     if (!gview) return;
     for (u32 i = 0; i < (GUEST_TOP + 0xFFF) >> 12; i++)
         if (gview_gpa[i] == (lin & ~0xFFFu)) {
-            gview_pt[i] = gview_entry(gview_gpa[i]) & ~0x20ull;
+            gview_pt[i] = (gview_entry(gview_gpa[i]) & ~0x60ull) | (gview_pt[i] & 0x60);
             __asm__ volatile("invlpg (%0)" :: "r"(i << 12) : "memory");
         }
 }
@@ -295,10 +298,10 @@ static int gview_begin(void)
        entry by entry (it was a full walk per page, 512 of them). */
     u8 *pd = gpa_ptr(V32(S_CR3) & ~0xFFFu);
     u32 pde = pd ? ((u32 *)pd)[0] : 0, big = 0;
-    const u32 *gpt = 0;
+    u32 *gpt = 0;
     if (pde & 1) {
         if ((pde & 0x80) && (cr4 & 0x10)) big = 1;              /* a 4 MB page */
-        else gpt = (const u32 *)gpa_ptr(pde & ~0xFFFu);
+        else gpt = (u32 *)gpa_ptr(pde & ~0xFFFu);
     }
     u32 i = 0;
     for (; i < (GUEST_TOP + 0xFFF) >> 12; i++) {
@@ -317,16 +320,27 @@ static int gview_begin(void)
             else { u8 *p = gpa_ptr(gpa); if (p) e = (u32)(uintptr_t)p | 7; }
         }
         gview_absent[i] = !ok;
-        gview_pt[i] = e & ~0x20ull;                             /* (accessed: gview_missed looks) */
+        gview_pt[i] = e & ~0x60ull;                             /* (accessed: gview_missed looks) */
     }
     for (; i < 512; i++) gview_pt[i] = pt0[i];
     hv_swap_pde0((u32)(uintptr_t)gview_pt | 7);
     gview = 1;
+    gview_gpt = gpt;
     return 0;
 }
 static void gview_end(void)
 {
-    if (gview) { hv_swap_pde0(0); gview = 0; }
+    if (!gview) return;
+    /* What vmdos read and wrote counts as the guest's own accesses: the
+       accessed and dirty bits in its page tables. Without them Windows takes
+       a page DOS or the BIOS has just filled for unchanged, and throws it
+       away instead of writing it to the swap file. */
+    if (gview_gpt)
+        for (u32 i = 0; i < (GUEST_TOP + 0xFFF) >> 12; i++)
+            if (!gview_absent[i] && (gview_pt[i] & 0x60)) gview_gpt[i] |= (u32)gview_pt[i] & 0x60;
+    gview_gpt = 0;
+    hv_swap_pde0(0);
+    gview = 0;
 }
 
 /* ---------------- guest registers <-> struct regs ---------------- */
@@ -1155,6 +1169,39 @@ static int hv_setup(u32 most)
     return 0;
 }
 
+/* CPUID's answer for the guest. A program (ring 3 or V86 mode) asking with
+   CR4.OSFXSR clear is told of no SSE: the system it runs under doesn't know
+   it, and any SSE instruction is #UD. Under Windows 3.x, OpenSSL (SSH, SFTP,
+   SCP) found AES-NI in CPUID, used it, and died of SIGILL. Ring 0 and real
+   mode see it all: a system asks there before it sets OSFXSR. */
+void hv_cpuid_filter(u32 leaf, u32 *o)                            /* o: EAX, EBX, ECX, EDX */
+{
+    if (V8(S_CPL) != 3 || (V32(S_CR4) & 0x200)) return;
+    if (leaf == 1) {
+        /* SSE3, PCLMULQDQ, SSSE3, FMA, SSE4.1, SSE4.2, AES, XSAVE, OSXSAVE, AVX, F16C; FXSR, SSE, SSE2 */
+        o[2] &= ~(1u << 0 | 1u << 1 | 1u << 9 | 1u << 12 | 1u << 19 | 1u << 20 | 1u << 25 | 7u << 26 | 1u << 29);
+        o[3] &= ~(7u << 24);
+    } else if (leaf == 7) {
+        /* AVX2, AVX-512, SHA; GFNI, VAES, VPCLMULQDQ and AVX-512's; AVX-512's */
+        o[1] &= ~(1u << 5 | 3u << 16 | 1u << 21 | 0xFu << 26 | 3u << 30);
+        o[2] &= ~(1u << 1 | 1u << 6 | 0x1Fu << 8 | 1u << 14);
+        o[3] &= ~(3u << 2 | 1u << 8 | 1u << 23);
+    } else if (leaf == 0x80000001u) {
+        o[2] &= ~(1u << 6 | 1u << 7 | 1u << 11 | 1u << 16);       /* SSE4A, misaligned SSE, XOP, FMA4 */
+        o[3] &= ~(1u << 25);                                      /* fast FXSAVE */
+    }
+}
+
+static void cpuid_exit(void)                                      /* AMD-V; VT-x: do_cpuid in hvvmx.c */
+{
+    u32 leaf = V32(S_RAX), o[4];
+    __asm__ volatile("cpuid" : "=a"(o[0]), "=b"(o[1]), "=c"(o[2]), "=d"(o[3]) : "a"(leaf), "c"(g[1]));
+    if (leaf == 1) o[2] = (o[2] & ~(1u << 27)) | ((V32(S_CR4) >> 18 & 1) << 27);   /* OSXSAVE: the guest's CR4 */
+    hv_cpuid_filter(leaf, o);
+    V64(S_RAX) = o[0]; g[0] = o[1]; g[1] = o[2]; g[2] = o[3];
+    V64(S_RIP) = V32(S_RIP) + 2;
+}
+
 static void vmcb_init(struct regs *r)
 {
     memset(vmcb, 0, 4096);
@@ -1163,7 +1210,7 @@ static void vmcb_init(struct regs *r)
     faultlog = strstr(cmdline, "faultlog") != 0;
     if (kdos_on) V32(C_EXC) |= 1u << 6;                           /* shell=kernel: its callbacks are #UD (kdos_host.c) */
     if (faultlog) V32(C_EXC) |= 1u << 6;                          /* faultlog: #UD and #GP in protected mode, logged */
-    V32(C_MISC1) = I1_INTR | I1_HLT | I1_IOIO | I1_MSR | I1_SHUTDOWN;
+    V32(C_MISC1) = I1_INTR | I1_HLT | I1_IOIO | I1_MSR | I1_SHUTDOWN | I1_CPUID;
     V32(C_MISC2) = I2_SVM;
     V64(C_IOPM) = (u32)(uintptr_t)iopm;
     V64(C_MSRPM) = (u32)(uintptr_t)msrpm;
@@ -1475,6 +1522,7 @@ static void hv_loop(void)
             break;
         case X_IOIO: io_exit(); break;
         case X_MSR: msr_exit(); break;
+        case X_CPUID: cpuid_exit(); break;
         case X_HLT:
             if (bios_stub() || vbe_pm_stub()) break;
             V32(S_RIP) += 1;

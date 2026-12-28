@@ -383,6 +383,7 @@ void video_b000_map(void);
 void video_vgalog_giveup(void);              /* vgalog: dump the VGA VxD's code now (Windows quitting) */                    /* video.c: B0000h-B7FFFh as the VGA decodes it */
 int hv_guest_pm(u16 *cs, u32 *eip);
 u32 hv_guest_cr0(void);                       /* the VM's CR0 (0 outside VMHV) */
+void hv_cpuid_filter(u32 leaf, u32 *o);       /* hv.c: no SSE for programs whose system hasn't enabled it */
 u32 hv_guest_cr4(void);                       /* the VM's CR4 (0 outside VMHV) */
 extern int host_osfxsr;                       /* cpu.c: vmdos turned SSE on (CR4.OSFXSR) */
 void hv_dump_here(const char *why);
@@ -461,6 +462,7 @@ int par_for(u32 n, u32 chunk, void (*fn)(u32 i, void *arg), void *arg);   /* the
 void smp_start(u32 tramp);                    /* tramp: a free physical page below 1 MiB */
 void smp_go(void);
 void tss_reload(void);
+void kdos_disk_written(void);                 /* kdos/drive_fat.cpp: INT 13h wrote: its FAT cache is old */
 void smp_unpark(void);                        /* ... and the helper again */
 void smp_park(void);                          /* VMHV: everything back on the boot CPU */
 int smp_render_count(void);                   /* render helpers that take wake-ups */

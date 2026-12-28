@@ -449,6 +449,8 @@ static void do_cpuid(u32 *r)
     u32 o[4];
     cpuid4(r[0], r[2], o);
     if (r[0] == 1) o[2] &= ~0x20u;                              /* no VMX inside */
+    if (r[0] == 1) o[2] = (o[2] & ~(1u << 27)) | ((V32(S_CR4) >> 18 & 1) << 27);   /* OSXSAVE: the guest's CR4 */
+    hv_cpuid_filter(r[0], o);
     r[0] = o[0]; r[1] = o[1]; r[2] = o[2]; r[3] = o[3];
     V64(S_RIP) = V32(S_RIP) + exit_len;
 }

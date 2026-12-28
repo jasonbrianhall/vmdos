@@ -373,6 +373,7 @@ static_assert(offsetof(direntry_lfn,LDIR_Name3) == 0x1C,"Oops");
 class imageDisk;
 class fatDrive : public DOS_Drive {
 public:
+	void vmdos_forget_fat(void) { curFatSect = 0xffffffff; }   /* vmdos: INT 13h wrote to the disk (drive_fat.cpp) */
 #if !defined(OSFREE)
 	fatDrive(const char * sysFilename, uint32_t bytesector, uint32_t cylsector, uint32_t headscyl, uint32_t cylinders, std::vector<std::string> &options);
 	fatDrive(imageDisk *sourceLoadedDisk, std::vector<std::string> &options);

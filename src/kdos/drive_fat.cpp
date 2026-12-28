@@ -317,6 +317,15 @@ char* fatDrive::Generate_SFN(const char *path, const char *name) {
 class fatFile : public DOS_File {
         public:
                 fatFile(const char* name, uint32_t startCluster, uint32_t fileLen, fatDrive *useDrive);
+                ~fatFile();
+                bool sameFile(const fatFile *f) const { return f != this && !f->gone && f->myDrive == myDrive && f->dirCluster == dirCluster && f->dirIndex == dirIndex; }
+                void tellOthers();
+                /* vmdos: every open file (Windows has the same one open many times).
+                   Each has its own copy of a sector, the length and the first
+                   cluster: a write through one is made known to the others. */
+                static fatFile *all;
+                fatFile *next_all = nullptr;
+                bool gone = false;                 /* deleted: its clusters and entry may be another file's now */
                 bool Read(uint8_t * data,uint16_t * size) override;
                 bool Write(const uint8_t * data,uint16_t * size) override;
                 bool Seek(uint32_t * pos,uint32_t type) override;
@@ -408,20 +417,42 @@ static void convToDirFile(const char *filename, char *filearray) {
 fatFile::fatFile(const char* /*name*/, uint32_t startCluster, uint32_t fileLen, fatDrive *useDrive) : firstCluster(startCluster), filelength(fileLen), myDrive(useDrive) {
 	memset(&sectorBuffer[0], 0, sizeof(sectorBuffer));
 	open = true;
+	next_all = all; all = this;
 	
 	if(filelength > 0) {
 		uint32_t seekto = 0;
 		Seek(&seekto, DOS_SEEK_SET);
 	}
 }
+
+fatFile *fatFile::all;
+fatFile::~fatFile() {
+	for (fatFile **p = &all; *p; p = &(*p)->next_all) if (*p == this) { *p = next_all; break; }
+}
+void fatFile::tellOthers() {
+	for (fatFile *f = all; f; f = f->next_all) if (sameFile(f)) {
+		f->filelength = filelength;
+		f->firstCluster = firstCluster;
+		f->loadedSector = false;
+		f->file_ccm = fatDrive::clusterChainMemory();
+	}
+}
+
+/* Sectors were written past this driver (INT 13h: Windows' disk drivers, a
+   disk tool): nothing it remembers of the FAT or of files counts. */
+extern "C" void kdos_disk_written(void) {
+	for (int i = 0; i < DOS_DRIVES; i++) if (Drives[i]) { fatDrive *d = dynamic_cast<fatDrive *>(Drives[i]); if (d) d->vmdos_forget_fat(); }
+	for (fatFile *f = fatFile::all; f; f = f->next_all) f->loadedSector = false;
+}
 #endif
 
 #if !defined(OSFREE)
 void fatFile::Flush(void) {
-	if (loadedSector) {
-		myDrive->writeSector(currentSector, sectorBuffer);
-		loadedSector = false;
-	}
+	/* vmdos: Write() leaves nothing unwritten in the buffer. Writing it here
+	   (and in Close) put back what the sector held when it was read, over
+	   what others had written since, or into another file's cluster. */
+	loadedSector = false;
+	if (gone) return;
 
 	if (modified || newtime) {
 		direntry tmpentry = {};
@@ -455,7 +486,7 @@ bool fatFile::Read(uint8_t * data, uint16_t *size) {
 		return false;
 	}
 	uint16_t sizedec, sizecount;
-	if(seekpos >= filelength) {
+	if(gone || seekpos >= filelength) {
 		*size = 0;
 		return true;
 	}
@@ -510,6 +541,11 @@ bool fatFile::Write(const uint8_t * data, uint16_t *size) {
 		return false;
 	}
 
+	if (gone) {
+		DOS_SetError(DOSERR_ACCESS_DENIED);
+		return false;
+	}
+
 	direntry tmpentry = {};
 	uint16_t sizedec, sizecount;
 	sizedec = *size;
@@ -524,11 +560,13 @@ bool fatFile::Write(const uint8_t * data, uint16_t *size) {
 		if(seekpos == 0) firstCluster = 0;
 		filelength = seekpos;
 		if (filelength == 0) firstCluster = 0; /* A file of length zero has a starting cluster of zero as well */
+		loadedSector = false; /* vmdos: its cluster may just have been freed */
 		modified = true;
 		goto finalizeWrite;
 	}
 
 	if(seekpos > filelength) {
+		loadedSector = false;
 		/* Extend file to current position */
 		uint32_t clustSize = myDrive->getClusterSize();
 		if(filelength == 0) {
@@ -599,6 +637,15 @@ bool fatFile::Write(const uint8_t * data, uint16_t *size) {
 			}
 			filelength = seekpos+1;
 		}
+		if (!loadedSector) {
+			/* vmdos: inside the file, but the sector isn't here (after Flush, or
+			   another handle's write): without it these bytes were lost */
+			currentSector = myDrive->getAbsoluteSectFromBytePos(firstCluster, seekpos, &file_ccm);
+			if (currentSector == 0) goto finalizeWrite;
+			curSectOff = seekpos % myDrive->getSectorSize();
+			myDrive->readSector(currentSector, sectorBuffer);
+			loadedSector = true;
+		}
 		--sizedec;
 		modified = true;
 		sectorBuffer[curSectOff++] = data[sizecount++];
@@ -645,6 +692,7 @@ finalizeWrite:
 		tmpentry.loFirstClust = (uint16_t)firstCluster;
 
 	myDrive->directoryChange(dirCluster, &tmpentry, (int32_t)dirIndex);
+	tellOthers();
 
 	*size =sizecount;
 	return true;
@@ -690,8 +738,8 @@ bool fatFile::Close() {
 	//TODO
 	file_ccm = fatDrive::clusterChainMemory();
 
-	/* Flush buffer */
-	if (loadedSector) myDrive->writeSector(currentSector, sectorBuffer);
+	loadedSector = false;                  /* nothing in it to write: see Flush */
+	if (gone) return false;
 
 	if (modified || newtime) {
 		direntry tmpentry = {};
@@ -2735,6 +2783,11 @@ bool fatDrive::FileCreate(DOS_File **file, const char *name, uint16_t attributes
 		fileEntry.entrysize=0;
 		fileEntry.SetCluster32(0);
 		directoryChange(dirClust, &fileEntry, (int32_t)subEntry);
+		for (fatFile *f = fatFile::all; f; f = f->next_all)      /* vmdos: open already: empty there too */
+			if (!f->gone && f->myDrive == this && f->dirCluster == dirClust && f->dirIndex == subEntry) {
+				f->filelength = 0; f->firstCluster = 0; f->loadedSector = false;
+				f->file_ccm = fatDrive::clusterChainMemory();
+			}
 	} else {
 		/* Can we even get the name of the file itself? */
 		if(!getEntryName(name, &dirName[0])||!strlen(trim(dirName))) return false;
@@ -2880,6 +2933,8 @@ bool fatDrive::FileUnlink(const char * name) {
 	/* remove primary 8.3 SFN */
 	fileEntry.entryname[0] = 0xe5;
 	directoryChange(dirClust, &fileEntry, (int32_t)subEntry);
+	for (fatFile *f = fatFile::all; f; f = f->next_all)              /* vmdos: still open: it can't write any more */
+		if (f->myDrive == this && f->dirCluster == dirClust && f->dirIndex == subEntry) f->gone = true;
 
 	/* delete allocation chain */
 	{
@@ -3962,6 +4017,15 @@ bool fatDrive::Rename(const char * oldname, const char * newname) {
 	/* Remove old 8.3 SFN entry */
 	fileEntry1.entryname[0] = 0xe5;
 	directoryChange(dirClust1, &fileEntry1, (int32_t)subEntry1);
+	{	/* vmdos: open files go along to the new entry */
+		direntry e = {};
+		uint32_t dc = 0, di = 0;
+		bool found = getFileDirEntry(newname, &e, &dc, &di, /*dirOk*/true);
+		for (fatFile *f = fatFile::all; f; f = f->next_all)
+			if (!f->gone && f->myDrive == this && f->dirCluster == dirClust1 && f->dirIndex == subEntry1) {
+				if (found) { f->dirCluster = dc; f->dirIndex = di; } else f->gone = true;
+			}
+	}
 
 #if !defined(OSFREE)
 	/* remove LFNs of old entry only if emulating LFNs or DOS version 7.0.
