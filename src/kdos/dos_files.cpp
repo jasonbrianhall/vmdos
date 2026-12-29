@@ -1190,8 +1190,8 @@ bool DOS_OpenFileExtended(char const * name, uint16_t flags, uint16_t createAttr
 				break;
 			default:
 				DOS_SetError(DOSERR_FUNCTION_NUMBER_INVALID);
-				E_Exit("DOS: OpenFileExtended: Unknown action.");
-				break;
+				DOS_CloseFile(*entry);          /* vmdos: the program is told, the PC goes on */
+				return false;
 		}
 	} else {
 		// File doesn't exist

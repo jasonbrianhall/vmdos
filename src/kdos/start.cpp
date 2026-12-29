@@ -259,6 +259,7 @@ static Bitu boot_handler(void) { kdos_main(); return CBRET_NONE; }
    at a callback that runs the DOS kernel's start and then the shell */
 struct kregs_s;
 extern "C" void kh_restart(char *data, char *data_end);
+extern "C" void kh_video_post(uint32_t *cs, uint32_t *eip);
 extern "C" void kdos_boot(uint32_t *cs, uint32_t *eip, uint32_t *ss, uint32_t *esp)
 {
     /* kdos's zeroed data is after the kernel, not in its .bss (linker.ld) */
@@ -279,5 +280,6 @@ extern "C" void kdos_boot(uint32_t *cs, uint32_t *eip, uint32_t *ss, uint32_t *e
     phys_writeb(at + 4, 0xFB); phys_writeb(at + 5, 0xF4); phys_writeb(at + 6, 0xEB); phys_writeb(at + 7, 0xFC);   /* sti; hlt; jmp $-2 */
     *cs = at >> 4 & 0xF000; *eip = at & 0xFFFF;
     *ss = 0x9000; *esp = 0xFFFE;
+    kh_video_post(cs, eip);                /* voodoo3: the card's BIOS first */
     kh_log("kdos: starting the vmdos command shell (shell=kernel; DOS kernel and shell from DOSBox-X)\n");
 }

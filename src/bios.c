@@ -781,6 +781,16 @@ static void v3_post(struct regs *r)
     }
 }
 
+/* shell=kernel starts at cs:eip, not from a boot sector: with voodoo3 the
+   card's BIOS has to be run first all the same (else INT 10h isn't the
+   card's, and the screen stays black). A jump there is the boot sector. */
+void kh_video_post(u32 *cs, u32 *eip)
+{
+    if (!v3_on) return;
+    wr8(0x7C00, 0xEA); wr16(0x7C01, (u16)*eip); wr16(0x7C03, (u16)*cs);
+    *cs = BIOS_SEG; *eip = rd16(BIOS_LIN + 0x236);
+}
+
 /* Start the guest from floppy drive d's boot sector, as a BIOS would:
    loaded at 0000:7C00, DL = the drive. Booters ("self-booting" games)
    run without DOS. 0, or -1 when the drive is empty. */

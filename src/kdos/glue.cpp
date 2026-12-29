@@ -46,6 +46,7 @@ int kh_disk_read(uint32_t lba, uint32_t n, void *buf);
 int kh_disk_write(uint32_t lba, uint32_t n, const void *buf);
 uint32_t kh_disk_sectors(void);
 int kh_disk_part(uint32_t *base, uint32_t *count);
+int kh_voodoo3(void);
 void kh_int10(uint32_t *eax, uint32_t *ebx, uint32_t *ecx, uint32_t *edx, uint16_t es, uint32_t *ebp);
 }
 
@@ -313,6 +314,29 @@ void E_Exit(const char *fmt, ...)
 static void int10(uint16_t ax, uint16_t bx, uint16_t cx, uint16_t dx, uint16_t *oax = nullptr, uint16_t *obx = nullptr,
                   uint16_t *ocx = nullptr, uint16_t *odx = nullptr)
 {
+    if (kh_voodoo3() && cur) {
+        /* the screen is the Voodoo's: its BIOS draws, in the guest (INT 10h) */
+        const uint32_t s[] = { reg_eax, reg_ebx, reg_ecx, reg_edx, reg_esi, reg_edi, reg_ebp, reg_esp, reg_eip, (uint32_t)reg_flags };
+        const uint16_t sds = SegValue(ds), ses = SegValue(es), scs = SegValue(cs), sss = SegValue(ss);
+        if ((ax >> 8) == 6 || (ax >> 8) == 7) {
+            /* the shell clears to row 255, column 255: that BIOS believes it, and writes on past the screen */
+            const unsigned rows = mem_readb(0x484), cols = real_readw(BIOSMEM_SEG, BIOSMEM_NB_COLS) - 1u;
+            unsigned y = dx >> 8, x = dx & 0xFF;
+            if (y > rows) y = rows;
+            if (x > cols) x = cols;
+            dx = (uint16_t)(y << 8 | x);
+        }
+        reg_ax = ax; reg_bx = bx; reg_cx = cx; reg_dx = dx; reg_bp = 0;
+        CALLBACK_RunRealInt(0x10);
+        if (oax) *oax = reg_ax;
+        if (obx) *obx = reg_bx;
+        if (ocx) *ocx = reg_cx;
+        if (odx) *odx = reg_dx;
+        reg_eax = s[0]; reg_ebx = s[1]; reg_ecx = s[2]; reg_edx = s[3]; reg_esi = s[4]; reg_edi = s[5]; reg_ebp = s[6];
+        reg_esp = s[7]; reg_eip = s[8]; reg_flags = s[9];
+        SegSet16(ds, sds); SegSet16(es, ses); SegSet16(cs, scs); SegSet16(ss, sss);
+        return;
+    }
     uint32_t a = ax, b = bx, c = cx, d = dx, bp = 0;
     kh_int10(&a, &b, &c, &d, 0, &bp);
     if (oax) *oax = (uint16_t)a;

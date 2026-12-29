@@ -391,6 +391,7 @@ void lx_api(struct regs *r)
 
 /* INT 10h through vmdos's video BIOS, straight from the monitor (as
    DOSBox-X's CON device calls its own INT 10h code directly) */
+int kh_voodoo3(void) { extern int v3_on; return v3_on; }
 void kh_int10(u32 *eax, u32 *ebx, u32 *ecx, u32 *edx, u16 es, u32 *ebp)
 {
     static struct regs t;

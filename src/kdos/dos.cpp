@@ -2518,7 +2518,9 @@ static Bitu DOS_21Handler(void) {
             //TODO Think hard how shit this is gonna be
             //And will any game ever use this :)
         case 0x53:                  /* Translate BIOS parameter block to drive parameter block */
-            E_Exit("Unhandled Dos 21 call %02X",reg_ah);
+            LOG_MSG("DOS: AH=%02X isn't there",reg_ah);   /* vmdos: the program is told, the PC goes on */
+            reg_ax = DOSERR_FUNCTION_NUMBER_INVALID;
+            CALLBACK_SCF(true);
             break;
         case 0x54:                  /* Get verify flag */
             reg_al=dos.verify?1:0;
@@ -3071,7 +3073,9 @@ static Bitu DOS_21Handler(void) {
                         reg_cl=0x46;// IOCTL function
                         break;
                     default:
-                        E_Exit("DOS:Illegal Get Serial Number call %2X",reg_al);
+                        reg_ax = DOSERR_FUNCTION_NUMBER_INVALID;
+                        CALLBACK_SCF(true);
+                        return CBRET_NONE;
                 }
                 reg_ch=0x08;    // IOCTL category: disk drive
                 reg_ax=0x440d;  // Generic block device request
@@ -5447,7 +5451,7 @@ void DOS_Int21_7143(char *name1, const char *name2) {
 			}
 			break;
 		default:
-			E_Exit("DOS:Illegal LFN Attr call %2X",reg_bl);
+			reg_ax = DOSERR_FUNCTION_NUMBER_INVALID; CALLBACK_SCF(true);
 	}
 }
 #endif
@@ -5649,7 +5653,7 @@ void DOS_Int21_7160(char *name1, char *name2) {
 				}
 				break;
 			default:
-				E_Exit("DOS:Illegal LFN GetName call %2X",reg_cl);
+				reg_ax = DOSERR_FUNCTION_NUMBER_INVALID; CALLBACK_SCF(true);
 		}
 	} else {
 		reg_ax=dos.errorcode;
@@ -5869,7 +5873,7 @@ void DOS_Int21_71a7(const char *name1, const char *name2) {
 			}
 			break;
 		default:
-			E_Exit("DOS:Illegal LFN TimeConv call %2X",reg_bl);
+			reg_ax = DOSERR_FUNCTION_NUMBER_INVALID; CALLBACK_SCF(true);
 	}
 }
 #endif
@@ -5990,7 +5994,7 @@ void DOS_Int21_71aa(char* name1, const char* name2) {
 				break;
 			}
 		default:
-			E_Exit("DOS:Illegal LFN Subst call %2X",reg_bh);
+			reg_ax = DOSERR_FUNCTION_NUMBER_INVALID; CALLBACK_SCF(true);
 	}
 }
 #endif

@@ -791,6 +791,13 @@ uint32_t fatDrive::countFreeClusters(void) {
 	if (freeKnown) return freeClusters;
 	uint32_t n = 0, i = 0;
 	static uint32_t buf[128 * 512 / 4];
+	const uint32_t words = (CountOfClusters + 2 + 31) / 32;
+	if (words != freeMapWords) {
+		free(freeMap);
+		freeMap = (uint32_t *)malloc(words * 4);
+		freeMapWords = freeMap ? words : 0;
+	}
+	if (freeMap) memset(freeMap, 0, freeMapWords * 4);
 	if (fattype != FAT12 && !absolute && BPB.v.BPB_BytsPerSec == 512) {
 		const uint32_t per = fattype == FAT32 ? 128 : 256, end = CountOfClusters + 2;
 		const uint32_t fat = BPB.v.BPB_RsvdSecCnt + partSectOff;
@@ -801,14 +808,57 @@ uint32_t fatDrive::countFreeClusters(void) {
 			if (k > left) k = left;
 			if (loadedDisk->Read_Many(fat + sect, k, (uint8_t *)buf) != Int13Status::NoError) break;
 			for (uint32_t j = 0; j < k * per && c < end; j++, c++)
-				if (c >= 2 && !(fattype == FAT32 ? buf[j] & 0x0FFFFFFFu : ((uint16_t *)buf)[j])) n++;
+				if (c >= 2 && !(fattype == FAT32 ? buf[j] & 0x0FFFFFFFu : ((uint16_t *)buf)[j])) {
+					n++;
+					if (freeMap) freeMap[c / 32] |= 1u << (c & 31);
+				}
 			sect += k; left -= k;
 		}
 	} else
-		for (i = 0; i < CountOfClusters; i++) if (!getClusterValue(i + 2)) n++;
+		for (i = 2; i < CountOfClusters + 2; i++) if (!getClusterValue(i)) {
+			n++;
+			if (freeMap) freeMap[i / 32] |= 1u << (i & 31);
+		}
 	freeClusters = n;
 	freeKnown = true;
 	return n;
+}
+
+void fatDrive::rememberDir(uint32_t in, const direntry &e, uint16_t pos) {
+	if (!dirSeen && !(dirSeen = (DirSeen *)calloc(16384, sizeof(DirSeen)))) return;
+	DirSeen &d = dirSeen[dirSeenAt(in, e.entryname)];
+	d.in = in; d.pos = pos;
+	memcpy(d.name, e.entryname, 11);
+}
+
+/* The directory "name" (8.3) in the one at cluster "in", if it still is where
+   it was seen. A program going through a whole drive names every directory
+   with its path, and one of thousands was looked for from the first each time. */
+bool fatDrive::recallDir(uint32_t in, const char *name, direntry *e) {
+	uint8_t n[11];
+	int i = 0, k = 0;
+	if (!dirSeen || !in || BPB.v.BPB_BytsPerSec != 512) return false;
+	memset(n, ' ', 11);
+	for (; name[i] && name[i] != '.'; i++) {
+		if (k >= 8 || (uint8_t)name[i] <= ' ' || (uint8_t)name[i] >= 0x80 || strchr("*?\"", name[i])) return false;
+		n[k++] = (uint8_t)toupper(name[i]);
+	}
+	if (!i) return false;                                     /* . and .. */
+	if (name[i] == '.')
+		for (i++, k = 8; name[i]; i++) {
+			if (k >= 11 || (uint8_t)name[i] <= ' ' || (uint8_t)name[i] >= 0x80 || strchr("*?.\"", name[i])) return false;
+			n[k++] = (uint8_t)toupper(name[i]);
+		}
+	const DirSeen &d = dirSeen[dirSeenAt(in, n)];
+	if (d.in != in || memcmp(d.name, n, 11)) return false;
+	const uint32_t sect = getAbsoluteSectFromChain(in, d.pos / 16u);
+	direntry b[16];
+	if (!sect) return false;
+	readSector(sect, b);
+	const direntry &f = b[d.pos & 15];
+	if (memcmp(f.entryname, n, 11) || (f.attrib & (DOS_ATTR_DIRECTORY | DOS_ATTR_VOLUME)) != DOS_ATTR_DIRECTORY) return false;
+	*e = f;
+	return true;
 }
 
 /* vmdos: a directory's sector, with up to 15 after it (left: to its cluster's end) */
@@ -937,6 +987,10 @@ void fatDrive::setClusterValue(uint32_t clustNum, uint32_t clustValue) {
 		const uint32_t was = getClusterValue(clustNum), is = clustValue & (fattype == FAT12 ? 0xFFFu : fattype == FAT16 ? 0xFFFFu : 0x0FFFFFFFu);
 		if (!was && is) freeClusters--;
 		else if (was && !is) freeClusters++;
+		if (clustNum / 32 < freeMapWords) {
+			if (is) freeMap[clustNum / 32] &= ~(1u << (clustNum & 31));
+			else freeMap[clustNum / 32] |= 1u << (clustNum & 31);
+		}
 	}
 
 	switch(fattype) {
@@ -1175,10 +1229,17 @@ bool fatDrive::getFileDirEntry(char const * const filename, direntry * useEntry,
 		findDir = strtok_dbcs(dirtoken,"\\");
 		findFile = findDir;
 		while(findDir != NULL) {
+			findFile = findDir;
+			if (recallDir(currentClust, findDir, &foundEntry)) {
+				char *findNext = strtok_dbcs(NULL,"\\");
+				if (findNext == NULL && dirOk) break;
+				findDir = findNext;
+				currentClust = BPB.is_fat32() ? foundEntry.Cluster32() : foundEntry.loFirstClust;
+				continue;
+			}
 			imgDTA->SetupSearch(0,DOS_ATTR_DIRECTORY,findDir);
 			imgDTA->SetDirID(0);
 			
-			findFile = findDir;
 			if(!FindNextInternal(currentClust, *imgDTA, &foundEntry)) break;
 			else {
 				//Found something. See if it's a directory (findfirst always finds regular files)
@@ -1236,10 +1297,16 @@ bool fatDrive::getDirClustNum(const char *dir, uint32_t *clustNum, bool parDir) 
 		char * findDir = strtok_dbcs(dirtoken,"\\");
 		while(findDir != NULL) {
 			lfn_filefind_handle=uselfn?LFN_FILEFIND_IMG:LFN_FILEFIND_NONE;
+			const char *token = findDir;
 			imgDTA->SetupSearch(0,DOS_ATTR_DIRECTORY,findDir);
 			imgDTA->SetDirID(0);
 			findDir = strtok_dbcs(NULL,"\\");
 			if(parDir && (findDir == NULL)) {lfn_filefind_handle=fbak;break;}
+			if (recallDir(currentClust, token, &foundEntry)) {
+				lfn_filefind_handle=fbak;
+				currentClust = BPB.is_fat32() ? foundEntry.Cluster32() : foundEntry.loFirstClust;
+				continue;
+			}
 
 			if(!FindNextInternal(currentClust, *imgDTA, &foundEntry)) {
 				lfn_filefind_handle=fbak;
@@ -1594,6 +1661,8 @@ bool fatDrive::allocateCluster(uint32_t useCluster, uint32_t prevCluster) {
 }
 
 fatDrive::~fatDrive() {
+	free(freeMap);
+	free(dirSeen);
 	if (loadedDisk) {
 		if (partition_index >= 0) loadedDisk->partitionMarkUse(partition_index,false);
 		loadedDisk->Release();
@@ -2662,6 +2731,26 @@ uint32_t fatDrive::getFirstFreeClust(void) {
 
 	if (unformatted) return 0;
 
+	/* vmdos: from the map: a disk with much on it was gone through an entry
+	   at a time, again after everything that had been deleted */
+	countFreeClusters();
+	if (freeMapWords) {
+		if (!freeClusters) return 0;
+		uint32_t w = (searchFreeCluster + 2) / 32, bits = ~0u << ((searchFreeCluster + 2) & 31);
+		for (uint32_t k = 0; k <= freeMapWords; k++, bits = ~0u) {
+			if (w >= freeMapWords) { w = 0; bits = ~0u; }
+			const uint32_t m = freeMap[w] & bits;
+			if (m) {
+				const uint32_t c = w * 32 + (uint32_t)__builtin_ctz(m);
+				if (getClusterValue(c)) break;            /* not so any more: the long way, and count anew */
+				searchFreeCluster = c - 2;
+				return c;
+			}
+			w++;
+		}
+		freeKnown = false;
+	}
+
 	for(i=searchFreeCluster;i<CountOfClusters;i++) {
 		if(!getClusterValue(i+2)) return ((searchFreeCluster=i)+2);
 	}
@@ -3453,6 +3542,9 @@ nextfile:
 		lfnRange.clear();
 		goto nextfile;
 	}
+
+	if ((sectbuf[entryoffset].attrib & (DOS_ATTR_DIRECTORY | DOS_ATTR_VOLUME)) == DOS_ATTR_DIRECTORY && sectbuf[entryoffset].entryname[0] != '.')
+		rememberDir(dirClustNumber, sectbuf[entryoffset], (uint16_t)(dirPos - 1));
 
 	// Drive emulation does not need to require a LFN in case there is no corresponding 8.3 names.
 	if (lfind_name[0] == 0) {

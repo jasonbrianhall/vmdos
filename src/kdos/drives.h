@@ -510,6 +510,19 @@ private:
 	uint32_t freeClusters = 0;
 	bool freeKnown = false;
 	uint32_t countFreeClusters(void);
+	uint32_t *freeMap = nullptr;             /* a bit for each cluster: free (while freeKnown) */
+	uint32_t freeMapWords = 0;
+	/* where directories were last seen: found again without reading the one
+	   they are in from its start. Only a hint: looked at each time. */
+	struct DirSeen { uint32_t in; uint16_t pos; uint8_t name[11]; };
+	DirSeen *dirSeen = nullptr;
+	static uint32_t dirSeenAt(uint32_t in, const uint8_t *name) {
+		uint32_t h = in * 2654435761u;
+		for (int i = 0; i < 11; i++) h = (h ^ name[i]) * 16777619u;
+		return (h ^ h >> 15) & 16383;
+	}
+	void rememberDir(uint32_t in, const direntry &e, uint16_t pos);
+	bool recallDir(uint32_t in, const char *name, direntry *e);
 	uint8_t dirBuf[16 * 512];
 	uint32_t dirBufSect = 0, dirBufN = 0;
 	void readDirSector(uint32_t sect, uint32_t left, void *data);
