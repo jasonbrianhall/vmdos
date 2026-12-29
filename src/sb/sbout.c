@@ -150,11 +150,20 @@ static void read_dma_controller(void)
     dma_tc = 0;
 }
 
+/* Where a DMA buffer is, or 0. In the VM: anywhere in its RAM that ISA DMA
+   reaches (Windows 3.x's sound driver has its buffer above 1 MB). */
+static volatile uint8_t *dma_mem(uint32_t phys, uint32_t bytes)
+{
+    if (phys + bytes <= GUEST_TOP) return gptr(phys);
+    if (!hv_active || phys < GUEST_TOP || phys + bytes > (1u << 24) || phys + bytes > hv_vm_top()) return 0;
+    return hv_gpa_ptr(phys);
+}
+
 static int map_dma_buffer(void)
 {
     uint32_t bytes = s.dma_len << (s.ch >= 4);
-    if (s.dma_phys + bytes > GUEST_TOP) return 0;
-    s.mem = (const volatile uint8_t *)(hv_active && s.dma_phys >= (10u << 20) ? hv_gpa_ptr(s.dma_phys) : gptr(s.dma_phys));   /* VMHV RAM above 10 MB isn't at its own address */
+    s.mem = dma_mem(s.dma_phys, bytes);
+    if (!s.mem) return 0;
     return 1;
 }
 
@@ -166,8 +175,8 @@ int dma_xfer(int ch, uint8_t *buf, uint32_t max, int to_mem)
                       : (uint32_t)dch[ch].page << 16 | dch[ch].addr;
     uint32_t n = ((uint32_t)dch[ch].count + 1) << w;
     if (n > max) n = max & ~(uint32_t)w;
-    if (phys + n > GUEST_TOP) return 0;
-    volatile uint8_t *m = hv_active && phys >= (10u << 20) ? hv_gpa_ptr(phys) : gptr(phys);
+    volatile uint8_t *m = dma_mem(phys, n);
+    if (!m) return 0;
     if (to_mem) for (uint32_t i = 0; i < n; i++) m[i] = buf[i];
     else for (uint32_t i = 0; i < n; i++) buf[i] = m[i];
     if (!(dch[ch].mode & 0x10)) {                       /* single: the registers end past the block */
@@ -244,8 +253,11 @@ static void start(int record, int autoinit, int bits16, int sign, int stereo,
     if (!silence) {
         read_dma_controller();
         if (!map_dma_buffer()) {
-            dbg(1, "SB: DMA buffer %x not in conventional memory\n", s.dma_phys);
-            return;
+            /* Played as silence: it has to end, and say so. Refused, Windows
+               waited for its last sound for ever and never got to exit. */
+            dbg(1, "SB: DMA buffer %x out of reach: silence\n", s.dma_phys);
+            s.silence = silence = 1;
+            s.stereo = 0;
         }
     }
     dbg(2, "SB: %s %s%s len=%u rate=%u%s dma=%x/%u ch%d\n", record ? "record" : "start",
