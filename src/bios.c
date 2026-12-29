@@ -529,6 +529,32 @@ static int int15_ps2(struct regs *r)
     return BIOS_DONEF;
 }
 
+/* Windows 3.x starts (0) and has ended (1): the mouse handlers DOS had come
+   back. Windows leaves its own set, and they are calls into Windows: the
+   address of some byte 63h (ARPL, invalid in V86 mode, where it steps in).
+   With Windows gone, the next mouse movement ended there, for good. */
+void win_mouse(int ended)
+{
+    static int saved, on;
+    static u16 off, seg;
+    void mouse_win(int ended);
+    if (!ended) {
+        saved = 1; on = ps2_on;
+        off = rd16(PS2_HANDLER); seg = rd16(PS2_HANDLER + 2);
+        mouse_win(0);
+        return;
+    }
+    if (!saved) return;
+    mouse_win(1);
+    if (on == ps2_on && rd16(PS2_HANDLER) == off && rd16(PS2_HANDLER + 2) == seg) return;
+    kprintf("mouse: Windows left its handler (%04x:%04x): DOS's is back (%04x:%04x, %s)\n",
+            rd16(PS2_HANDLER + 2), rd16(PS2_HANDLER), seg, off, on ? "on" : "off");
+    wr16(PS2_HANDLER, off); wr16(PS2_HANDLER + 2, seg);
+    ps2_on = on; ps2_n = 0;
+    vaux_bios_reset();
+    vaux_bios_enable(on);
+}
+
 /* Trap 74h, from int74: take the mouse byte; at the end of a packet return
    DX=1 with AX status, BX X, CX Y for the stub to pass on, else DX=0. */
 static void ps2_irq(struct regs *r)

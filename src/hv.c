@@ -1441,7 +1441,12 @@ int hv_start(int key)
 static int win_is_gone(void)
 {
     if (takeover != 1 || !win_ran || (V32(S_CR0) & 1) || ticks - win_pm < 500) return 0;   /* (a DPMI program's visits to real mode are short) */
+    /* shell=kernel: only at its prompt. A program run in between (from a
+       batch file: no keyboard asked for till then) may have a DPMI host of
+       its own here, CWSDPMI's, and hung when V86 mode took it over. */
+    if (kdos_on && !kh_at_shell()) return 0;
     kprintf("VMHV: Windows is gone without giving the CPU back\n");
+    if (kdos_on) kh_ems_back();                                   /* (1606h would have) */
     xms_pool_off();
     leaving = 1;
     return 1;
@@ -1694,12 +1699,19 @@ u32 hv_win_enter(struct regs *r, int iflag, int std)
 int hv_win_leave(void)
 {
     if (!takeover) return 1;
-    if ((V32(S_CR0) & 1) || (V32(S_RFLAGS) & EFL_VM)) return 2;   /* from real mode only */
+    if ((V32(S_CR0) & 1) || (V32(S_RFLAGS) & EFL_VM)) {           /* from real mode only */
+        kprintf("VMHV: asked to give V86 mode back, but not from real mode (CR0 %x, FL %x at %04x:%x)\n", V32(S_CR0), V32(S_RFLAGS), V16(S_CS), V32(S_RIP));
+        return 2;
+    }
     leaving = 1;
     return 0;
 }
 
-void hv_win_done(void) { if (!hv_active) xms_pool_off(); }
+void hv_win_done(void)
+{
+    kprintf("VMHV: Windows says it has ended%s\n", hv_active ? " (the virtual machine still has DOS)" : "");
+    if (!hv_active) xms_pool_off();
+}
 
 /* CMOS extended memory sizes (registers 17h/18h, 30h/31h) and the INT 15h
    memory calls, for the VM (bios.c, vdev.c). None while Windows has V86

@@ -462,6 +462,9 @@ int par_for(u32 n, u32 chunk, void (*fn)(u32 i, void *arg), void *arg);   /* the
 void smp_start(u32 tramp);                    /* tramp: a free physical page below 1 MiB */
 void smp_go(void);
 void tss_reload(void);
+void kh_ems_back(void);                       /* kdos/glue.cpp: EMMXXXX0 is there again after Windows */
+int kh_at_shell(void);                        /* kdos/glue.cpp: DOS is in COMMAND, no program runs */
+void win_mouse(int ended);                    /* bios.c: Windows 3.x starts, has ended */
 void kdos_disk_written(void);                 /* kdos/drive_fat.cpp: INT 13h wrote: its FAT cache is old */
 void smp_unpark(void);                        /* ... and the helper again */
 void smp_park(void);                          /* VMHV: everything back on the boot CPU */

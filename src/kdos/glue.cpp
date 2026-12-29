@@ -186,6 +186,12 @@ extern "C" void kdos_floppy_check(void);
 void kdos_cd_check(void);
 static uint8_t fpu_guest[108];
 
+/* the shell's own PSP, not a program's (that a PSP is its own parent doesn't tell: CWSDPMI's is too) */
+extern uint16_t shell_psp;
+void VMDOS_HideEMS(bool hide);
+extern "C" void kh_ems_back(void) { VMDOS_HideEMS(false); }
+extern "C" int kh_at_shell(void) { return dos.psp() == shell_psp; }
+
 extern "C" kregs *kdos_trap(kregs *r)
 {
     __asm__ volatile("fnsave %0\n\tfninit" : "=m"(fpu_guest));

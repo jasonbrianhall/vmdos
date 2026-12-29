@@ -334,6 +334,17 @@ static void soft_reset(void)
     pending_cond = 0;
 }
 
+/* Windows 3.x: the event handler from before it (bios.c win_mouse) */
+void mouse_win(int ended)
+{
+    static u16 m, o, s;
+    if (!ended) { m = handler_mask; o = handler_off; s = handler_seg; return; }
+    if (handler_mask == m && handler_off == o && handler_seg == s) return;
+    handler_mask = m; handler_off = o; handler_seg = s;
+    in_callback = 0;
+    pending_cond = 0;
+}
+
 void mouse_restart(void) { soft_reset(); in_callback = 0; }
 
 /* "mouselog" on the command line: what a program asks of the mouse. */

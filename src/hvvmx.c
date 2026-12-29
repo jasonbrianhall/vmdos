@@ -404,6 +404,11 @@ static void get_guest(void)
 /* the first entry: everything hv.c put in the shadow */
 void vmx_guest_init(void)
 {
+    /* the host's own, as it is now: vmx_setup's is from the first run, and an
+       exit would bring back what has changed since (AMD-V saves it each time) */
+    u32 cr0, cr3, cr4;
+    __asm__ volatile("mov %%cr0,%0; mov %%cr3,%1; mov %%cr4,%2" : "=r"(cr0), "=r"(cr3), "=r"(cr4));
+    vmwrite(H_CR0, cr0); vmwrite(H_CR3, cr3); vmwrite(H_CR4, cr4);
     vc_ok = 0;
     put_guest();
     vmwrite(G_INTR_STATE, 0);

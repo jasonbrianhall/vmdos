@@ -397,6 +397,7 @@ int win_api(struct regs *r)
     if (fn == 0) {
         char msg[96];
         msg[0] = 0;
+        win_mouse(0);
         if (hv_active) e = 0xFF;                      /* VMHV's VM: Windows has the CPU as it is */
         else if ((e = hv_win_prepare(msg, sizeof msg))) {
             u32 a = LIN(r->v86_es, DI(r)), n = 0;
@@ -407,11 +408,12 @@ int win_api(struct regs *r)
         if (!hv_active) {
             iret16(r, 0);                             /* the VM goes on where this call returns */
             set_guest_flags(r, hv_win_enter(r, vif, fn == 4));
+            win_mouse(1);
             return BIOS_SWITCH;                       /* r is where the VM left off */
         }
     } else if (fn == 2) {
         if (hv_active) e = hv_win_leave();
-    } else if (fn == 3) hv_win_done();
+    } else if (fn == 3) { hv_win_done(); win_mouse(1); }
     AX(r) = (u16)e;
     return BIOS_DONE;
 }
