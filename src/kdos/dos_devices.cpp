@@ -712,7 +712,17 @@ public:
 };
 #endif
 
+/* vmdos: CON is about to be used through this open file: raw or not as it has it */
+static uint16_t con_raw;
+void DOS_Device::useRaw(void) {
+	if(con_raw != raw && Devices[devnum]->IsName("CON") && !(Devices[devnum]->GetInformation() & DeviceInfoFlags::ExternalDevice)) {
+		con_raw = raw;
+		Devices[devnum]->SetInformation(raw);
+	}
+}
+
 bool DOS_Device::Read(uint8_t * data,uint16_t * size) {
+	useRaw();
 	return Devices[devnum]->Read(data,size);
 }
 
@@ -727,6 +737,7 @@ bool DOS_Device::Write(const uint8_t * data,uint16_t * size) {
 		reg_ax = keep_ax;
 		return true;
 	}
+	useRaw();
 	return Devices[devnum]->Write(data,size);
 }
 
@@ -739,11 +750,13 @@ bool DOS_Device::Close() {
 }
 
 uint16_t DOS_Device::GetInformation(void) {
+	useRaw();
 	return Devices[devnum]->GetInformation();
 }
 
 void DOS_Device::SetInformation(uint16_t info) {
 	if(Devices[devnum]->IsName("CON") && !(Devices[devnum]->GetInformation() & DeviceInfoFlags::ExternalDevice)) {
+		con_raw = raw = info & DeviceInfoFlags::Binary;
 		Devices[devnum]->SetInformation(info);
 	}
 }

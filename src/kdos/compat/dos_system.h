@@ -111,12 +111,13 @@ private:
 
 class DOS_Device : public DOS_File {
 public:
-	DOS_Device(const DOS_Device& orig):DOS_File(orig), devnum(orig.devnum) {
+	DOS_Device(const DOS_Device& orig):DOS_File(orig), devnum(orig.devnum), raw(orig.raw) {
 		open=true;
 	}
 	DOS_Device & operator= (const DOS_Device & orig) {
 		DOS_File::operator=(orig);
 		devnum=orig.devnum;
+		raw=orig.raw;
 		open=true;
 		return *this;
 	}
@@ -134,6 +135,11 @@ public:
 	void SetDeviceNumber(Bitu num) { devnum=num;}
 private:
 	Bitu devnum = 0;
+	/* vmdos: "raw" (binary) is each open file's own, as in DOS's SFT. All of
+	   CON's had one: bash sets it on a handle it opened, and nothing typed
+	   was shown any more. */
+	uint16_t raw = 0;
+	void useRaw(void);
 };
 
 struct ExtDeviceData {
