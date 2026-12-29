@@ -32,12 +32,15 @@ static int (*ctl_fn)(int, void *, unsigned);
 static int k_set_control(int (*fn)(int, void *, unsigned)) { ctl_fn = fn; return 0; }
 static const struct vmd_scaler *sc_got;
 static int k_scaler(const struct vmd_scaler *s) { if (sc_got) sc_got->show(0, 0, scr.w, scr.h, 0, 0, scr.w, scr.h); sc_got = s; return 0; }
-static int k_screen(struct vmd_screen *now, const struct vmd_screen *to) { (void)to; if (now) *now = scr; return 0; }
+static int no_screen, no_back;                      /* vmdos can't draw there; the monitor's modes all fail (3: the firmware's too) */
+static int k_screen(struct vmd_screen *now, const struct vmd_screen *to) { if (now) *now = scr; if (to) { if (no_screen) return -1; scr = *to; } return 0; }
+static const struct vmd_modes *moder_got;
+static int k_modes(const struct vmd_modes *m) { moder_got = m; return 0; }
 static void k_why(const char *w) { if (strlen(w) > 32) { printf("FAIL: too long for the note: %s\n", w); exit(1); } snprintf(last_why, sizeof last_why, "%s", w); }
 static volatile uint32_t tk;
 static struct vmd_kapi kapi = { .size = sizeof(struct vmd_kapi), .abi = VMD_ABI, .log = k_log, .logv = k_logv, .udelay = k_udelay,
     .ticks = &tk, .pci_read = k_pci_read, .map_bar = k_map_bar, .set_control = k_set_control, .video_scaler = k_scaler,
-    .video_screen = k_screen, .scaler_why = k_why };
+    .video_screen = k_screen, .scaler_why = k_why, .video_modes = k_modes };
 const struct vmd_kapi *K;
 int vmdlib_init(const struct vmd_kapi *k, uint32_t h) { (void)h; K = k; return 0; }
 void vmdlib_exit(void) {}
@@ -86,7 +89,7 @@ void test_wr(uint32_t r, uint32_t v)
     nw++;
     if (r == DE_PIPE_IIR(0) || r == DE_PIPE_IIR(1) || r == DE_PIPE_IIR(2)) { W(r, R(r) & ~v); return; }   /* write 1 to clear */
     port_rules(r, v);
-    for (int p = 0; p < 3; p++) if (r == PIPECONF(p)) v = v & PIPECONF_ENABLE && !(no_start && R(PIPESRC(p)) != (1919u << 16 | 1079)) ? v | PIPECONF_ACTIVE : v & ~PIPECONF_ACTIVE;
+    for (int p = 0; p < 3; p++) if (r == PIPECONF(p)) v = v & PIPECONF_ENABLE && !(no_start && R(PIPESRC(p)) != (1919u << 16 | 1079)) && no_back != 3 ? v | PIPECONF_ACTIVE : v & ~PIPECONF_ACTIVE;
     if (r == DDI_BUF_CTL(1)) v = v & DDI_BUF_ENABLE ? v & ~DDI_BUF_IDLE : v | DDI_BUF_IDLE;
     if (r == LCPLL2_CTL) W(DPLL_STATUS, v & PLL_ENABLE && !(no_lock && R(DPLL_CFGCR2(0)) != *(uint32_t *)(before + DPLL_CFGCR2(0))) ? DPLL_LOCK(1) : 0);
     if (r == GMBUS1 && v & GMBUS_SW_RDY && !(v & GMBUS_CYCLE_STOP)) {
@@ -115,7 +118,7 @@ static void reset(void)
     disabled = want_dyn = 0; max_scale = 800; sc_got = 0; frame = 0; dsl = 1100; straddle = 0; nw = 0; last_why[0] = 0;
     W(PWR_WELL_CTL2, 0xF0000000u);
     want_modes = modes_failed = ask_anew = 0; mp = mcur = -1; no_lock = no_start = order = starts = ddc_nak = 0; memset(started, 0, sizeof started);
-    ddc_pin = 5; isa = 0xA143;
+    ddc_pin = 5; isa = 0xA143; mbase = -1; dark = busy = no_screen = no_back = 0; scr.w = 1920; scr.h = 1080;
 }
 /* port B on pipe B, 1080p60 from DPLL 1, HDMI mode with an AVI InfoFrame; a monitor with
    800x600, 1024x768 (established), 1280x1024 (standard), 720p and 1080p */
@@ -141,6 +144,15 @@ static void same_as_before(int line)                /* but for what isn't a sett
 {
     for (uint32_t r = 0; r < sizeof regs; r += 4) if ((r < GMBUS0 || r > GMBUS5) && R(r) != *(uint32_t *)(before + r)) { fails++; printf("FAIL line %d: %05x was %08x, is %08x\n", line, r, *(uint32_t *)(before + r), R(r)); }
 }
+static const char *listing(void)                    /* "*1920x1080@60! ...": * now, ! the monitor's own */
+{
+    static char b[1024]; struct vmd_mode v[32]; int n = moder_got->list(v, 32), k = 0;
+    b[0] = 0;
+    for (int i = 0; i < n; i++) k += sprintf(b + k, "%s%s%ux%u@%u%s", i ? " " : "", v[i].flags & 1 ? "*" : "", v[i].w, v[i].h, v[i].hz, v[i].flags & 2 ? "!" : "");
+    return b;
+}
+#define NEAR(k, khz) (pll_khz(started[k][3], started[k][4]) + 2 >= (khz) && pll_khz(started[k][3], started[k][4]) <= (khz) + 2)
+#define SRC(w, h) (((w) - 1u) << 16 | ((h) - 1u))
 #define SHOW(w, h, x, y, dw, dh) sc_got->show(0, 0, w, h, x, y, dw, dh)
 #define NORMAL() SHOW(1920, 1080, 0, 0, 1920, 1080)
 
@@ -238,6 +250,47 @@ int main(void)
         if (k == 4) nblk = 0;
         CHECK(SHOW(640, 480, 240, 0, 1440, 1080) == 0 && starts == 0 && modes_failed && (L(PS_CTRL(1, 0)) & PS_SCALER_EN));
     }
+    /* ---- the resolution: the monitor's mode is vmdos's size, no scaler */
+    reset(); hdmi(); mon[35] |= 0x80; mon[127] -= 0x80;               /* 720x400 at 70 too */
+    vmd_module.init(&kapi); memcpy(before, regs, sizeof regs); nw = 0;
+    CHECK(moder_got && !strcmp(listing(), "*1920x1080@60! 1280x720@60 640x480@60 800x600@60 1024x768@60 1280x1024@60 720x400@70") && starts == 0);
+    CHECK(moder_got->set(0, 0, 0) == 0 && moder_got->set(1920, 1080, 60) == 0 && starts == 0);       /* it is that */
+    CHECK(moder_got->set(1024, 768, 60) == 0 && starts == 1 && order == 0 && scr.w == 1024 && scr.h == 768 && scr.pitch == 7680 && scr.phys == 0xC0000000u);
+    CHECK(started[0][0] == (1343u << 16 | 1023) && started[0][1] == (805u << 16 | 767) && started[0][2] == SRC(1024, 768) && NEAR(0, 65000));
+    CHECK(L(PLANE_SIZE(1)) == (767u << 16 | 1023) && (L(PLANE_CTL(1)) & PLANE_ENABLE) && !L(PS_CTRL(1, 0)) && !busy);
+    CHECK(strstr(listing(), "*1024x768@60") && strstr(listing(), " 1920x1080@60!") == 0 && strstr(listing(), "1920x1080@60!"));
+    CHECK(moder_got->set(720, 400, 0) == 0 && started[1][2] == SRC(720, 400) && NEAR(1, 28320) && strstr(listing(), "*720x400@70"));
+    CHECK(!(R(DDI_FUNC_CTL(1)) & DDI_FUNC_PHSYNC) && (R(DDI_FUNC_CTL(1)) & DDI_FUNC_PVSYNC));
+    CHECK(moder_got->set(1600, 1200, 60) && moder_got->set(1280, 720, 50) && starts == 2);            /* not the monitor's */
+    /* scale=gpu in it: scaled in that size, and back to it */
+    CHECK(moder_got->set(1024, 768, 60) == 0 && starts == 3);
+    CHECK(SHOW(640, 480, 0, 0, 1024, 768) == 0 && starts == 3 && (L(PS_CTRL(1, 0)) & PS_SCALER_EN) && L(PLANE_SIZE(1)) == (479u << 16 | 639));
+    CHECK(SHOW(1024, 768, 0, 0, 1024, 768) == 0 && L(PLANE_SIZE(1)) == (767u << 16 | 1023) && !(L(PS_CTRL(1, 0)) & PS_SCALER_EN));
+    strcpy(buf, "modes"); CHECK(ctl_fn(VMD_CTL_SET, buf, sizeof buf) == 0);                          /* with "modes" too */
+    CHECK(SHOW(640, 480, 0, 0, 1024, 768) == 0 && starts == 4 && R(PIPESRC(1)) == SRC(640, 480));
+    CHECK(SHOW(1024, 768, 0, 0, 1024, 768) == 0 && starts == 5 && R(PIPESRC(1)) == SRC(1024, 768) && L(PLANE_SIZE(1)) == (767u << 16 | 1023));
+    CHECK(SHOW(640, 480, 0, 0, 1024, 768) == 0 && moder_got->set(800, 600, 60) == 0 && scr.w == 800 && R(PIPESRC(1)) == SRC(800, 600) && L(PLANE_SIZE(1)) == (599u << 16 | 799));   /* changed while scaled */
+    CHECK(moder_got->set(0, 0, 0) == 0 && scr.w == 1920 && scr.h == 1080 && order == 0 && strstr(listing(), "*1920x1080@60!")); same_as_before(__LINE__);
+    /* the command */
+    strcpy(buf, "RES"); CHECK(ctl_fn(VMD_CTL_SET, buf, sizeof buf) == 0 && strstr(buf, "*1920x1080@60"));
+    strcpy(buf, "RES 1280X720@60"); CHECK(ctl_fn(VMD_CTL_SET, buf, sizeof buf) == 0 && scr.w == 1280 && scr.h == 720);
+    strcpy(buf, "res 0"); CHECK(ctl_fn(VMD_CTL_SET, buf, sizeof buf) == 0 && scr.w == 1920); same_as_before(__LINE__);
+    strcpy(buf, "res 1x1"); CHECK(ctl_fn(VMD_CTL_SET, buf, sizeof buf) == 1 && scr.w == 1920);
+    /* it goes wrong: vmdos can't draw there (nothing touched); no start; no lock; not from another mode either; nothing works, then does */
+    starts = 0; no_screen = 1; CHECK(moder_got->set(800, 600, 60) && starts == 0 && !busy); no_screen = 0; same_as_before(__LINE__);
+    no_start = 1; CHECK(moder_got->set(800, 600, 60) && scr.w == 1920 && !busy && !dark); no_start = 0; same_as_before(__LINE__);
+    no_lock = 1; CHECK(moder_got->set(800, 600, 60) && scr.w == 1920 && !dark); no_lock = 0; same_as_before(__LINE__);
+    CHECK(moder_got->set(1024, 768, 60) == 0); no_start = 1;
+    CHECK(moder_got->set(800, 600, 60) && scr.w == 1920 && scr.h == 1080 && !dark && mbase < 0); no_start = 0; same_as_before(__LINE__);
+    no_back = 3; CHECK(moder_got->set(800, 600, 60) && dark && scr.w == 1920 && !strstr(listing(), "*"));
+    no_back = 0; CHECK(moder_got->set(0, 0, 0) == 0 && !dark && scr.w == 1920); same_as_before(__LINE__);
+    CHECK(order == 0);
+    /* none to offer: the panel, DisplayPort, two screens, compression, another card's screen */
+    reset(); light(0, 1); vmd_module.init(&kapi); nw = 0; CHECK(!*listing() && moder_got->set(800, 600, 60) && nw == 0);
+    reset(); hdmi(); W(DDI_FUNC_CTL(1), DDI_FUNC_ENABLE | 1u << 28 | 2u << 24); vmd_module.init(&kapi); nw = 0; CHECK(!*listing() && !modes_failed && nw == 0);
+    reset(); hdmi(); light(0, 1); vmd_module.init(&kapi); CHECK(!*listing());
+    reset(); hdmi(); W(DPFC_CONTROL, DPFC_EN); vmd_module.init(&kapi); CHECK(!*listing());
+    reset(); hdmi(); vmd_module.init(&kapi); scr.phys = 0xE0000000u; CHECK(!*listing()); scr.phys = 0xC0000000u;
     /* the 300 series' DDC pins; and a board wired its own way */
     reset(); hdmi(); isa = 0xA30D; ddc_pin = 1; vmd_module.init(&kapi); want_modes = 1; CHECK(SHOW(800, 600, 240, 0, 1440, 1080) == 0 && starts == 1);
     reset(); hdmi(); ddc_pin = 6; vmd_module.init(&kapi); want_modes = 1; CHECK(SHOW(800, 600, 240, 0, 1440, 1080) == 0 && starts == 1);

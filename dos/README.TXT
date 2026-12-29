@@ -119,6 +119,9 @@ DOS COMMANDS (in C:\VMDOS, on the PATH)
                           lets scale=gpu (Ctrl+Shift+F8) scale on the card;
                           VMMOD SKLHDMI, VMMOD SKLHDMI OFF, VMMOD SKLHDMI REPORT
                           (into DMESG). No HDMI sound or port lighting yet
+                          VMMOD SKLHDMI RES: an HDMI monitor's resolutions,
+                          RES 1280x720 sets one (DESK's Settings has them too),
+                          RES 0 goes back
                           VMMOD SKLHDMI MODES: with GPU scaling on, an HDMI
                           monitor gets each DOS mode's own resolution, or the
                           nearest it has; MODES OFF: the first one always

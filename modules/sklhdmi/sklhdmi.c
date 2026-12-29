@@ -33,6 +33,11 @@
                 at once, or a port the firmware runs above 340 MHz. If the
                 pipe doesn't start, the firmware's mode is put back and
                 it isn't tried again
+     resolution (vmd_kapi.video_modes: DESK's Settings, monitor=match, VMMOD
+                sklhdmi res) the same port in another of the monitor's modes
+                and vmdos drawing at that size, nothing scaled, as hswhdmi
+                does it. The new picture is in the corner of the firmware's
+                framebuffer, so none is bigger than the firmware's mode
 
    VMMOD LOAD sklhdmi       load it (it changes nothing by itself)
    VMMOD sklhdmi            what it found and did
@@ -45,6 +50,9 @@
    VMMOD sklhdmi modes      the monitor's own mode for each DOS mode (with
                             scale=gpu or Ctrl+Shift+F8's GPU scaling)
    VMMOD sklhdmi modes off  the firmware's mode for all of them
+   VMMOD sklhdmi res        the monitor's resolutions; res 1280x720[@60]: that
+                            one, and vmdos draws at that size; res 0: back to
+                            the firmware's
    VMMOD sklhdmi off        no GPU scaling (vmdos scales)
 
    The registers are Linux's (i915_reg.h); not yet tried on a real one.
@@ -197,8 +205,11 @@ static volatile int want_modes, ask_anew;           /* ask_anew: the monitor's l
 static int modes_failed;
 static int mp = -1;                                 /* the pipe it's done on, once its monitor is known */
 static int mcur = -1;                               /* the mode it is in: -1 the firmware's */
-static struct vmode modes[VM_MAX];
-static int nmodes;
+static int mbase = -1;                              /* the one vmdos's screen has the size of (res): what "modes" goes back to */
+static volatile int busy;                           /* the resolution is being changed: no scaling meanwhile */
+static struct vmode modes[VM_MAX + 1];
+static int nmodes, nres;                            /* nres: with the VGA's 720x400 at 70 Hz, for the resolution only */
+static struct vmode pref;                           /* the monitor's own (clock 0: it doesn't say) */
 static struct {                                     /* the firmware's */
     int port, pll;
     u32 clock, func, clksel, cfg1, cfg2, t[6], src, linetime, dipctl, avi[8];
@@ -540,6 +551,9 @@ static u32 pll_khz(u32 cfg1, u32 cfg2)                              /* Linux: sk
     return p ? ((cfg1 & 0x1FF) * 24000 + (cfg1 >> 9 & 0x7FFF) * 24000 / 0x8000) / (p * 5) : 0;
 }
 
+/* What a VGA puts out for text and 320x200 (VESA DMT) */
+static const struct vmode vga70 = { 28320, 720, 738, 846, 900, 400, 412, 414, 449, 0, 1, 0, 4, 3 };
+
 /* Can pipe p's port change its mode? The firmware's is noted, and the
    monitor's modes. 0: no, why() said */
 static int modes_ready(int p)
@@ -565,18 +579,25 @@ static int modes_ready(int p)
     }
     int n = no ? 0 : port_edid(port, e);
     if (!no && !n) no = "no EDID from the monitor";
-    if (no) {
-        say("modes: pipe %c (DDI_FUNC %08x, CTRL1 %08x, CTRL2 %08x): %s", 'A' + p, f, rd(DPLL_CTRL1), c2, no);
-        modes_failed = 1;                                           /* (VMMOD sklhdmi modes asks again) */
+    static const char *said;
+    if (no) {                                                       /* (the resolution's list asks each time: said once) */
+        if (no != said) say("modes: pipe %c (DDI_FUNC %08x, CTRL1 %08x, CTRL2 %08x): %s", 'A' + p, f, rd(DPLL_CTRL1), c2, no);
+        said = no;
         return 0;
     }
+    said = 0;
     nat.clksel = rd(TRANS_CLK_SEL(p)); nat.src = rd(PIPESRC(p)); nat.linetime = rd(PIPE_WM_LINETIME(p)); nat.dipctl = rd(DIP_CTL(p));
     for (u32 i = 0; i < 6; i++) nat.t[i] = rd(HTOTAL(p) + 4 * i);
     for (u32 i = 0; i < 8; i++) nat.avi[i] = rd(DIP_AVI_DATA(p, i));
     int all = vm_from_edid(e, n, modes);
     nmodes = 0;
     for (int i = 0; i < all; i++) { u32 a, b; if (!pll_calc(modes[i].clock, &a, &b)) modes[nmodes++] = modes[i]; }
-    mp = p; mcur = -1;
+    nres = nmodes;
+    u32 a, b;
+    if ((e[35] & 0x80) && !pll_calc(vga70.clock, &a, &b)) modes[nres++] = vga70;
+    pref.clock = 0;
+    vm_add_dtd(&pref, 0, e + 54);
+    mp = p; mcur = mbase = -1;
     say("modes: port %c, DPLL %d, %u kHz; the monitor lists %d it knows", 'A' + port, pll, nat.clock, nmodes);
     for (int i = 0; i < nmodes; i++)
         printf("sklhdmi: mode %ux%u@%u, %u kHz%s\n", modes[i].hdisp, modes[i].vdisp, vm_hz(&modes[i]), modes[i].clock, modes[i].clock > nat.clock ? " (too fast)" : "");
@@ -662,17 +683,17 @@ static void plane_on(int p)
     wr(PLANE_CTL(p), rd(PLANE_CTL(p)) | PLANE_ENABLE);
     wrp(PLANE_SURF(p), rd(PLANE_SURF(p)));
 }
-static void mode_back(void)                                         /* the firmware's mode, and all of the framebuffer on it */
+static void mode_back(void)                                         /* the mode of vmdos's screen, and all of the framebuffer on it */
 {
-    if (mcur < 0) return;
-    if (port_mode(mp, -1)) modes_failed = 1;
+    if (mcur == mbase) return;
+    if (port_mode(mp, mbase)) modes_failed = 1;
     plane_on(mp);
 }
 /* The picture (a: as scale_pipe's) in a mode for it. 0: shown; 1: not
-   done, the firmware's mode is on */
+   done, the mode of vmdos's screen is on */
 static int mode_show(int p, const struct vmd_screen *s, const u32 *a)
 {
-    if (!modes_ready(p)) return 1;
+    if (!modes_ready(p)) { modes_failed = 1; return 1; }            /* (VMMOD sklhdmi modes asks again) */
     u32 b[8] = { a[0], a[1], a[2], a[3] };
     int i = vm_pick(modes, nmodes, nat.clock, a[2], a[3], s->w, s->h, a[6], a[7], b + 4);
     if (i < 0) { mode_back(); return 1; }
@@ -686,9 +707,11 @@ static int mode_show(int p, const struct vmd_screen *s, const u32 *a)
     return 0;
 }
 
+static int offer(void);
 static int scaler_show(u32 sx, u32 sy, u32 sw, u32 sh, u32 dx, u32 dy, u32 dw, u32 dh)
 {
     if (sx == dx && sy == dy && sw == dw && sh == dh) { mode_back(); unscale(); return 0; }   /* back to normal */
+    if (busy) return -1;                                            /* (asked again when it's done) */
     struct vmd_screen s;
     if (K->video_screen(&s, 0)) return -1;
     int on[3], n = 0;
@@ -699,10 +722,10 @@ static int scaler_show(u32 sx, u32 sy, u32 sw, u32 sh, u32 dx, u32 dy, u32 dw, u
     if (s.bpp != 32 || sw < 8 || sh < 8 || dw < sw || dh < sh || sx + sw > s.w || sy + sh > s.h ||
         dx + dw > s.w || dy + dh > s.h || dw > 4096 || dh > 4096) { why("past the scaler's sizes"); return -1; }
     u32 a[8] = { sx, sy, sw, sh, dx, dy, dw, dh };
-    if (ask_anew && mcur < 0) { ask_anew = modes_failed = 0; mp = -1; }
+    if (ask_anew) { ask_anew = modes_failed = 0; if (mcur < 0) mp = -1; }     /* (the firmware's mode is noted from the registers) */
     if (want_modes && !modes_failed && n == 1) {
         int p = on[0] ? 0 : on[1] ? 1 : 2;
-        if (mcur < 0 && can_scale(p, &s)) return -1;
+        if (mcur == mbase && can_scale(p, &s)) return -1;
         if (sc[p].fw < 0 && !mode_show(p, &s, a)) return 0;
     }
     if (dw * 100 > sw * max_scale || dh * 100 > sh * max_scale) { why("past maxscale"); return -1; }
@@ -711,6 +734,107 @@ static int scaler_show(u32 sx, u32 sy, u32 sw, u32 sh, u32 dx, u32 dy, u32 dw, u
     return 0;
 }
 static const struct vmd_scaler scaler = { "sklhdmi (Intel Gen9 plane scaler)", scaler_show };
+
+/* ------------------------------------------------- the resolution */
+/* The monitor in another of its modes and vmdos drawing at that size
+   (vmd_kapi.video_modes), as hswhdmi's and bswhdmi's. The framebuffer stays
+   the firmware's, a smaller mode has its corner; so do the clocks and
+   watermarks, which are enough for anything smaller and slower (modes.h). */
+static int dark;                                                    /* a change failed and so did the way back: still the monitor's pipe */
+static void size_of(int i, u32 *w, u32 *h, u32 *hz)                 /* mode i; -1: the firmware's */
+{
+    u32 ht = (nat.t[0] >> 16 & 0x1FFF) + 1, vt = (nat.t[3] >> 16 & 0x1FFF) + 1;
+    *w = i < 0 ? (nat.src >> 16 & 0x1FFF) + 1 : modes[i].hdisp;
+    *h = i < 0 ? (nat.src & 0xFFF) + 1 : modes[i].vdisp;
+    *hz = i < 0 ? (nat.clock * 1000u + ht * vt / 2) / (ht * vt) : vm_hz(&modes[i]);
+}
+static int res_ok(int i)                                            /* one to offer (the firmware's own is listed as -1) */
+{
+    u32 w, h, hz, W, H, HZ;
+    size_of(i, &w, &h, &hz);
+    size_of(-1, &W, &H, &HZ);
+    return w <= W && h <= H && hz >= 50 && modes[i].clock >= 25000 && modes[i].clock <= nat.clock && !(w == W && h == H && hz == HZ);
+}
+/* The pipe whose monitor can change, with vmdos's screen; -1: none */
+static int res_pipe(struct vmd_screen *s)
+{
+    int p = -1, n = 0;
+    if (!KAPI_HAS(video_screen) || K->video_screen(s, 0) || s->bpp != 32) return -1;
+    if (dark) return mp;
+    for (int q = 0; q < 3; q++) if (shows(q, s)) { p = q; n++; }
+    if (n != 1 || !modes_ready(p) || can_scale(p, s)) return -1;    /* (can_scale: a plain framebuffer, all of it, no compression) */
+    return p;
+}
+static int res_try(int p, int i)
+{
+    u32 w, h, hz;
+    size_of(i, &w, &h, &hz);
+    int e = port_mode(p, i);                                        /* the plane is off now */
+    wr(PLANE_SIZE(p), (h - 1) << 16 | (w - 1));
+    plane_on(p);
+    mbase = i;
+    dark = e != 0;
+    return e;
+}
+static int res_set(int w, int h, int hz)
+{
+    struct vmd_screen was, to;
+    int p = res_pipe(&was), to_i = -1, old = mbase;
+    u32 a, b, c;
+    if (p < 0) { say("the resolution can't be changed here"); return -1; }
+    if (w || h) {
+        size_of(-1, &a, &b, &c);
+        if ((int)a != w || (int)b != h || (hz && (int)c != hz)) {
+            for (int i = 0; i < nres && to_i < 0; i++) {
+                if (!res_ok(i)) continue;
+                size_of(i, &a, &b, &c);
+                if ((int)a == w && (int)b == h && (!hz || (int)c == hz)) to_i = i;
+            }
+            if (to_i < 0) { say("%dx%d@%d isn't one of the monitor's modes", w, h, hz); return -1; }
+        }
+    }
+    if (to_i == mbase && !dark) return 0;
+    busy = 1;
+    offer();                                                        /* the picture unscaled first */
+    mode_back();
+    unscale();
+    size_of(to_i, &a, &b, &c);
+    to = was;
+    to.w = a; to.h = b;
+    int e = K->video_screen(0, &to);
+    if (e) say("vmdos can't draw at %ux%u", a, b);
+    else if ((e = res_try(p, to_i)) != 0) {
+        say("%ux%u@%u didn't come up: back to what it was", a, b, c);
+        if (to_i != old) { K->video_screen(0, &was); res_try(p, old); }
+        if (dark && mbase >= 0) {                                   /* nor did that: the firmware's */
+            size_of(-1, &to.w, &to.h, &c);
+            K->video_screen(0, &to);
+            res_try(p, -1);
+        }
+    }
+    busy = 0;
+    offer();                                                        /* vmdos lays its picture out again */
+    if (!e) say("the resolution: %ux%u@%u", a, b, c);
+    return e ? -1 : 0;
+}
+static int res_modes(struct vmd_mode *v, int max)
+{
+    struct vmd_screen s;
+    int n = 0;
+    if (res_pipe(&s) < 0) return 0;
+    for (int pass = 0; pass < 2; pass++)                            /* the monitor's own first */
+        for (int i = -1; i < nres && n < max; i++) {
+            u32 w, h, hz;
+            if (i >= 0 && !res_ok(i)) continue;
+            size_of(i, &w, &h, &hz);
+            int own = pref.clock && w == pref.hdisp && h == pref.vdisp && hz == vm_hz(&pref);
+            if (own == pass) continue;
+            v[n].w = (u16)w; v[n].h = (u16)h; v[n].hz = (u16)hz;
+            v[n++].flags = (u16)((i == mbase && !dark ? 1 : 0) | (own ? 2 : 0));
+        }
+    return n;
+}
+static const struct vmd_modes moder = { "sklhdmi", res_modes, res_set };
 
 /* ----------------------------------------------------------- reporting */
 static const char *const mode_name[8] = { "HDMI", "DVI", "DP", "DP MST", "FDI", "?", "?", "?" };
@@ -798,7 +922,7 @@ static int control(int op, void *vbuf, unsigned len)
     if (op == VMD_CTL_STATUS) {
         ADD("sklhdmi: Intel %04x (%s), GPU scaling %s\r\n", gpu_dev, chip_name(gpu_dev),
             disabled ? "off" : sc[0].on || sc[1].on || sc[2].on ? "in use" : "ready (Ctrl+Shift+F8)");
-        if (want_modes) ADD("modes: %s\r\n", modes_failed ? "given up, see below (VMMOD sklhdmi modes tries again)" : mcur >= 0 ? "the monitor is in one of its own" : "on");
+        if (want_modes) ADD("modes: %s\r\n", modes_failed ? "given up, see below (VMMOD sklhdmi modes tries again)" : mcur != mbase ? "the monitor is in one of its own" : "on");
         for (int p = 0; p < 3; p++) if (pipe_lit(p)) {
             count_underruns(p);
             char line[120];
@@ -812,7 +936,7 @@ static int control(int op, void *vbuf, unsigned len)
         buf[n < len ? n : len - 1] = 0;
         return 0;
     }
-    if (op == VMD_CTL_SCAN) { ADD("sklhdmi: nothing to scan (VMMOD sklhdmi on | off | modes | regs | report)"); return 0; }
+    if (op == VMD_CTL_SCAN) { ADD("sklhdmi: nothing to scan (VMMOD sklhdmi on | off | res | modes | regs | report)"); return 0; }
     /* VMD_CTL_SET: "on [args]", "off", "regs", "report", or just settings (then on) */
     char cmd[128];
     strncpy(cmd, buf, sizeof cmd - 1);
@@ -826,6 +950,21 @@ static int control(int op, void *vbuf, unsigned len)
     if (!strncmp(cmd, "regs", 4)) {
         ADD("PWR_WELL %08x eDP FUNC %08x PSR %08x FBC %08x\r\n", rd(PWR_WELL_CTL2), rd(DDI_FUNC_CTL_EDP), rd(EDP_PSR_CTL), rd(DPFC_CONTROL));
         for (int p = 0; p < 3; p++) if (pipe_lit(p) && n < len) n += (unsigned)pipe_regs(buf + n, len - n, p, "\r\n");
+        return 0;
+    }
+    if (!strncmp(cmd, "res", 3)) {                                  /* "res": the modes; "res 1280x720[@60]"; "res 0" */
+        char *a = cmd + 3, *e;
+        while (*a == ' ' || *a == '=') a++;
+        if (*a) {
+            int w = (int)strtoul(a, &e, 10), h = *e == 'x' ? (int)strtoul(e + 1, &e, 10) : 0, hz = *e == '@' ? (int)strtoul(e + 1, &e, 10) : 0;
+            int r = res_set(w, h, hz);
+            ADD("sklhdmi: %s (VMMOD sklhdmi shows the steps)", r ? "the resolution isn't changed" : "the resolution is changed");
+            return r ? 1 : 0;
+        }
+        struct vmd_mode v[32];
+        int k = res_modes(v, 32);
+        ADD("sklhdmi: %s", k ? "the monitor's modes (* now):" : "no monitor whose resolution it can change (VMMOD sklhdmi says why)");
+        for (int i = 0; i < k; i++) ADD("%s%s%ux%u@%u", i % 5 ? "  " : "\r\n  ", v[i].flags & 1 ? "*" : "", v[i].w, v[i].h, v[i].hz);
         return 0;
     }
     if (!strncmp(cmd, "modes", 5)) {
@@ -878,7 +1017,8 @@ static int skl_init(const struct vmd_kapi *k)
         say("vmdos's screen (%08x%08x) isn't on this card's pipes: no GPU scaling (VMMOD sklhdmi report)",
             (u32)(s.phys >> 32), (u32)s.phys);
     offer();                                                        /* asked at each layout: it may move here later */
+    if (KAPI_HAS(video_modes)) K->video_modes(&moder);              /* DESK's Settings, monitor=match */
     return 0;
 }
 
-const struct vmd_module vmd_module = { VMD_MAGIC, VMD_ABI, "sklhdmi", "Intel Gen9 (Skylake to Comet Lake) GPU scaling, HDMI modes", 0, skl_init };
+const struct vmd_module vmd_module = { VMD_MAGIC, VMD_ABI, "sklhdmi", "Intel Gen9 (Skylake to Comet Lake) GPU scaling, HDMI resolutions", 0, skl_init };

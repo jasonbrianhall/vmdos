@@ -425,10 +425,13 @@ A video driver can offer the monitor's real resolutions
 (`vmd_kapi.video_modes`: a list, and setting one, after which it hands vmdos
 the new framebuffer with `video_screen`). INT 2Fh AX=5656h BL=5 lists them,
 BL=6 sets one; DESK's Settings and `VMMOD hswhdmi res 1280x720@60` use it.
-HSWHDMI and BSWHDMI have it, for a monitor on HDMI: the modes are its EDID's
+HSWHDMI, BSWHDMI and SKLHDMI have it, for a monitor on HDMI: the modes are its EDID's
 (`modules/intelres.h`), a framebuffer bigger than the firmware's comes from
 vmdos's memory through the GPU's address table (GGTT). A laptop's panel keeps
-its one mode and shows the new size through its scaler.
+its one mode and shows the new size through its scaler. SKLHDMI does it for the one
+HDMI or DVI monitor the firmware lit (not with a panel lit beside it), with
+nothing bigger or faster than the firmware's mode: it keeps the firmware's
+framebuffer, watermarks and clocks; not yet tried on a real one.
 
 In a virtual machine with a virtio graphics card (`src/gpu_virtio.cpp`; QEMU
 `-vga virtio`, or `-device virtio-gpu-pci` with `-vga none`; virt-manager's
