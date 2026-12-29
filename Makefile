@@ -932,6 +932,12 @@ desk: watcom
 	rm -f dos/desk/desk.o
 .PHONY: desk
 
+# Windows for Workgroups 3.11 on FreeDOS: build/wfw311-freedos.zip, for C:\WFW
+# (dos/wfw/README.TXT; the FreeDOS kernel and SHARE from their sources).
+wfw: watcom
+	WATCOM="$(abspath $(WATCOM))" sh tools/build-wfw.sh
+.PHONY: wfw
+
 .PHONY: FORCE all iso efi esp vdi run run-hv run-iso run-efi run-efi-app run-usb run-bios clean
 -include $(OBJS:.o=.d) $(KDOS_OBJS:.o=.d) $(LWEXT4_OBJS:.o=.d)
 

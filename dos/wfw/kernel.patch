@@ -1,0 +1,15 @@
+diff --git a/kernel/inthndlr.c b/kernel/inthndlr.c
+index 8226462..240503b 100644
+--- a/kernel/inthndlr.c
++++ b/kernel/inthndlr.c
+@@ -127,8 +127,8 @@ VOID ASMCFUNC int21_syscall(iregs FAR * irp)
+ 
+           /* Get (real) DOS-C version                             */
+         case 0x06:
+-          irp->BL = os_major;
+-          irp->BH = os_minor;
++          irp->BL = os_setver_major;    /* vmdos: as set (33FCh): Windows 3.x wants an MS-DOS 6 */
++          irp->BH = os_setver_minor;
+           irp->DL = 0;                  /* lower 3 bits revision #, remaining should be 0 */
+           irp->DH = version_flags;      /* bit3:runs in ROM,bit 4: runs in HMA */
+           break;

@@ -126,6 +126,19 @@ jobs:
           cp vmdos.efi drv/EFI/vmdos/
           (cd drv && zip -9 -X -D ../out/vmdos-drivers.zip boot/vmdos.elf EFI/vmdos/vmdos.efi)
 
+      # Windows for Workgroups 3.11 on FreeDOS: a folder for C:\WFW, built from the
+      # FreeDOS kernel's and SHARE's sources. Not worth losing a release over
+      # (it fetches Open Watcom): without it the notes leave it out.
+      - name: Cache Open Watcom
+        uses: actions/cache@v4
+        with:
+          path: .watcom
+          key: watcom-${{ hashFiles('tools/fetch-watcom.sh') }}
+
+      - name: Windows 3.11 on FreeDOS
+        continue-on-error: true
+        run: tools/build-wfw.sh out/wfw311-freedos.zip
+
       - name: Build esp.img for a 486 (CPU=486)
         run: |
           make -j"$(nproc)" esp CPU=486 FRESH=1 ESP_MB=$ESP_MB ESP_FAT=$ESP_FAT EXTRA= RAMDISK= ISO=
@@ -203,4 +216,11 @@ jobs:
           Pentium Pro-class CPU; boot it from the legacy BIOS. Use vmdos-usb.img.xz on anything newer:
           it is built for the Pentium Pro and later and is the faster one there.
           EOF
+          if [ -f out/wfw311-freedos.zip ]; then cat >> notes.md <<EOF
+
+          **Windows for Workgroups 3.11 on FreeDOS: wfw311-freedos.zip** (beta: keep backups; bring your own Windows).
+          Unzip it onto the root of C: so it is C:\\WFW, run C:\\WFW\\INSTALL (a FreeDOS kernel that can run Windows;
+          the old one stays as KERNEL.OLD), restart, and start Windows with C:\\WFW\\WFW. See C:\\WFW\\README.TXT.
+          EOF
+          fi
           gh release create "$tag" out/* --title "vmdos $tag" --notes-file notes.md --target "$GITHUB_SHA" $flags
