@@ -16,6 +16,7 @@ struct Port {
     uint64_t sectors;
     char model[41];
     uint8_t err;                 // error register of the last failed command
+    uint8_t flush;               // FLUSH CACHE (EXT), 0: it has none
 };
 #define MAX_CDS 4
 static Port disks[MAX_DISKS], cds[MAX_CDS];
@@ -79,14 +80,15 @@ static bool issue(Port& d, uint8_t cmd, uint64_t lba, uint32_t count, void* buf,
     // and DOS sends many small commands. (Checking every ~100 us, with
     // port 80h delays between, cost each command far more than the disk
     // did, above all in a VM where every port access is an exit.) The
-    // clock is read only now and then; give up after ~10 s.
-    uint32_t t0 = pit_clock();
+    // clock is read only now and then; give up after ~10 s (a cache flush
+    // may take 30 by the ATA standard).
+    uint32_t t0 = pit_clock(), limit = 1193182u * (cmd == 0xEA || cmd == 0xE7 ? 30 : 10);
     for (uint32_t i = 1;; i++) {
         uint32_t is = rd(p, PxIS);
         if (is & (1u << 30)) break;                           // task file error
         if (!(rd(p, PxCI) & 1)) return !(rd(p, PxTFD) & 1);
         __asm__ volatile("pause");
-        if (!(i & 1023) && pit_clock() - t0 > 1193182u * 10) break;
+        if (!(i & 1023) && pit_clock() - t0 > limit) break;
     }
     if (!quiet) kprintf("ahci: command %02x at %u failed (TFD %x IS %x)\n", cdb ? cdb[0] : cmd, (uint32_t)lba, rd(p, PxTFD), rd(p, PxIS));
     d.err = (uint8_t)(rd(p, PxTFD) >> 8);                     // ATAPI: sense key in bits 7-4
@@ -142,6 +144,7 @@ static void port_init(volatile uint8_t* p, bool staggered) {
     }
     d.sectors = (w[83] & (1 << 10)) ? (uint64_t)w[100] | (uint64_t)w[101] << 16 | (uint64_t)w[102] << 32
                                     : (uint64_t)w[60] | (uint64_t)w[61] << 16;
+    if ((w[83] & 0xC000) == 0x4000) d.flush = w[83] & (1 << 13) ? 0xEA : w[83] & (1 << 12) ? 0xE7 : 0;
     for (int i = 0; i < 20; i++) { d.model[i * 2] = (char)(w[27 + i] >> 8); d.model[i * 2 + 1] = (char)w[27 + i]; }
     int e = 40;
     while (e > 0 && d.model[e - 1] == ' ') e--;
@@ -182,8 +185,13 @@ extern "C" int ahci_rw(int d, uint64_t lba, uint32_t count, void* buf, int write
     return issue(disks[d], write ? 0x35 : 0x25, lba, count, buf, count * 512, write) ? 0 : -1;
 }
 
+extern "C" int ahci_flush(int d) {
+    if (d >= n_disks) return -1;
+    return !disks[d].flush || issue(disks[d], disks[d].flush, 0, 0, nullptr, 0, false) ? 0 : -1;
+}
+
 extern "C" const struct blk_driver blk_ahci = {
-    "SATA", "ahci=off", 1, 0, ahci_init, nullptr, ahci_sectors, ahci_model, nullptr, ahci_rw, nullptr, nullptr,
+    "SATA", "ahci=off", 1, 0, ahci_init, nullptr, ahci_sectors, ahci_model, nullptr, ahci_rw, nullptr, nullptr, ahci_flush,
 };
 
 // CD/DVD drives. A SCSI command (cdb, 12 bytes) with bytes of data in to

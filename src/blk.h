@@ -27,6 +27,11 @@ struct blk_driver {
        time; rw waits for it. */
     int (*wstart)(int i, u64 lba, u32 n, const void *buf);
     int (*wpoll)(int i, int wait);
+    /* Optional: the disk's own write cache onto its medium, waiting for it.
+       A write is "done" for the drive once it's in that cache, and a reset
+       that cuts the power (cpu.c's CF9 full reset, S5) loses what is only
+       there. 0: done, or the disk has no such command; else failed. */
+    int (*flush)(int i);
 };
 
 extern const struct blk_driver blk_ahci, blk_ide, blk_virtio, blk_nvme, blk_storvsc, blk_usb;

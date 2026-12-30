@@ -302,8 +302,18 @@ int rw(int i, uint64_t lba, uint32_t n, void* buf, int write)
     return 0;
 }
 
+int flush(int i)
+{
+    if (i >= n_disks) return -1;
+    uint32_t sqe[16] = {};                             // opcode 00h: Flush
+    sqe[1] = disks[i].nsid;
+    int st = submit(*disks[i].c, 1, sqe);
+    if (st > 0) kprintf("nvme: %s: flush failed, status %x\n", disks[i].name, st);
+    return st ? -1 : 0;
+}
+
 } // namespace
 
 extern "C" const struct blk_driver blk_nvme = {
-    "NVMe", "nvme=off", 1, 0, start, nullptr, sectors, name, nullptr, rw, nullptr, nullptr,
+    "NVMe", "nvme=off", 1, 0, start, nullptr, sectors, name, nullptr, rw, nullptr, nullptr, flush,
 };

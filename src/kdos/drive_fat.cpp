@@ -615,6 +615,9 @@ bool fatFile::Write(const uint8_t * data, uint16_t *size) {
 					LOG(LOG_DOSMISC,LOG_WARN)("FAT file write: unable to allocate first cluster, erroring out");
 					goto finalizeWrite;
 				}
+				/* vmdos: Seek() leaves it as it was in an empty file (emptied through
+				   another handle): the data went into the middle of the sector */
+				curSectOff = seekpos % myDrive->getSectorSize();
 				myDrive->readSector(currentSector, sectorBuffer);
 				loadedSector = true;
 			}

@@ -1462,6 +1462,35 @@ extern "C" int usb_msd_rw(int i, uint64_t lba, uint32_t count, void* buf, int wr
     return r == 0 ? 0 : -1;
 }
 
+// The disk's own cache onto its medium (blk.h's flush): SYNCHRONIZE CACHE (10).
+// Many sticks don't know it (illegal request) or don't answer: not asked again.
+extern "C" int usb_msd_flush(int i) {
+    static uint32_t none[MSD_MAX];                      // the plug count (gen) it was refused at
+    if (!msd_is(i)) return -1;
+    if (none[i] == msd_last[i].gen) return 0;
+    Keyboard& k = kbds[msd_dev[i]];
+    aw_wait();                                          // a background write first
+    Hc* saved = H;
+    usb_busy = 1;
+    watchdog_slow++;
+    bulk_ms = 20000;
+    H = k.hc;
+    const uint8_t cdb[10] = { 0x35 };
+    int r = -1, to0 = k.timeouts;
+    for (int t = 0; t < 3 && r != 0; t++) {
+        r = scsi(k, cdb, 10, false, 0);
+        if (r == 0) break;
+        int sense = k.timeouts == to0 ? request_sense(k) : -1;
+        if (k.timeouts != to0 || (sense >= 0 && (sense >> 16 & 0xF) == 5)) { none[i] = msd_last[i].gen; break; }
+    }
+    if (r != 0 && none[i] != msd_last[i].gen) printf("USB: %s: cache flush failed\n", k.where);
+    H = saved;
+    bulk_ms = 5000;
+    watchdog_slow--;
+    usb_busy = 0;
+    return r == 0 || none[i] == msd_last[i].gen ? 0 : -1;
+}
+
 // A background write (blk.h's wstart): 0 under way, 1 can't (xHCI only, or
 // something else is using the disk path): write it the usual way.
 extern "C" int usb_msd_wstart(int i, uint64_t lba, uint32_t count, const void* buf) {

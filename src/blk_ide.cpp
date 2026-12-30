@@ -34,6 +34,7 @@ struct Drive {
     uint64_t sectors;
     char model[41];
     uint8_t err;                 // error register of the last failed command
+    uint8_t flush;               // FLUSH CACHE (EXT), 0: it has none
 };
 #define MAX_CHANS 8
 #define MAX_DISKS 8
@@ -216,6 +217,7 @@ static void chan_init(uint16_t cmd, uint16_t ctl) {
         probe.lba48 = id[83] & (1 << 10);
         probe.sectors = probe.lba48 ? (uint64_t)id[100] | (uint64_t)id[101] << 16 | (uint64_t)id[102] << 32
                                     : (uint64_t)id[60] | (uint64_t)id[61] << 16;
+        if ((id[83] & 0xC000) == 0x4000) probe.flush = id[83] & (1 << 13) ? 0xEA : id[83] & (1 << 12) ? 0xE7 : 0;
         if (!probe.sectors || n_disks == MAX_DISKS) continue;
         disks[n_disks] = probe;
         kprintf("ide: disk %d: %s, %u MiB (%x %s%s)\n", n_disks, probe.model, (uint32_t)(probe.sectors >> 11),
@@ -256,8 +258,24 @@ extern "C" int ide_rw(int d, uint64_t lba, uint32_t count, void* buf, int write)
     return rw(disks[d], lba, count, buf, write) ? 0 : -1;
 }
 
+extern "C" int ide_flush(int i) {
+    if (i >= n_disks) return -1;
+    Drive& d = disks[i];
+    const Chan& c = *d.ch;
+    if (!d.flush) return 0;
+    if (!select(d, 0)) return -1;
+    outb(c.cmd + R_CMD, d.flush);
+    delay400(c);
+    int s = wait_ready(c, 30000, false);                         // up to 30 s by the ATA standard
+    uint8_t err = inb(c.cmd + R_ERR);
+    inb(c.cmd + R_STATUS);                                       // clears a pending interrupt
+    if (s >= 0 && !(s & (ST_ERR | ST_DF))) return 0;
+    kprintf("ide: %s: cache flush failed (status %x, error %x)\n", d.model, s, err);
+    return -1;
+}
+
 extern "C" const struct blk_driver blk_ide = {
-    "IDE", "ide=off", 0, 0, ide_init, nullptr, ide_sectors, ide_model, nullptr, ide_rw, nullptr, nullptr,   // PIO: any buffer
+    "IDE", "ide=off", 0, 0, ide_init, nullptr, ide_sectors, ide_model, nullptr, ide_rw, nullptr, nullptr, ide_flush,   // PIO: any buffer
 };
 
 // CD/DVD drives, as ahci_cd_*: a SCSI command (12 bytes) with bytes of

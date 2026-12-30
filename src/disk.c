@@ -28,7 +28,7 @@ static const struct blk_driver *const hot = &blk_usb;
 
 /* The real disks, 512-byte sectors: a driver and its disk number. */
 #define MAX_DEVS 16
-static struct { const struct blk_driver *drv; int idx; u64 sectors; const char *name; } dev[MAX_DEVS];
+static struct { const struct blk_driver *drv; int idx; u64 sectors; const char *name; int wrote; } dev[MAX_DEVS];   /* wrote: since its last flush */
 static int n_dev;
 
 u32 disk_sectors;                     /* size DOS sees (0: no C:) */
@@ -69,6 +69,7 @@ static u8 *bounce;                    /* 64 KiB, identity-mapped, for drivers th
 static int dev_rw(int d, u64 lba, u32 n, void *buf, int write)
 {
     const struct blk_driver *k = dev[d].drv;
+    if (write) dev[d].wrote = 1;
     if (!k->dma) return k->rw(dev[d].idx, lba, n, buf, write);   /* PIO, or the driver copies: any buffer */
     if (write) memcpy(bounce, buf, n * 512);
     if (k->rw(dev[d].idx, lba, n, bounce, write)) return -1;
@@ -419,6 +420,7 @@ static u32 wb_run(int bg)
     const struct blk_driver *d = dev[cdev].drv;
     if (bg && !async_off && d->wstart && !d->wstart(dev[cdev].idx, start, k, run)) {
         fl_on = 1; fl_lba = start; fl_n = k;
+        dev[cdev].wrote = 1;
         memset(fl_again, 0, sizeof fl_again);
         flushing = 0;
         return k;
@@ -431,12 +433,24 @@ static u32 wb_run(int bg)
     return k;
 }
 
-/* Everything waiting out to the disk (a restart, vmdos stopping). */
+/* Everything waiting out to the disk (a restart, vmdos stopping): first our
+   own cache, then those of the disks written to (any of them, VMHD's and the
+   Linux drives' too). Without the second the last seconds of writes were
+   only in the drive's RAM when reboot()'s CF9 reset cut its power, and FAT,
+   directories and data got there in any order or not at all. */
 void disk_flush(void)
 {
-    if (in_io) return;
+    if (in_io || flushing) return;
     while (wb_run(0)) ;
     fl_wait();
+    in_io++;                                      /* the timer stays off the drivers */
+    for (int d = 0; d < n_dev; d++) {
+        if (!dev[d].wrote) continue;
+        dev[d].wrote = 0;
+        if (dev[d].drv->flush && disk_dev_sectors(d) && dev[d].drv->flush(dev[d].idx))
+            kprintf("disk: %s disk %d (%s): its cache wasn't flushed\n", dev_kind(d), dev[d].idx, disk_dev_name(d));
+    }
+    in_io--;
     dbg(1, "disk: cache: %u hits, %u lines loaded, %u sectors read past it\n", st_hit, st_load, st_direct);
 }
 

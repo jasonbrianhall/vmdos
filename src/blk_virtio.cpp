@@ -107,4 +107,5 @@ int rw(int i, uint64_t lba, uint32_t n, void* buf, int write)
 
 extern "C" const struct blk_driver blk_virtio = {
     "virtio", "virtio=off", 1, 0, start, nullptr, sectors, name, nullptr, rw, nullptr, nullptr,
+    nullptr,                                    // VIRTIO_BLK_F_FLUSH not taken: the host then writes through itself
 };

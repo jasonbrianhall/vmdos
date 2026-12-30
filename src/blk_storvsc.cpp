@@ -269,8 +269,21 @@ int rw(int i, uint64_t lba, uint32_t n, void* buf, int write)
     return 0;
 }
 
+int flush(int i)
+{
+    if (i >= n_disks) return -1;
+    static const uint8_t cdb[10] = { 0x35 };    // SYNCHRONIZE CACHE (10), all of it
+    uint8_t key = 0;
+    int r = -1;
+    for (int t = 0; t < 4; t++) {
+        r = scsi(ctrls[disks[i].ctrl], disks[i].lun, cdb, 10, 0, 0, DIR_NONE, &key);
+        if (r != 2 || key == 5) break;          // 5, illegal request: it has no such command
+    }
+    return r == 0 || (r == 2 && key == 5) ? 0 : -1;
+}
+
 } // namespace
 
 extern "C" const struct blk_driver blk_storvsc = {
-    "Hyper-V", "storvsc=off", 1, 0, start, nullptr, sectors, name, nullptr, rw, nullptr, nullptr,
+    "Hyper-V", "storvsc=off", 1, 0, start, nullptr, sectors, name, nullptr, rw, nullptr, nullptr, flush,
 };
