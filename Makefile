@@ -366,6 +366,8 @@ C_ONLY_FILES += dos/bin/VMDESK.EXE dos/desk/DESK.BAT
 C_ONLY_FILES += third_party/cwsdpmi/CWSDPMI.EXE third_party/cwsdpmi/CWSDPMI.DOC
 # FSCK (FreeBSD fsck_msdosfs, DJGPP): third_party/fsck/README.vmdos
 C_ONLY_FILES += third_party/fsck/bin/FSCK.EXE
+# SCANDISK (dos/scandisk, DJGPP): committed prebuilt; tools/build-scandisk.sh
+C_ONLY_FILES += dos/bin/SCANDISK.EXE
 # Vim (DJGPP) and vi; its _VIMRC and a few runtime files (VIM74\) next to it
 VIM_RT := $(shell cd third_party/vim/RT && find . -type f | sed 's|^./||' | sort)
 C_ONLY_FILES += third_party/vim/bin/VIM.EXE third_party/vim/bin/VI.BAT

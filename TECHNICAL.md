@@ -1445,6 +1445,18 @@ by default). VMCD takes CD images from these drives too. In VMHV's
 virtual machine the drive has short names only. `tcplog` on
 the kernel command line logs the connection.
 
+## SCANDISK
+
+`SCANDISK [d:]` checks a FAT12/16/32 drive and repairs it, with the mouse or
+the keyboard (`dos/scandisk/scandisk.c`, DJGPP, on FSCK's disk layer; an image
+file works in place of the drive). `/SURFACE` reads the whole drive too,
+`/AUTOFIX [/NOSAVE]` doesn't ask, `/CHECKONLY` changes nothing, `/TEXT` is for
+a log. Repairs are kept in memory and written together at the end, then the
+drive is checked again. Lost clusters become `FILEnnnn.CHK`, lost directories
+`DIRnnnn.CHK` with their files' names; a cross-linked file gets its own copy.
+Not while Windows runs. Errorlevel: 0 clean, 1 repaired, 2 errors left, 3 not
+checked. `tools/build-scandisk.sh` rebuilds it (`host`: for Linux, images only).
+
 ## VMHV: DOS in a virtual machine (draft; AMD-V or Intel VT-x)
 
 Some software has to own the CPU: HIMEM and EMM386, Windows 3.x to ME, DOS

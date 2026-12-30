@@ -3397,6 +3397,7 @@ static Bitu DOS_27Handler(void) {
 	return CBRET_NONE;
 }
 
+extern "C" void kdos_disk_written(void);
 static uint16_t DOS_SectorAccess(bool read) {
 #if !defined(OSFREE)
 	fatDrive * drive = (fatDrive *)Drives[reg_al];
@@ -3426,6 +3427,7 @@ static uint16_t DOS_SectorAccess(bool read) {
 			for (i=0;i<sectorSize;i++) real_writeb(bufferSeg,bufferOff++,sectorBuf[i]);
 		} else {
 			for (i=0;i<sectorSize;i++) sectorBuf[i] = real_readb(bufferSeg,bufferOff++);
+			kdos_disk_written(); /* vmdos: FSCK and the like: the FAT sector, free map and directory kept in memory are old now, and were written back over the repair */
 			if (drive->writeSector(sectorNum++,&sectorBuf)) return 0x0408;
 		}
 	}
