@@ -1218,6 +1218,7 @@ u32 port_in(u16 port, int size)
     if (perf_on) perf_ports[port & 1023]++;
     if (vpci_port(port, size, 0, &v)) return v;           /* PCI configuration, the Voodoo 3's I/O (vpci.c) */
     if (ne2k_port(port, size, 0, &v)) return v;
+    if (ide_port(port, size, 0, &v)) return v;            /* the guest's IDE channel with C:'s disk (ide.c) */
     if (atapi_port(port, size, 0, &v)) return v;          /* the guest's IDE channel with CD drives (atapi.c) */
     for (int i = 0; i < size; i++) v |= (u32)in8(port + i) << (8 * i);
     return v;
@@ -1228,6 +1229,7 @@ void port_out(u16 port, u32 val, int size)
     if (perf_on) perf_ports[port & 1023]++;
     if (vpci_port(port, size, 1, &val)) return;
     if (ne2k_port(port, size, 1, &val)) return;
+    if (ide_port(port, size, 1, &val)) return;
     if (atapi_port(port, size, 1, &val)) return;
     for (int i = 0; i < size; i++) out8(port + i, val >> (8 * i));
 }

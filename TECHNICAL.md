@@ -734,6 +734,22 @@ DOS gave letters to stay too (8.3 names). `atapi=off` leaves the channel
 out; `atapilog` logs the commands it gets and how they ended. Test:
 `tests/atapitest.asm`.
 
+C:'s disk on IDE: the primary channel (1F0h-1F7h, 3F6h, IRQ 14; `src/ide.c`)
+has an ordinary ATA disk, for systems that bring their own disk driver, such as
+Windows 9x (without it they go through INT 13h, "MS-DOS compatibility mode").
+LBA and CHS, READ/WRITE MULTIPLE up to 16 sectors, PIO, and bus master DMA
+(multiword DMA 2). For DMA both channels, this and the CD drives', are one PCI
+function, an Intel PIIX3's IDE controller (8086:7010) at 00:04.0 with its bus
+master registers at D2C0h; the PnP BIOS doesn't list them then. DMA only
+reaches the guest's own RAM. It uses the same cache as INT 13h, so the
+two always agree. A disk over 128 GiB isn't shown, because Windows 98's driver
+would wrap around there and overwrite its beginning.
+
+`ide=off` leaves the disk out; `idedma=off` leaves out DMA and the PCI function
+(the PnP BIOS lists the channels again); `idelog` logs the commands. Test:
+`tests/idetest.c`; `tests/idetest.sh` also runs it on QEMU's own PIIX3, which has
+to give the same lines. Not yet tried with Windows.
+
 CD-ROM: any ISO file on C: can be put in the CD drive (F:, after VMHD's D:
 and E:; D: without VMHD.SYS) while running: `VMCD F: C:\ISOS\WAR2.ISO` (or `VMCD 1 WAR2.ISO`, relative paths work; 8.3
 names). It is read straight from the disk, nothing is copied to RAM; `VMCD`
@@ -1710,6 +1726,7 @@ with Linux's own structures; not yet on a real Hyper-V host.
 | `src/media.c` | the media console (Ctrl+Shift+F6): CD, floppy and VMHD changes from a command line over the game |
 | `src/cd.c`, `dos/vmcd.asm`, `dos/vmcdtool.asm` | CD-ROM: ISO and CUE/BIN images, real SATA/IDE/USB drives, CD audio (monitor side), VMCD.SYS driver, VMCD.COM |
 | `src/atapi.c` | the guest's IDE channel with ATAPI CD drives (cd.c's units), for Windows' own CD driver |
+| `src/ide.c` | C:'s disk as an ATA disk on the guest's primary IDE channel, for systems with their own disk driver |
 | `third_party/shsucd/` | SHSUCDX by Jason Hood (unmodified, zlib-style license) |
 | `third_party/lwext4/` | lwext4 (BSD-3-Clause; two files GPL-2.0): ext2/3/4 for the shell=kernel Linux drives and, built a second time into `lx9p.o`, VMDOSNET's; with metadata_csum_seed and Linux's "not clean" mount state added (marked `vmdos:`; upstream commit in UPSTREAM) |
 | `third_party/e2fsprogs/` | e2fsprogs 1.47.4 (DJGPP; GPL-2.0, its libraries LGPL-2.0, BSD and MIT): E2FSCK, MKE2FS and RESIZE2F for C:\VMDOS\EXT4, with the LXn devices (vmdos's Linux partitions) in `dos/lxdev.c` and a small patch with upstream's inode-time fix (built from e2fsprogs' git by make, into `deps/`: `tools/build-e2fsprogs.sh`; notes in its README.vmdos) |

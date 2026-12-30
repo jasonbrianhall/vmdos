@@ -1489,6 +1489,12 @@ static void hv_loop(void)
             static u32 slowed;
             if (ticks != slowed) { speed_throttle(); slowed = ticks; }
         }
+        {   /* the monitor in the size of the guest's mode: from the timer interrupt in V86 mode (v86.c). Here only
+               keyboard polls got there, so Windows' screen stayed stretched until a key was pressed */
+            void video_match_tick(void);
+            static u32 matched;
+            if (ticks != matched && usb_quiet()) { matched = ticks; video_match_tick(); }
+        }
         inject();
         V8(C_TLB) = hv_tlb_dirty ? 1 : 0;
         hv_tlb_dirty = 0;

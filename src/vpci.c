@@ -2,7 +2,8 @@
    emulated Voodoo 3, voodoo3 on the command line; the Ensoniq AudioPCI,
    on unless es1371=off; the NE2000 as a Realtek RTL8029, unless ne2k=isa):
    a host bridge at 00:00.0, the Voodoo at 00:01.0, the AudioPCI at
-   00:02.0 (es1371.c) and the RTL8029 at 00:03.0 (ne2k.c), through configuration mechanism 1 (ports CF8h
+   00:02.0 (es1371.c), the RTL8029 at 00:03.0 (ne2k.c) and the IDE
+   controller at 00:04.0 (ide.c, unless ide=off or idedma=off), through configuration mechanism 1 (ports CF8h
    and CFCh-CFFh) and the PCI BIOS (INT 1Ah AX=B1xxh). Without it the ports
    read FFh as before: no PCI. video=vbe (vgabios.c): the PC's real bus
    instead, read-only except for the video card's own function, for its
@@ -19,6 +20,7 @@ u32 ne2k_cfg_read(int reg, int size);
 void ne2k_cfg_write(int reg, u32 val, int size);
 void ne2k_pci_reset(void);
 
+#define IDE_DEVFN (4 << 3)                     /* 00:04.0 (ide.c) */
 #define V3_DEVFN (1 << 3)                      /* device 1, function 0 */
 
 static u32 cf8;
@@ -33,6 +35,7 @@ static struct vfn {
 } vfns[] = {
     { es_present, es_cfg_read, es_cfg_write, ES_DEVFN },
     { ne2k_pci_on, ne2k_cfg_read, ne2k_cfg_write, NE2K_DEVFN },
+    { ide_pci_on, ide_cfg_read, ide_cfg_write, IDE_DEVFN },
 };
 #define NVFN (int)(sizeof vfns / sizeof vfns[0])
 
@@ -120,9 +123,9 @@ static int pcilog(void)
         if (p) {
             pcilog_left = 300;
             if (p[6] == '=') { int n = 0; for (p += 7; *p >= '0' && *p <= '9'; p++) n = n * 10 + (*p - '0'); if (n) pcilog_left = n; }
-            kprintf("pci: bus %s: host bridge 00:00.0%s, AudioPCI %s, RTL8029 %s, PnP BIOS %s\n",
+            kprintf("pci: bus %s: host bridge 00:00.0%s, AudioPCI %s, RTL8029 %s, IDE %s, PnP BIOS %s\n",
                     bus_on() ? "on" : "off", v3_on ? ", Voodoo 3 00:01.0" : "",
-                    es_present() ? "00:02.0" : "off", ne2k_pci_on() ? "00:03.0" : "off",
+                    es_present() ? "00:02.0" : "off", ne2k_pci_on() ? "00:03.0" : "off", ide_pci_on() ? "00:04.0" : "off",
                     strstr(cmdline, "nopnp") ? "off" : strstr(cmdline, "pnpmin") ? "without the PCI bus (pnpmin)" : "on");
         }
     }
@@ -165,6 +168,7 @@ int vpci_port(u16 port, int size, int write, u32 *val)
         return 1;
     }
     if (es_io(port, size, write, val)) return 1;
+    if (ide_bm_port(port, size, write, val)) return 1;
     return v3_on ? v3_io(port, size, write, val) : 0;
 }
 
@@ -252,7 +256,14 @@ static void pnp_bios(void)
         pn_io(0xF0, 16); pn_irq(13);
         pn_end();
     }
-    if (atapi_on()) {
+    /* (On the PCI bus as one controller with both channels: not listed
+       here, as a PC's BIOS doesn't, or Windows would have them twice.) */
+    if (ide_on() && !ide_pci_on()) {
+        pn_begin(0x0603, 0x01, 0x01, 0x00);            /* C:'s disk (ide.c): the primary IDE channel; PNP0603 as below */
+        pn_io(0x1F0, 8); pn_io(0x3F6, 1); pn_irq(14);
+        pn_end();
+    }
+    if (atapi_on() && !ide_pci_on()) {
         pn_begin(0x0603, 0x01, 0x01, 0x00);            /* the IDE channel with CD drives (atapi.c): secondary. PNP0603,
                                                           not PNP0600: Windows 98's MSHDC.INF installs *PNP0600 as
                                                           BAD_IDE (ESDI_506 then fails its init, Code 10), *PNP0603

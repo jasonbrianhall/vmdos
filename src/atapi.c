@@ -61,7 +61,7 @@ static int ata_pio;                      /* a plain ATA PIO data-in (IDENTIFY PA
 static struct dev *cur(void) { return &dv[(dh >> 4) & 1]; }
 static int alog;                         /* atapilog: commands and their results, the first 3000 */
 #define ALOG(...) do { if (alog > 0) { alog--; kprintf(__VA_ARGS__); } } while (0)
-static void irq(void) { if (!(dctl & 2)) vpic_raise(IRQ); }
+static void irq(void) { if (!(dctl & 2)) { ide_bm_irq(1); vpic_raise(IRQ); } }
 
 static void signature(void)
 {

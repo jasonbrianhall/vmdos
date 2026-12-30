@@ -302,6 +302,15 @@ int ems_present(void);   /* cd.c: a CD-ROM image */
 void cd_api(struct regs *r);                  /* INT 2Fh AX=5644h */
 int atapi_port(u16 port, int size, int write, u32 *val);   /* atapi.c: the guest's IDE channel (170h, 376h) */
 int atapi_on(void);
+int ide_port(u16 port, int size, int write, u32 *val);     /* ide.c: C:'s disk on the primary IDE channel (1F0h, 3F6h; ide=off: none) */
+int ide_on(void);
+void ide_reset(void);
+int ide_pci_on(void);                       /* ... and as a PCI function with bus master DMA (idedma=off: not) */
+u32 ide_cfg_read(int reg, int size);
+void ide_cfg_write(int reg, u32 val, int size);
+int ide_bm_port(u16 port, int size, int write, u32 *val);
+void ide_bm_irq(int ch);
+u8 *hv_gpa_ptr(u32 gpa);
 void guest_idle_poll(void);                   /* v86.c: a "nothing to do" poll; sleeps when spinning */
 int fd_int13(struct regs *r);                 /* floppy.c: INT 13h, DL < 80h */
 int fd_ram(int d, u8 *image, u32 size);       /* a floppy-sized RAM disk in drive d: 0, or 3 not a floppy */
@@ -377,7 +386,6 @@ u8 *hv_hole_page(void);
 void bios_disklog_fault(u32 lin, int write);  /* disklog: a disk buffer page faulted to the guest */
 u32 hv_lfb(void);                             /* VMHV: the VESA framebuffer's guest-physical address */
 u32 hv_vm_top(void);                          /* VMHV: the top of the VM's RAM */
-u8 *hv_gpa_ptr(u32 gpa);
 int hv_guest_byte(u32 lin, u32 *gpa);          /* disklog: guest byte via its page tables, -1 unmapped */                      /* VMHV: host pointer for guest-physical memory (0: none) */                       /* VMHV: the read-only FFh page of the empty bus (0: not in VMHV) */
 void video_b000_map(void);
 void video_vgalog_giveup(void);              /* vgalog: dump the VGA VxD's code now (Windows quitting) */                    /* video.c: B0000h-B7FFFh as the VGA decodes it */
