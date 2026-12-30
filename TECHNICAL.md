@@ -1466,6 +1466,29 @@ is running. Exit codes: 0 no errors, 1 errors repaired, 2 errors remain, 3 not
 checked. To rebuild it, run `tools/build-scandisk.sh` (add `host` for a Linux
 version that checks images only).
 
+## DEFRAG
+
+`DEFRAG [d:]` defragments a FAT12, FAT16 or FAT32 drive
+(`dos/scandisk/defrag.c`, which shares `fatvol.h` with SCANDISK).
+
+- `/QUICK` moves each fragmented file into a free area large enough to hold it.
+- `/FULL` also moves everything to the start of the drive, directories first,
+  so that the free space is in one piece.
+- `/CHECKONLY` shows how fragmented the drive is without making any changes.
+- `/TEXT` uses plain text output.
+
+It checks the drive first and stops if there are errors, and checks it again
+at the end. A power failure at any point does not lose files: data is copied,
+the copy is linked in, and only then is the old space freed, with every cache
+flushed between steps (INT 2Fh AX=5657h). At worst, SCANDISK finds some lost
+clusters or a directory whose `..` entry needs to be corrected.
+
+Hidden and system files, DOS's own files, open files, disk images (`.ISO`,
+`.IMG` and so on) and the FAT32 root directory are not moved. Open files come
+from DOS's file tables, or for `shell=kernel` from INT 2Fh AX=565Ah: CX = drive
+(0 = A:), ES:DI = buffer, DX = its size in dwords; returns CX = the number of
+starting clusters (of open files and the directories they are in), BX = 'VM'.
+
 ## VMHV: DOS in a virtual machine (draft; AMD-V or Intel VT-x)
 
 Some software has to own the CPU: HIMEM and EMM386, Windows 3.x to ME, DOS

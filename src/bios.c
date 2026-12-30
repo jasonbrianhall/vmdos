@@ -689,6 +689,14 @@ int bios_service(struct regs *r, int id, int via_stub)
         else if (AX(r) == 0x5652) { void kdos_fs9p_api(struct regs *r); kdos_fs9p_api(r); }   /* VMDOSNET.COM: likewise (kdos_host.c) */
         else if (AX(r) == 0x5656) { void video_window_api(struct regs *r); video_window_api(r); }   /* DESK: likewise */
         else if (AX(r) == 0x5658) lx_api(r);                    /* E2FSCK / MKE2FS: likewise (kdos_host.c) */
+        else if (AX(r) == 0x565A) {                             /* DEFRAG: files open in shell=kernel's DOS on drive CX (0 = A:): */
+            u32 a = LIN(r->v86_es, DI(r));                      /* their first clusters and their directories', DX dwords at most */
+            u32 kdos_open_files(int drive, u32 i);
+            u32 n = 0, x;
+            while (kdos_on && (x = kdos_open_files(CX(r), n)) != ~0u) { if (n < DX(r)) wr32(a + n * 4, x); n++; }
+            CX(r) = (u16)(n > 0xFFFF ? 0xFFFF : n);
+            BX(r) = 0x564D;
+        }
         else if (AX(r) == 0x5657) {                             /* REBOOT.COM: the write caches onto the disks, now */
             int off = BX(r) == 1;                               /* POWEROFF.COM: then off */
             if (BX(r) == 2) {                                   /* REBOOT /S: soft restart; CL: menu choice ('1'-'9') or 0 */

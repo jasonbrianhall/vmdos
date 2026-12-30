@@ -438,6 +438,17 @@ void fatFile::tellOthers() {
 	}
 }
 
+/* The ith of the clusters that open files on a drive hold: where each starts,
+   and its directory (~0: no more). DEFRAG leaves those where they are. */
+extern "C" uint32_t kdos_open_files(int drive, uint32_t i) {
+	for (fatFile *f = fatFile::all; f; f = f->next_all) {
+		if (f->gone || drive >= DOS_DRIVES || f->myDrive != Drives[drive]) continue;
+		if (i < 2) return i ? f->dirCluster : f->firstCluster;
+		i -= 2;
+	}
+	return ~0u;
+}
+
 /* Sectors were written past this driver (INT 13h: Windows' disk drivers, a
    disk tool): nothing it remembers of the FAT or of files counts. */
 extern "C" void kdos_disk_written(void) {
