@@ -93,7 +93,7 @@ static void bottom(void)
     fill(0, 24, 80, 1, ' ', BAR);
     at(1, 24, BTN | WHITE, " P Pause ");
     at(12, 24, BTN | WHITE, " Esc Quit ");
-    at(26, 24, BAR, "Nothing is written until the check is done");
+    at(26, 24, BAR, "No changes are made until the check finishes");
 }
 static void draw(void)
 {
@@ -109,7 +109,7 @@ static void counts(void)
     u32 s = (u32)((uclock() / UCLOCKS_PER_SEC) - t_start);
     at(50, 6, BG | LIGHTGRAY, "Time       %02u:%02u", s / 60, s % 60);
     at(50, 8, BG | (found ? YELLOW : LIGHTGRAY), "Problems   %d", found);
-    at(50, 9, BG | (fixed ? LIGHTGREEN : LIGHTGRAY), "To repair  %d", fixed);
+    at(50, 9, BG | (fixed ? LIGHTGREEN : LIGHTGRAY), "To fix     %d", fixed);
 }
 /* A question. tone: the title bar's color. The last button is Esc's. */
 static int tone = CYAN;
@@ -196,10 +196,10 @@ static void progress(u32 done, u32 total, const char *what)
     if (!gui || quiet) return;
     int k = input(0);
     if (k == CLICK) k = my != 24 ? 0 : mx >= 1 && mx < 10 ? 'P' : mx >= 12 && mx < 22 ? 27 : 0;
-    if (toupper(k & 0xFF) == 'P' && k < 0x100) { static const char *const b[] = { "Go on" }; msgbox("Paused", "The check is waiting.", b, 1); }
+    if (toupper(k & 0xFF) == 'P' && k < 0x100) { static const char *const b[] = { "Continue" }; msgbox("Paused", "The check is paused.", b, 1); }
     if (k == 27) {
         static const char *const b[] = { "Go on", "Quit" };
-        if (msgbox("Quit", stage == 4 ? "Stop the surface scan? What it has found so far isn't repaired." : "Quit checking? Nothing has been changed on the drive.", b, 2) == 1) leave(3);
+        if (msgbox("Quit", stage == 4 ? "Stop the surface scan? Any bad sectors found so far will not be repaired." : "Stop checking this drive? No repairs from this check have been made.", b, 2) == 1) leave(3);
     }
     static u32 last_t;
     static int last = -1, last_s = -1;
@@ -229,9 +229,9 @@ static int problem(const char *fix, const char *f, ...)
     if (gui) {
         if (o_check || all_yes) yes = !o_check;
         else {
-            static const char *const btn[] = { "Fix it", "Don't fix", "All: fix them", "Quit" };
+            static const char *const btn[] = { "Fix it", "Don't fix", "Always fix", "Quit" };
             char t[800];
-            snprintf(t, sizeof t, "%s\n\nThe repair: %s.", b, fix);
+            snprintf(t, sizeof t, "%s\n\nRepair: %s.", b, fix);
             tone = BROWN;
             int k = msgbox("Problem found", t, btn, 4);
             if (k == 3) leave(3);
@@ -241,7 +241,7 @@ static int problem(const char *fix, const char *f, ...)
     } else {
         printf("  %s\n", b);
         if (o_check) yes = 0;
-        else if (o_auto || all_yes) { yes = 1; printf("    repaired: %s\n", fix); }
+        else if (o_auto || all_yes) { yes = 1; printf("    Repair: %s.\n", fix); }
         else {
             char l[20];
             printf("    Repair (%s)? [Y]es, [N]o, [A]ll, [Q]uit: ", fix); fflush(stdout);
@@ -260,13 +260,13 @@ static void fatal(const char *f, ...)
     char b[300]; va_list a;
     va_start(a, f); vsnprintf(b, sizeof b, f, a); va_end(a);
     static const char *const ok[] = { "Quit" };
-    if (gui) { tone = RED; msgbox("Can't check this drive", b, ok, 1); } else fprintf(stderr, "SCANDISK: %s\n", b);
+    if (gui) { tone = RED; msgbox("Unable to check this drive", b, ok, 1); } else fprintf(stderr, "SCANDISK: %s\n", b);
     leave(3);
 }
 static void *mem(void *old, size_t n)
 {
     void *p = realloc(old, n ? n : 1);
-    if (!p) fatal("not enough memory for a drive this big. Nothing was changed.");
+    if (!p) fatal("There is not enough memory to check a drive this large. No changes were made.");
     return p;
 }
 
@@ -397,36 +397,36 @@ static u32 chain(int id)
     int dir = n->isdir;
     u32 need = dir ? 0xFFFFFFFFu : (u32)(((u64)n->size + v.cs - 1) / v.cs), c = n->start, prev = 0, cnt = 0, extra = 0;
     if (!c) {
-        if (dir) { if (problem("take the entry out", "The directory %s has no place on the disk.", path(id))) drop(id); n->isdir = 0; return 0; }
-        if (n->size && problem("its size becomes 0", "%s should be %u bytes long but has no data on the disk.", path(id), n->size)) set_size(id, 0);
+        if (dir) { if (problem("remove the directory entry", "The directory %s has no starting cluster.", path(id))) drop(id); n->isdir = 0; return 0; }
+        if (n->size && problem("set the file size to 0", "%s is listed as %u bytes, but has no data on the disk.", path(id), n->size)) set_size(id, 0);
         return 0;
     }
     if (!valid(c) || !get(c) || get(c) == BAD) {
-        if (dir) { if (problem("take the entry out", "The directory %s starts at a cluster that isn't in use (%u).", path(id), c)) drop(id); n->isdir = 0; return 0; }
-        if (problem("its size becomes 0", "%s starts at a cluster that isn't in use (%u): its data can't be found.", path(id), c)) { set_start(id, 0); set_size(id, 0); }
+        if (dir) { if (problem("remove the directory entry", "The directory %s starts at an invalid or unused cluster (%u).", path(id), c)) drop(id); n->isdir = 0; return 0; }
+        if (problem("set the file size to 0", "%s starts at an invalid or unused cluster (%u), so its data cannot be found.", path(id), c)) { set_start(id, 0); set_size(id, 0); }
         return 0;
     }
     if (!dir && !n->size) {
-        if (owner[c] ? problem("the entry lets go of them", "%s is empty but points at another file's clusters.", path(id))
-                     : problem("the clusters are cut off and saved as a lost chain", "%s is empty but has clusters.", path(id))) { set_start(id, 0); return 0; }
+        if (owner[c] ? problem("clear the starting cluster", "%s is empty, but points to clusters used by another file.", path(id))
+                     : problem("detach the clusters and treat them as lost clusters", "%s is empty, but has disk space assigned to it.", path(id))) { set_start(id, 0); return 0; }
         need = 0xFFFFFFFFu;
     }
     for (;;) {
         if (owner[c]) {
             int o = (int)owner[c] - 1;
             if (o == id) {                                          /* (prev is set: it came round) */
-                if (problem("end it before it starts over", "The cluster chain of %s runs in a circle.", path(id))) put(prev, EOC);
+                if (problem("end the chain at the point where it repeats", "The cluster chain for %s loops back on itself.", path(id))) put(prev, EOC);
                 break;
             }
             if (dir) {
-                if (problem(prev ? "end the directory before them" : "take the entry out", "The directory %s and %s use the same cluster (%u).", path(id), path(o), c)) {
+                if (problem(prev ? "end the directory before the shared cluster" : "remove the directory entry", "The directory %s and %s are cross-linked at cluster %u.", path(id), path(o), c)) {
                     if (prev) put(prev, EOC); else drop(id);
                 }
                 if (!prev) { n->isdir = 0; return 0; }
                 break;
             }
-            if (problem("give it its own copy of them; look at both files afterwards, only one can be right",
-                        "%s and %s are cross-linked: both use cluster %u.", path(id), path(o), c)) {
+            if (problem("give each file its own copy of the shared data. Check both files afterward, because one of them is probably damaged",
+                        "%s and %s are cross-linked at cluster %u.", path(id), path(o), c)) {
                 u32 d = c;
                 while (cnt < need) {
                     u32 t = alloc(id);
@@ -445,17 +445,17 @@ static u32 chain(int id)
         u32 x = get(c);
         if (x == EOC) break;
         if (!valid(x) || !get(x) || get(x) == BAD) {
-            if (problem("end it there", "The cluster chain of %s is broken after %u cluster%s.", path(id), cnt, cnt == 1 ? "" : "s")) put(c, EOC);
+            if (problem("end the chain at that point", "The cluster chain for %s is broken after %u cluster%s.", path(id), cnt, cnt == 1 ? "" : "s")) put(c, EOC);
             break;
         }
         if (cnt == need && !extra) {
-            if (problem("cut them off and save them as a lost chain", "%s has more clusters than its size of %u bytes needs.", path(id), n->size)) { cut_later(c); break; }
+            if (problem("detach the extra clusters and treat them as lost clusters", "%s has more disk space assigned to it than its size (%u bytes) requires.", path(id), n->size)) { cut_later(c); break; }
             extra = 1;
         }
         c = x;
     }
     if (!dir && n->size && (u64)cnt * v.cs < n->size) {
-        if (problem("its size becomes what is there", "%s should be %u bytes long but only %u are on the disk.", path(id), n->size, cnt * v.cs)) set_size(id, cnt * v.cs);
+        if (problem("correct the file size", "%s is listed as %u bytes, but only %u bytes are on the disk.", path(id), n->size, cnt * v.cs)) set_size(id, cnt * v.cs);
     }
     return cnt;
 }
@@ -495,7 +495,7 @@ static void directory(int id)
     u8 *b;
     if (!id && v.type != 32) {
         sect = (v.nroot + 15) / 16; b = mem(0, sect * SS); n = v.nroot;
-        if (rd(v.rootsec, sect, b)) problem("what can't be read is taken as empty", "Part of the root directory can't be read.");
+        if (rd(v.rootsec, sect, b)) problem("treat the unreadable part as empty", "Part of the root directory cannot be read.");
     } else {
         u32 cl = 0, c = nd[id].start, lim = 0;
         for (; valid(c) && owner[c] == (u32)id + 1 && lim <= v.nclus; c = get(c), lim++) cl++;
@@ -505,7 +505,7 @@ static void directory(int id)
         c = nd[id].start;
         int e = 0;
         for (u32 k = 0; k < cl; k++, c = get(c)) e |= rd(clba(c), v.spc, b + k * v.cs);
-        if (e) problem("what can't be read is taken as empty", "Part of the directory %s can't be read.", path(id));
+        if (e) problem("treat the unreadable part as empty", "Part of the directory %s cannot be read.", path(id));
         n = cl * v.cs / 32;
     }
     u32 i = 0;
@@ -513,8 +513,8 @@ static void directory(int id)
         int d0 = !memcmp(b, ".          ", 11), d1 = !memcmp(b + 32, "..         ", 11);
         if (!d0 && !d1) {
             u64 cl = (u64)n * 32;
-            if (problem("keep what is there as a file; files that were in it become lost chains and are saved",
-                        "%s is a directory, but what is there isn't one.", path(id))) {
+            if (problem("convert it to a file. Any files it contained will be recovered as lost clusters",
+                        "%s is listed as a directory, but does not contain valid directory data.", path(id))) {
                 u8 *e = ent(nd[id].dir, nd[id].idx);
                 e[11] &= (u8)~0x10;
                 nd[id].isdir = 0;
@@ -528,7 +528,7 @@ static void directory(int id)
             u8 *e = b + k * 32;
             u32 is = (u32)g16(e + 26) | (v.type == 32 ? (u32)g16(e + 20) << 16 : 0), want = k ? up : nd[id].start;
             if ((k ? d1 : d0) && is == want && (e[11] & 0x10)) continue;
-            if (problem("point it there again", "The \"%s\" entry of %s doesn't point to %s.", k ? ".." : ".", path(id), k ? "the directory above it" : "it")) {
+            if (problem("correct the entry", "The \"%s\" entry in %s does not point to %s.", k ? ".." : ".", path(id), k ? "its parent directory" : "the directory itself")) {
                 u8 *w = ent(id, (u32)k);
                 if (!(k ? d1 : d0)) { memset(w, 0, 32); memset(w, ' ', 11); w[0] = '.'; if (k) w[1] = '.'; }
                 w[11] = 0x10; p16(w + 26, want); p16(w + 20, v.type == 32 ? want >> 16 : 0); p32(w + 28, 0);
@@ -554,12 +554,12 @@ static void directory(int id)
                 if (!bad_name(x) && !(x[11] & 0xC8) && (st ? valid(st) && get(st) && !owner[st] : !g32(x + 28))) good++; else bad++;
             }
             if (last > i && good > bad) {
-                if (!problem("close the gap", "%s has a gap in it that hides the %u entr%s after it.", path(id), good, good == 1 ? "y" : "ies")) break;
+                if (!problem("restore the hidden entries", "Damage in %s is hiding %u director%s that should be listed.", path(id), good, good == 1 ? "y entry" : "y entries")) break;
                 for (u32 q = i; q < last; q++) if (!b[q * 32]) { b[q * 32] = 0xE5; *ent(id, q) = 0xE5; }
                 i--;
                 continue;
             }
-            if (last > i && problem("clear it", "%s has old data after its end. DOS doesn't see it, other systems may.", path(id)))
+            if (last > i && problem("clear the leftover data", "%s has leftover data after its last entry. DOS ignores it, but other operating systems may not.", path(id)))
                 for (u32 q = i; q <= last; q++) memset(ent(id, q), 0, 32);
             break;
         }
@@ -577,7 +577,7 @@ static void directory(int id)
         if (bad_name(e) || (e[11] & 0xC8)) {
             u32 nl = run;
             run = 0; ord = 0;
-            if (problem("take it out; data it had is saved as a lost chain", "%s has a damaged entry (number %u).", path(id), i))
+            if (problem("remove the entry. Any data it used will be treated as lost clusters", "%s contains a damaged entry (number %u).", path(id), i))
                 for (u32 q = 0; q <= nl; q++) *ent(id, i - q) = 0xE5;
             continue;
         }
@@ -585,14 +585,14 @@ static void directory(int id)
         memcpy(names[n_names].n, e, 11); names[n_names].idx = i; names[n_names++].nlfn = run;
         int k = add_node(id, i, e, run);
         run = 0; ord = 0;
-        if (nd[k].isdir && nd[k].size && problem("it becomes 0", "The directory %s has a file's size.", path(k))) set_size(k, 0);
+        if (nd[k].isdir && nd[k].size && problem("set the size to 0", "The directory %s has an invalid size.", path(k))) set_size(k, 0);
         if (!(n_nd & 15)) progress(did, used_total, path(k));
         int was = nd[k].isdir;
         did += chain(k);
         if (was && !nd[k].isdir) n_names--;                          /* taken out: its name is free */
     }
     ORPHAN();
-    if (n_orphan && problem("take them out", "%s has %u piece%s of long names that belong to no file.", path(id), n_orphan, n_orphan == 1 ? "" : "s"))
+    if (n_orphan && problem("remove them", "%s contains %u invalid long file name entr%s.", path(id), n_orphan, n_orphan == 1 ? "y" : "ies"))
         for (u32 q = 0; q < n_orphan; q++) *ent(id, orphan[q]) = 0xE5;
     if (n_names > 1) {
         qsort(names, n_names, sizeof *names, nmcmp);
@@ -609,7 +609,7 @@ static void directory(int id)
                 if (z == n_names || num > 999) break;
             }
             if (num > 999) break;
-            if (problem("the second gets another extension", "%s has two entries named %.8s %.3s.", path(id), names[q].n, names[q].n + 8)) {
+            if (problem("rename the second entry", "%s contains two entries named %.8s %.3s.", path(id), names[q].n, names[q].n + 8)) {
                 for (u32 z = 1; z <= names[q].nlfn; z++) *ent(id, names[q].idx - z) = 0xE5;
                 memcpy(ent(id, names[q].idx), nn, 11);
             }
@@ -692,26 +692,26 @@ static void lost(void)
     if (!chains) chains = 1;
     int keep = 1, go = 0;
     char t[260];
-    snprintf(t, sizeof t, "%u cluster%s in %u chain%s (%u KB) are marked as used but belong to no file.", n, n == 1 ? "" : "s", chains, chains == 1 ? "" : "s", (u32)((u64)n * v.cs / 1024));
+    snprintf(t, sizeof t, "Found %u lost cluster%s in %u chain%s (%u KB). This space is marked as in use, but does not belong to any file.", n, n == 1 ? "" : "s", chains, chains == 1 ? "" : "s", (u32)((u64)n * v.cs / 1024));
     if (!quiet && !o_check && !o_auto && !all_yes) {
         found++;
         if (gui) {
-            static const char *const b[] = { "Save", "Delete", "Leave", "Quit" };
-            strcat(t, "\n\nSave them as files (FILE0000.CHK ...) in the root directory, or delete them to free the space?");
+            static const char *const b[] = { "Save", "Delete", "Ignore", "Quit" };
+            strcat(t, "\n\nDo you want to save the lost data as files (such as FILE0000.CHK) in the root directory, or delete it to free up space?");
             tone = BROWN;
             int k = msgbox("Lost clusters", t, b, 4);
             if (k == 3) leave(3);
             go = k < 2; keep = k == 0;
         } else {
             char l[20];
-            printf("  %s\n    [S]ave as FILEnnnn.CHK, [D]elete, [L]eave, [Q]uit: ", t); fflush(stdout);
+            printf("  %s\n    [S]ave as files, [D]elete, [I]gnore, [Q]uit: ", t); fflush(stdout);
             if (!fgets(l, sizeof l, stdin)) l[0] = 'Q';
             int c = toupper((u8)l[0]);
             if (c == 'Q') leave(3);
             go = c == 'S' || c == 'D'; keep = c == 'S';
         }
         if (go) fixed++; else unfixed++;
-    } else { go = problem(o_nosave ? "delete them" : "save them as FILEnnnn.CHK and DIRnnnn.CHK in the root directory", "%s", t); keep = !o_nosave; }
+    } else { go = problem(o_nosave ? "delete the lost clusters" : "save them in the root directory as FILEnnnn.CHK or DIRnnnn.CHK", "%s", t); keep = !o_nosave; }
     if (!go) { free(next); return; }
     if (!keep) {
         for (u32 c = 2; c < end; c++) if (is_lost(c)) put(c, 0);
@@ -752,8 +752,8 @@ static void lost(void)
 full:
     free(next);
     fixed--; unfixed++;
-    if (!gui) printf("    not all of them: the root directory is full. Move the .CHK files away and run SCANDISK again.\n");
-    else { static const char *const ok[] = { "OK" }; msgbox("Lost clusters", "The root directory is full: not all of them could be saved. Move the .CHK files away and run SCANDISK again.", ok, 1); }
+    if (!gui) printf("    The root directory is full, so some lost clusters could not be saved. Move the .CHK files to another directory, then run SCANDISK again.\n");
+    else { static const char *const ok[] = { "OK" }; msgbox("Lost clusters", "The root directory is full, so some lost clusters could not be saved. Move the .CHK files to another directory, then run SCANDISK again.", ok, 1); }
 }
 
 /* ---- the boot sector and the FATs ---- */
@@ -786,11 +786,11 @@ static void boot(void)
     int e = rd(0, 1, b);
     if (!e && !parse(b)) return;
     if (!rd(6, 1, k) && k[510] == 0x55 && k[511] == 0xAA && !memcmp(k + 0x52, "FAT32", 5) && !parse(k)) {
-        if (!problem("put its backup copy back", "The boot sector is damaged; its backup (sector 6) is good.")) fatal("it can't be checked without its boot sector.");
+        if (!problem("restore the boot sector from its backup", "The boot sector is damaged, but its backup copy is good.")) fatal("The drive cannot be checked without a valid boot sector.");
         memcpy(change(0), k, SS);
         return;
     }
-    fatal("%s: this isn't a FAT drive SCANDISK can read (512-byte sectors, FAT12, FAT16 or FAT32), or its boot sector is damaged.", target);
+    fatal("%s is not a FAT12, FAT16 or FAT32 drive with 512-byte sectors, or its boot sector is damaged.", target);
 }
 static u32 fat_errors(void)
 {
@@ -821,14 +821,14 @@ static void fats(void)
             u32 e1 = fat_errors();
             fat = a;
             int two = (bad0 && !bad1) || (bad0 == bad1 && e1 < e0);          /* the one that holds together better */
-            if (problem(two ? "use the second, which has fewer errors" : "use the first", "The two file allocation tables differ (in %u sector%s).", diff, diff == 1 ? "" : "s")) {
+            if (problem(two ? "use the second copy, which has fewer errors" : "use the first copy", "The two copies of the file allocation table do not match (%u sector%s differ).", diff, diff == 1 ? "" : "s")) {
                 if (two) { fat = o; o = a; }
             } else memset(fdirty, 0, v.fatsz + 1);
         }
         free(o);
-    } else if (bad0 && !quiet) problem("what can't be read is taken as free", "Part of the file allocation table can't be read.");
+    } else if (bad0 && !quiet) problem("treat the unreadable part as free space", "Part of the file allocation table cannot be read.");
     if ((fat[0] | 0) != v.media) {
-        if (problem("write it again", "The media byte in the file allocation table is wrong.")) { fat[0] = (u8)v.media; fdirty[0] = 1; }
+        if (problem("correct the media descriptor", "The media descriptor in the file allocation table is incorrect.")) { fat[0] = (u8)v.media; fdirty[0] = 1; }
     }
 }
 
@@ -908,9 +908,9 @@ static void surface(void)
         for (u32 q = c; q < c + k; q++) {
             if (get(q) == BAD || !rd_raw(clba(q), v.spc, b)) continue;
             int o = (int)owner[q] - 1;
-            if (o < 0) { if (problem("mark it as bad so it isn't used", "Cluster %u can't be read. No file uses it.", q)) put(q, BAD); continue; }
-            if (!o || nd[o].isdir) { problem("none: copy the files off this drive", "Cluster %u can't be read. It is part of the directory %s.", q, path(o)); if (!quiet && !o_check) { fixed--; unfixed++; } continue; }
-            if (!problem("move what can be read to a good place and mark the cluster as bad", "Cluster %u can't be read. It is part of %s, which has lost some data.", q, path(o))) continue;
+            if (o < 0) { if (problem("mark the cluster as bad so it will not be used", "Cluster %u cannot be read. It is not in use by any file.", q)) put(q, BAD); continue; }
+            if (!o || nd[o].isdir) { problem("not possible. Copy your files to another drive", "Cluster %u cannot be read. It is part of the directory %s.", q, path(o)); if (!quiet && !o_check) { fixed--; unfixed++; } continue; }
+            if (!problem("move the readable data to a good cluster and mark this one as bad", "Cluster %u cannot be read. It is part of %s, which may have lost some data.", q, path(o))) continue;
             u32 n = alloc(o), x = get(q), p = 0;
             if (!n) { fixed--; unfixed++; continue; }
             add_copy(q, n);
@@ -937,7 +937,7 @@ static void check(void)
     add_node(0, 0, rootent, 0);
     if (v.type == 32) {
         nd[0].start = v.rootclus;
-        if (!get(v.rootclus) || get(v.rootclus) == BAD) { if (problem("mark it as used", "The root directory's cluster isn't marked as used.")) put(v.rootclus, EOC); else fatal("it can't be checked without its root directory."); }
+        if (!get(v.rootclus) || get(v.rootclus) == BAD) { if (problem("mark the cluster as in use", "The cluster used by the root directory is not marked as in use.")) put(v.rootclus, EOC); else fatal("The drive cannot be checked without a valid root directory."); }
         chain(0);
     }
     walk();
@@ -947,7 +947,7 @@ static void check(void)
         u8 s[SS];
         u32 n = count_free();
         if (!rd(v.info, 1, s) && g32(s) == 0x41615252 && g32(s + 484) == 0x61417272 && g32(s + 488) != n && g32(s + 488) != 0xFFFFFFFFu &&
-            problem("write the right number", "The free space recorded on the drive is wrong (%u clusters, really %u). This is harmless.", g32(s + 488), n)) {
+            problem("correct the free space count", "The recorded free space is incorrect: it says %u free clusters, but there are %u. This does not affect your files.", g32(s + 488), n)) {
             u8 *w = change(v.info);
             p32(w + 488, n);
         }
@@ -990,32 +990,36 @@ int main(int c, char **a)
         } else { target = a[i]; continue; }
         printf("Checks a FAT drive for errors and repairs them.\n\n"
                "SCANDISK [d: | image file] [/SURFACE] [/AUTOFIX [/NOSAVE]] [/CHECKONLY] [/TEXT]\n\n"
-               "  d:          the drive (none: this one)\n"
-               "  /SURFACE    also reads the whole drive to find bad places\n"
-               "  /AUTOFIX    repairs everything without asking\n"
-               "  /NOSAVE     with /AUTOFIX: lost clusters are deleted, not saved as files\n"
-               "  /CHECKONLY  only looks, changes nothing\n"
-               "  /TEXT       plain text, no windows (can go to a file: > LOG.TXT)\n");
+               "  d:          The drive to check (default: the current drive)\n"
+               "  /SURFACE    Also scans the disk surface for bad sectors\n"
+               "  /AUTOFIX    Repairs errors without asking first\n"
+               "  /NOSAVE     With /AUTOFIX, deletes lost clusters instead of saving them\n"
+               "  /CHECKONLY  Checks the drive without making any changes\n"
+               "  /TEXT       Uses plain text output, which can be redirected to a file\n");
         return 3;
     }
-    if (o_auto && o_check) { printf("SCANDISK: /AUTOFIX or /CHECKONLY, not both\n"); return 3; }
+    if (o_auto && o_check) { printf("SCANDISK: /AUTOFIX and /CHECKONLY cannot be used together.\n"); return 3; }
 #ifdef __DJGPP__
     if (!target) { unsigned d; _dos_getdrive(&d); here[0] = (char)('A' + d - 1); target = here; }
     __dpmi_regs r;
     memset(&r, 0, sizeof r);
     r.x.ax = 0x1600;
     __dpmi_int(0x2F, &r);
-    if (r.h.al && r.h.al != 0x80) { printf("SCANDISK: not while Windows is running. Leave Windows first.\n"); return 3; }
+    if (r.h.al && r.h.al != 0x80) { printf("SCANDISK cannot run while Windows is running. Exit Windows and try again.\n"); return 3; }
     if (!o_text && isatty(1)) { gui = 1; textmode(C80); _setcursortype(_NOCURSOR);
         mint(0, &r); mouse = r.x.ax == 0xFFFF;
         t_start = (u32)(uclock() / UCLOCKS_PER_SEC);
         draw();
     }
 #else
-    if (!target) { (void)here; printf("SCANDISK: give an image file\n"); return 3; }
+    if (!target) { (void)here; printf("SCANDISK: No image file was specified.\n"); return 3; }
+#endif
+    if (target[0] && target[1] == ':' && !target[2]) { here[0] = (char)toupper((u8)target[0]); target = here; }
+#ifdef __DJGPP__
+    if (gui) draw();
 #endif
     fd = open(target, o_check ? O_RDONLY : O_RDWR);
-    if (fd < 0) fatal("%s can't be opened: no such drive or file, or not a FAT drive (a CD or network drive can't be checked).", target);
+    if (fd < 0) fatal("Cannot open %s. It may not exist, or it may not be a FAT drive. CD-ROM and network drives cannot be checked.", target);
     if (!gui) printf("Checking %s\n", target);
 
     check();
@@ -1023,7 +1027,7 @@ int main(int c, char **a)
     int wrote = 0, err = 0, f1, x1, u1;
     if (fixed) {
         wrote = 1;
-        progress(1, 1, "Writing the repairs ...");
+        progress(1, 1, "Saving repairs...");
         err = commit();
         f1 = found; x1 = fixed; u1 = unfixed;                         /* once more, to be sure */
         quiet = 1; found = fixed = unfixed = 0;
@@ -1036,7 +1040,7 @@ int main(int c, char **a)
     if (gui && !o_surface && !o_check && !o_auto && !err) {
         static const char *const b[] = { "No", "Yes" };
         set_stage(5);
-        o_surface = msgbox("Surface scan", "The files and directories are done. Read the whole drive too, to find places that have gone bad? On a big drive this takes long.", b, 2) == 1;
+        o_surface = msgbox("Surface scan", "The file and directory check is complete.\n\nDo you want to scan the disk surface for bad sectors? This can take a long time on a large drive.", b, 2) == 1;
     }
     if (o_surface && !err) {
         int before = fixed;
@@ -1045,12 +1049,12 @@ int main(int c, char **a)
         if (fixed > before) { wrote = 1; err = commit(); }
     }
     set_stage(5);
-    if (err) snprintf(t, sizeof t, "A repair could NOT be written to %s: the drive is write-protected or failing. Copy your files off it.", target);
-    else if (!found) snprintf(t, sizeof t, "No errors on %s: %u directories and files, %u KB free.", target, n_nd - 1, (u32)((u64)count_free() * v.cs / 1024));
-    else if (o_check) snprintf(t, sizeof t, "%d problem%s on %s. Nothing was changed: run SCANDISK without /CHECKONLY to repair %s.", found, found == 1 ? "" : "s", target, found == 1 ? "it" : "them");
-    else if (unfixed) snprintf(t, sizeof t, "%d of %d problems on %s were repaired; there are still errors. Run SCANDISK again.", fixed, found, target);
-    else snprintf(t, sizeof t, "%d problem%s on %s, all repaired, and checked again.%s", found, found == 1 ? "" : "s", target,
-                  wrote ? "\n\nData that belonged to no file is in FILEnnnn.CHK and DIRnnnn.CHK, if there was any. Restart DOS now if this is the drive it runs from." : "");
+    if (err) snprintf(t, sizeof t, "Some repairs could not be written to %s. The drive may be write-protected or failing. Copy your files to another drive as soon as possible.", target);
+    else if (!found) snprintf(t, sizeof t, "No errors were found on %s.\n\n%u files and directories checked. %u KB free.", target, n_nd - 1, (u32)((u64)count_free() * v.cs / 1024));
+    else if (o_check) snprintf(t, sizeof t, "Found %d problem%s on %s. No changes were made. To repair the drive, run SCANDISK without /CHECKONLY.", found, found == 1 ? "" : "s", target);
+    else if (unfixed) snprintf(t, sizeof t, "Repaired %d of %d problems on %s. Some errors remain. Run SCANDISK again to repair them.", fixed, found, target);
+    else snprintf(t, sizeof t, "Found and repaired %d problem%s on %s. The drive was checked again after the repairs.%s", found, found == 1 ? "" : "s", target,
+                  wrote ? "\n\nAny lost data you chose to save is in the root directory, in files or directories ending in .CHK. If you started DOS from this drive, restart your computer now." : "");
     report(t, err || (unfixed && !o_check) ? RED : found && o_check ? BROWN : GREEN);
     leave(err || unfixed ? 2 : found ? 1 : 0);
     return 0;

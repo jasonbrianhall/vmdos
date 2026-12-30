@@ -1447,15 +1447,24 @@ the kernel command line logs the connection.
 
 ## SCANDISK
 
-`SCANDISK [d:]` checks a FAT12/16/32 drive and repairs it, with the mouse or
-the keyboard (`dos/scandisk/scandisk.c`, DJGPP, on FSCK's disk layer; an image
-file works in place of the drive). `/SURFACE` reads the whole drive too,
-`/AUTOFIX [/NOSAVE]` doesn't ask, `/CHECKONLY` changes nothing, `/TEXT` is for
-a log. Repairs are kept in memory and written together at the end, then the
-drive is checked again. Lost clusters become `FILEnnnn.CHK`, lost directories
-`DIRnnnn.CHK` with their files' names; a cross-linked file gets its own copy.
-Not while Windows runs. Errorlevel: 0 clean, 1 repaired, 2 errors left, 3 not
-checked. `tools/build-scandisk.sh` rebuilds it (`host`: for Linux, images only).
+`SCANDISK [d:]` checks a FAT12, FAT16 or FAT32 drive and repairs errors. It
+works with the mouse or keyboard, and can check a disk image instead of a
+drive. The source is `dos/scandisk/scandisk.c` (DJGPP); it shares FSCK's disk
+access code.
+
+- `/SURFACE` also scans the disk surface for bad sectors.
+- `/AUTOFIX` repairs errors without asking; add `/NOSAVE` to delete lost
+  clusters instead of saving them.
+- `/CHECKONLY` makes no changes.
+- `/TEXT` uses plain text output, which can be redirected to a file.
+
+Repairs are held in memory and written together at the end, and the drive is
+then checked again. Lost clusters are saved as `FILEnnnn.CHK` and lost
+directories as `DIRnnnn.CHK`, with their file names intact. Cross-linked files
+each get their own copy of the shared data. SCANDISK does not run while Windows
+is running. Exit codes: 0 no errors, 1 errors repaired, 2 errors remain, 3 not
+checked. To rebuild it, run `tools/build-scandisk.sh` (add `host` for a Linux
+version that checks images only).
 
 ## VMHV: DOS in a virtual machine (draft; AMD-V or Intel VT-x)
 
