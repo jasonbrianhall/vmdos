@@ -18,6 +18,7 @@ struct Disk {
     volatile uint8_t* req;                      // the header at 0, the status byte at 16, the ID at 64
     uint64_t sectors;
     bool ro;
+    bool dead;                                  // gave no answer: reset, not used any more
     char name[24];
 };
 Disk disks[MAX_DISKS];
@@ -38,8 +39,24 @@ int request(Disk& d, uint32_t type, uint64_t sector, void* data, uint32_t len, b
     ds[2].addr = (uint32_t)(uintptr_t)(d.req + 16); ds[2].len = 1; ds[2].flags = VQ_WRITE; ds[2].next = 0;
     d.q.push(0);
     virtio_notify(d.v, 0, d.q);
-    for (uint32_t t = 0; t < 5000000 && !d.q.has_used(); t++) delay_us(1);   // up to ~5 s
-    if (!d.q.has_used()) { kprintf("virtio-blk: %s: no answer\n", d.name); return -1; }
+    // Its answer, however long it takes (blk.h). Going on without it, every
+    // request after it took the answer of the one before for its own, and
+    // the buffer was filled again before the disk had it.
+    const uint32_t MS = 1000, max = type == T_GET_ID ? BLK_SLOW_MS : BLK_DEAD_MS;
+    for (uint32_t t = 0, ms = 0; !d.q.has_used(); delay_us(1)) {
+        if (++t < MS) continue;
+        t = 0;
+        if (++ms >= max) {
+            kprintf("virtio-blk: %s: no answer in %u s: stopped\n", d.name, max / 1000);
+            virtio_reset(d.v);                  // it lets go of the buffers
+            d.dead = true;
+            return -1;
+        }
+        if (ms % BLK_SLOW_MS == 0 && type != T_GET_ID) {
+            if (ms == BLK_SLOW_MS) kprintf("virtio-blk: %s: slow to answer, waiting\n", d.name);
+            video_osd("Waiting for the disk ...");
+        }
+    }
     d.q.take();
     return d.req[16];                           // 0 OK, 1 IOERR, 2 UNSUPP
 }
@@ -99,7 +116,7 @@ int rw(int i, uint64_t lba, uint32_t n, void* buf, int write)
 {
     if (i >= n_disks || !n || n > 128 || lba + n > disks[i].sectors) return -1;
     Disk& d = disks[i];
-    if (write && d.ro) return -1;
+    if (d.dead || (write && d.ro)) return -1;
     return request(d, write ? T_OUT : T_IN, lba, buf, n * 512, !write) ? -1 : 0;
 }
 

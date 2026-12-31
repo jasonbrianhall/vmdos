@@ -45,6 +45,7 @@ bool virtio_features(VirtioDev& v, uint32_t want, uint32_t* got);
 bool virtio_queue(VirtioDev& v, int q, Virtq& vq, int max);
 void virtio_ready(VirtioDev& v);                // DRIVER_OK
 void virtio_fail(VirtioDev& v);                 // FAILED
+void virtio_reset(VirtioDev& v);               // stops it: no DMA after this
 void virtio_notify(VirtioDev& v, int q, Virtq& vq);
 uint8_t virtio_cfg8(VirtioDev& v, int off);     // the device-specific configuration
 uint32_t virtio_cfg32(VirtioDev& v, int off);

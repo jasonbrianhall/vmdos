@@ -34,6 +34,14 @@ struct blk_driver {
     int (*flush)(int i);
 };
 
+/* A disk that doesn't answer (a VM's, while the host is busy: many seconds)
+   still has the command, and with DMA the buffer: giving up on it and using
+   the buffer for the next one puts that one's data in this one's place on
+   the disk (a zip's in the FAT). So: wait, this long, and then stop the
+   controller for good rather than go on. */
+#define BLK_SLOW_MS 5000                  /* then the screen says what DOS is waiting for */
+#define BLK_DEAD_MS 300000
+
 extern const struct blk_driver blk_ahci, blk_ide, blk_virtio, blk_nvme, blk_storvsc, blk_usb;
 
 #ifdef __cplusplus

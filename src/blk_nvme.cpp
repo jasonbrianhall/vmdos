@@ -25,6 +25,7 @@ struct Ctrl {
     uint32_t max_secs;            // MDTS, in 512-byte sectors (0: no limit)
     uint64_t* prp;                // one page: the PRP list of an I/O command
     char model[41];
+    bool dead;                    // gave no answer: disabled, not used any more
 };
 struct Disk {
     Ctrl* c;
@@ -46,8 +47,10 @@ inline void db(Ctrl& c, int qid, bool cq, uint16_t v) { wr(c, 0x1000 + (2 * qid 
 // One command on a queue pair (qid 0: admin), polled until its completion.
 // sqe: the 16 command dwords (CID filled in here). 0: done, else the status
 // (-1: no answer within ~10 s).
+bool wait_rdy(Ctrl& c, uint32_t want, uint32_t ms);
 int submit(Ctrl& c, int qid, uint32_t* sqe)
 {
+    if (c.dead) return -1;
     uint8_t* sq = qid ? c.isq : c.asq;
     uint8_t* cq = qid ? c.icq : c.acq;
     uint16_t& tail = qid ? c.isq_tail : c.asq_tail;
@@ -62,7 +65,7 @@ int submit(Ctrl& c, int qid, uint32_t* sqe)
     db(c, qid, false, tail);
     // As with AHCI: watch for the completion continuously (a disk answers
     // in microseconds), reading the clock only now and then.
-    uint32_t t0 = pit_clock();
+    uint32_t t0 = pit_clock(), said = 0;
     for (uint32_t i = 1;; i++) {
         volatile uint32_t* ce = (volatile uint32_t*)(cq + head * 16);
         uint32_t dw3 = ce[3];
@@ -75,9 +78,21 @@ int submit(Ctrl& c, int qid, uint32_t* sqe)
             return (int)st;
         }
         __asm__ volatile("pause");
-        if (!(i & 1023) && pit_clock() - t0 > 1193182u * 10) {
+        if (i & 1023) continue;
+        uint32_t s = (pit_clock() - t0) / 1193182u;
+        if (s > (qid ? BLK_DEAD_MS / 1000 : 10u)) {       // reads and writes: blk.h says why so long
             kprintf("nvme: %s: command %02x on queue %d: no answer\n", c.model, sqe[0] & 0xFF, qid);
+            if (qid) {                                    // stopped: it lets go of the buffers
+                wr(c, CC, rd(c, CC) & ~1u);
+                wait_rdy(c, 0, 10000);
+                c.dead = true;
+            }
             return -1;
+        }
+        if (qid && s >= said + BLK_SLOW_MS / 1000) {
+            if (!said) kprintf("nvme: %s: slow to answer, waiting\n", c.model);
+            said = s;
+            video_osd("Waiting for the disk ...");
         }
     }
 }

@@ -47,6 +47,7 @@ struct Ctrl {
     uint32_t max_secs;                          // per command
     uint8_t* io;                                // a page: [0] the packet out, [256] the reply, [512] the packet read, [2048] small data
     uint64_t tid;
+    bool dead;                                  // gave no answer: not used any more
 };
 struct Disk { int ctrl; uint8_t lun; uint64_t sectors; char name[24]; };
 
@@ -121,7 +122,11 @@ int scsi(Ctrl& k, uint8_t lun, const uint8_t* cdb, int cdblen, uint32_t buf, uin
         put32(s + 40, SRB_FLAGS_DISABLE_SYNCH_TRANSFER | (dir == DIR_IN ? SRB_FLAGS_DATA_IN : dir == DIR_OUT ? SRB_FLAGS_DATA_OUT : 0));
         put32(s + 44, 60);                      // time-out, seconds
     }
-    if (!exec(k, len ? buf : 0, len, 30000)) return -1;
+    if (k.dead) return -1;
+    if (!exec(k, len ? buf : 0, len, len >= 512 ? BLK_DEAD_MS : 30000)) {   // sectors: blk.h says why so long
+        k.dead = len >= 512;
+        return -1;
+    }
     const uint8_t* r = k.io + 256;
     if (get32(r) != OP_COMPLETE_IO) return -1;
     uint8_t srb = r[SRB + 2] & 0x3F, st = r[SRB + 3];

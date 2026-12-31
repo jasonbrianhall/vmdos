@@ -147,6 +147,11 @@ bool virtio_queue(VirtioDev& v, int q, Virtq& vq, int max)
 
 void virtio_ready(VirtioDev& v) { set_status(v, status(v) | S_DRIVER_OK); }
 void virtio_fail(VirtioDev& v) { set_status(v, S_FAILED); }
+void virtio_reset(VirtioDev& v)
+{
+    set_status(v, 0);
+    for (int i = 0; i < 10000 && status(v); i++) delay_us(100);
+}
 
 void virtio_notify(VirtioDev& v, int q, Virtq& vq)
 {

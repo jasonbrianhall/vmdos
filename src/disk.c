@@ -150,6 +150,7 @@ static int probe_rd(u32 lba, u32 n, void *buf)
 #define RUN_MAX BOUNCE_SECS                       /* sectors a write-back command */
 #define WB_QUIET 250                              /* ms without writes before the timer writes back */
 #define WB_MAX_AGE 2000                           /* ms the oldest write waits at most (writes going on) */
+#define WB_TRIES 5                                /* a failed write-back is tried this often */
 #define WB_GAP 10                                 /* ms between timer write-backs */
 static struct cline { u32 lba, n, prev, next, hnext; } *lines;   /* lba NIL: empty */
 static u32 n_lines, lru_head = NIL, lru_tail = NIL;              /* most / least recently used */
@@ -171,6 +172,7 @@ static u32 *wb_live, *wb_pos;                     /* the slots in use, packed; a
 static u8 *wb_data;
 static u32 wb_last, wb_first, wb_ran, wb_cursor;  /* last write; when the oldest went in; last timer run; next sector in order */
 static int flushing, in_io;
+static int wb_fails;                              /* foreground write-backs that failed in a row */
 static int wb_lost;                               /* a write DOS was told was done has failed: the next one says so */
 static int fl_on, async_off;                      /* a run under way in the background (blk.h's wstart); that failed once */
 static u32 fl_lba, fl_n, fl_again[RUN_MAX / 32];  /* its sectors; those written again meanwhile (kept) */
@@ -396,8 +398,8 @@ static void fl_wait(void) { fl_check(1); }        /* the driver gives up after a
    cursor (else the first of all) and the ones right after it, as one
    command; bg: in the background if the driver can (wstart), else the
    usual way. The sectors it took: 0 when nothing waits. A failed write
-   (in the foreground) is logged and its sectors let go (as before), so
-   this always gets somewhere; DOS, which was told it had been written, gets
+   (in the foreground) is tried again (WB_TRIES), then its sectors are let
+   go, so this always gets somewhere; DOS, which was told it had been written, gets
    the error at its next write (part_write), as a program does at fsync. Looks only at the slots in use (wb_live),
    not the whole cache: this runs from the timer. */
 static u32 wb_run(int bg)
@@ -427,7 +429,14 @@ static u32 wb_run(int bg)
         flushing = 0;
         return k;
     }
-    if (dev_io(start, k, run, 1)) {
+    if (!dev_io(start, k, run, 1)) wb_fails = 0;
+    else if (++wb_fails < WB_TRIES) {             /* kept: again next time */
+        kprintf("disk: write of %u sectors at %u failed: trying again\n", k, start);
+        wb_cursor = start;
+        flushing = 0;
+        return k;
+    } else {
+        wb_fails = 0;
         kprintf("disk: write of %u sectors at %u failed: what DOS wrote there is lost\n", k, start);
         wb_lost = 1;
         video_osd("Disk write FAILED: data was lost. Check the disk");
