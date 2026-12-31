@@ -1127,6 +1127,17 @@ int dpmi_in_rm_call(void)
 {
     return client && xdepth && (xs[xdepth - 1].kind == X_REFLECT || xs[xdepth - 1].kind == X_SIM);
 }
+/* The same, but only calls the timer and mouse must wait for (deferirq):
+   not one through a user interrupt, INT 60h-66h. That is a program's own
+   real-mode driver, not DOS (Miles' sound drivers are on INT 66h), and it
+   may wait there for the clock at 0040:006C: with IRQ 0 held until the
+   call returns, it never would. */
+int dpmi_in_dos_call(void)
+{
+    if (!dpmi_in_rm_call()) return 0;
+    int n = xs[xdepth - 1].intn;
+    return n < 0x60 || n > 0x66;
+}
 int dpmi_defer_on(void)
 {
     static int on = -1;
@@ -1727,7 +1738,7 @@ int dpmi_rm_trap(struct regs *r, int id)
         if (!client || !mouse_pm_sel) return BIOS_CONT;                  /* gone: on to the RETF */
         for (int i = 0; i < xdepth; i++)       /* one at a time: an event while its handler runs is dropped */
             if (xs[i].kind == X_MOUSE) return BIOS_CONT;
-        if (dpmi_defer_on() && dpmi_in_rm_call()) {   /* deferirq: not in the middle of its DOS call; when it's back */
+        if (dpmi_defer_on() && dpmi_in_dos_call()) {   /* deferirq: not in the middle of its DOS call; when it's back */
             mev[0] |= (u16)c.eax; mev[1] = (u16)c.ebx; mev[2] = (u16)c.ecx;
             mev[3] = (u16)c.edx; mev[4] = (u16)c.esi; mev[5] = (u16)c.edi;
             return BIOS_CONT;

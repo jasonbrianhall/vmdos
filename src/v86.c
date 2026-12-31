@@ -223,7 +223,7 @@ static struct regs *deliver(struct regs *r)
        fixes them but loses those ticks). Taken back from the PIC meanwhile,
        so the keyboard and the rest still get through. Mouse events for a
        PM handler wait the same way (dpmi.c). */
-    int dpmi_in_rm_call(void), dpmi_defer_on(void);
+    int dpmi_in_dos_call(void), dpmi_defer_on(void);
     struct regs *dpmi_mouse_flush(struct regs *r);
     static u16 deferred;
     int defer = dpmi_defer_on();
@@ -232,7 +232,7 @@ static struct regs *deliver(struct regs *r)
         deferred = 0;
     }
     int vec = vpic_pending();
-    while (defer && vec >= 0 && !pm && dpmi_pm_hooked(vec) && dpmi_in_rm_call() &&
+    while (defer && vec >= 0 && !pm && dpmi_pm_hooked(vec) && dpmi_in_dos_call() &&
            (chosen_irq_of(vec) == 0 || chosen_irq_of(vec) == 12)) {
         int irq = chosen_irq_of(vec);
         vpic_lower(irq);
