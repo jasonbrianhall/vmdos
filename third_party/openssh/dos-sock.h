@@ -4,8 +4,8 @@
 
 #include <sys/types.h>
 
-#define SOCK_FD0 240		/* sockets: fds 240-247 */
-#define NSOCK_FDS 8
+#define SOCK_FD0 240		/* sockets: fds 240-255 */
+#define NSOCK_FDS 16
 
 int dos_sock_config(void);
 extern void (*dos_sock_fail)(const char *);	/* see dos-sock.c */

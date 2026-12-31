@@ -31,7 +31,7 @@ extern "C" int net_guest_addr(uint8_t* mac, uint8_t* ip, int* prefix);
 
 namespace {
 
-const int NCONN = 4, RXQ = 64;
+const int NCONN = 16, RXQ = 128;           // buffers are taken when a connection first opens
 const u32 TXBUF = 512 * 1024, RXBUF = 320 * 1024;
 enum { CLOSED, SYN_SENT, OPEN, DEAD, SYN_RCVD };
 enum { F_FIN = 1, F_SYN = 2, F_RST = 4, F_PSH = 8, F_ACK = 16 };
