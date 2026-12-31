@@ -1251,6 +1251,12 @@ one that wasn't edited is upgraded, an edited one is kept, and asked about only
 when the release has a newer one (replaced, yours is saved as .OLD). VMTCP.CFG
 is always kept, and /boot/grub/custom.cfg is never touched; grub.cfg is always
 replaced. The kernel before is `vmdos.old`, next to the new one.
+`UPGRADE` runs FSCK (changing nothing) before it writes anything, after a bad
+download and at the end, and stops on a damaged drive. A bad download is tried
+three times. The files that boot go in last, each compared before it replaces
+the old one; a boot loader that isn't vmdos's (Windows' `bootmgfw.efi`) is left
+alone. Cut short (`VMDOS\UPGRADE.BAD` is there), the next run finishes it and
+keeps `vmdos.old`.
 
 ### curl
 

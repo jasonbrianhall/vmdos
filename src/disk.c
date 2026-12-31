@@ -171,6 +171,7 @@ static u32 *wb_live, *wb_pos;                     /* the slots in use, packed; a
 static u8 *wb_data;
 static u32 wb_last, wb_first, wb_ran, wb_cursor;  /* last write; when the oldest went in; last timer run; next sector in order */
 static int flushing, in_io;
+static int wb_lost;                               /* a write DOS was told was done has failed: the next one says so */
 static int fl_on, async_off;                      /* a run under way in the background (blk.h's wstart); that failed once */
 static u32 fl_lba, fl_n, fl_again[RUN_MAX / 32];  /* its sectors; those written again meanwhile (kept) */
 
@@ -396,7 +397,8 @@ static void fl_wait(void) { fl_check(1); }        /* the driver gives up after a
    command; bg: in the background if the driver can (wstart), else the
    usual way. The sectors it took: 0 when nothing waits. A failed write
    (in the foreground) is logged and its sectors let go (as before), so
-   this always gets somewhere. Looks only at the slots in use (wb_live),
+   this always gets somewhere; DOS, which was told it had been written, gets
+   the error at its next write (part_write), as a program does at fsync. Looks only at the slots in use (wb_live),
    not the whole cache: this runs from the timer. */
 static u32 wb_run(int bg)
 {
@@ -425,7 +427,11 @@ static u32 wb_run(int bg)
         flushing = 0;
         return k;
     }
-    if (dev_io(start, k, run, 1)) kprintf("disk: write of %u sectors at %u failed\n", k, start);
+    if (dev_io(start, k, run, 1)) {
+        kprintf("disk: write of %u sectors at %u failed: what DOS wrote there is lost\n", k, start);
+        wb_lost = 1;
+        video_osd("Disk write FAILED: data was lost. Check the disk");
+    }
     for (u32 j = 0; j < k; j++) wb_drop(start + j);
     wb_cursor = start + k;
     if (!wb_n) wb_cursor = 0;
@@ -600,6 +606,7 @@ static int part_read(u32 lba, u32 n, u8 *d)
 
 static int part_write(u32 lba, u32 n, const u8 *s)
 {
+    if (wb_lost) { wb_lost = 0; return -1; }       /* an earlier one failed after all */
     if (n_lines) lines_sync(lba, n, (u8 *)s, 1);   /* cached copies first */
     if (!wb_cap || flushing) return dev_io(lba, n, (void *)s, 1);
     if (n > wb_cap / 2) {                          /* too big to hold: straight out, older copies of it dropped */

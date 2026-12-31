@@ -5532,6 +5532,10 @@ void DOS_Int21_714e(char *name1, char *name2) {
 		}
 		else
 			Files[handle]=new DOS_Device(*Devices[handle]);
+		/* vmdos: a search is its program's own. Inherited, those bash had not
+		   closed filled the 20 handles of the programs it runs: rm, unzip and
+		   the like got "too many open files" */
+		Files[handle]->flags|=DOS_NOT_INHERIT;
 		Files[handle]->AddRef();
 		psp.SetFileHandle(entry,handle);
 		reg_ax=handle;

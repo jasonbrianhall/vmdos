@@ -509,6 +509,7 @@ private:
 	   directory being searched, and how far down its clusters that is */
 	uint32_t freeClusters = 0;
 	bool freeKnown = false;
+	void updateFSInfo(uint32_t near);        /* the count and a free cluster into FAT32's FSInfo sector */
 	uint32_t countFreeClusters(void);
 	uint32_t *freeMap = nullptr;             /* a bit for each cluster: free (while freeKnown) */
 	uint32_t freeMapWords = 0;

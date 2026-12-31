@@ -838,6 +838,31 @@ uint32_t fatDrive::countFreeClusters(void) {
 	return n;
 }
 
+/* vmdos: FAT32 keeps the number of free clusters and where to look for one in
+   its FSInfo sector. It was never written, so it was wrong after every file
+   written or deleted, and FSCK, FreeDOS and Windows (which believe it) were
+   told so. near: the cluster that changed. The count isn't known (the disk
+   couldn't be read): "unknown", which makes them count themselves. */
+void fatDrive::updateFSInfo(uint32_t near) {
+	if (fattype != FAT32 || absolute || BPB.v.BPB_BytsPerSec != 512) return;
+	const uint32_t at = BPB.v32.BPB_FSInfo;
+	if (!at || at >= BPB.v.BPB_RsvdSecCnt) return;
+	static uint8_t s[512];
+	if (readSector(at + partSectOff, s)) return;
+	if (host_readd(s) != 0x41615252u || host_readd(s + 484) != 0x61417272u) return;   /* none there */
+	uint32_t next = 0xFFFFFFFFu;
+	if (freeKnown && freeClusters && freeMapWords) {
+		uint32_t w = near / 32, bits = ~0u << (near & 31);
+		for (uint32_t k = 0; k <= freeMapWords; k++, w++, bits = ~0u) {
+			if (w >= freeMapWords) { w = 0; bits = ~0u; }
+			if (freeMap[w] & bits) { next = w * 32 + (uint32_t)__builtin_ctz(freeMap[w] & bits); break; }
+		}
+	}
+	host_writed(s + 488, freeKnown ? freeClusters : 0xFFFFFFFFu);
+	host_writed(s + 492, next);
+	writeSector(at + partSectOff, s);
+}
+
 void fatDrive::rememberDir(uint32_t in, const direntry &e, uint16_t pos) {
 	if (!dirSeen && !(dirSeen = (DirSeen *)calloc(16384, sizeof(DirSeen)))) return;
 	DirSeen &d = dirSeen[dirSeenAt(in, e.entryname)];
@@ -958,6 +983,7 @@ void fatDrive::setClusterValue(uint32_t clustNum, uint32_t clustValue) {
 	uint32_t fatentoff;
 
 	if (unformatted) return;
+	if (fattype == FAT32) countFreeClusters();   /* vmdos: before the change, for FSInfo (once: then it is kept) */
 
 	switch(fattype) {
 		case FAT12:
@@ -997,10 +1023,12 @@ void fatDrive::setClusterValue(uint32_t clustNum, uint32_t clustValue) {
 	}
 
 	dirCcmClust = 0;
+	bool countChanged = false;
 	if (freeKnown) {
 		const uint32_t was = getClusterValue(clustNum), is = clustValue & (fattype == FAT12 ? 0xFFFu : fattype == FAT16 ? 0xFFFFu : 0x0FFFFFFFu);
 		if (!was && is) freeClusters--;
 		else if (was && !is) freeClusters++;
+		countChanged = !was != !is;
 		if (clustNum / 32 < freeMapWords) {
 			if (is) freeMap[clustNum / 32] &= ~(1u << (clustNum & 31));
 			else freeMap[clustNum / 32] |= 1u << (clustNum & 31);
@@ -1038,6 +1066,7 @@ void fatDrive::setClusterValue(uint32_t clustNum, uint32_t clustValue) {
 				writeSector(fatsectnum+1u+(fc * (BPB.is_fat32() ? BPB.v32.BPB_FATSz32 : BPB.v.BPB_FATSz16)), &fatSectBuffer[BPB.v.BPB_BytsPerSec]);
 		}
 	}
+	if (countChanged) updateFSInfo(clustNum);
 }
 
 bool fatDrive::getEntryName(const char *fullname, char *entname) {
