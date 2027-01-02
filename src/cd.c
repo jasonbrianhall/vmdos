@@ -441,6 +441,7 @@ static struct {
     int present;                         /* a readable disc is in */
     u32 sectors;
     struct toc toc;
+    int none;                            /* it said "no disc" (cd_look) */
 } ph[MAX_PHYS];
 
 static int pkt(int d, const u8 *cdb, void *buf, u32 bytes)
@@ -950,6 +951,8 @@ void cd_api(struct regs *r)
         int unit = rd8(rh + 1), cmd = rd8(rh + 2);
         u32 cb = LIN(rd16(rh + 16), rd16(rh + 14));
         u16 st;
+        nodrive_cd_driver(DX(r));
+        if (cmd == 3 && rd8(cb) == 0) nodrive_show_all();             /* SHSUCDX, about to look for free letters */
         if (unit >= n_units + n_phys) st = ST_ERR(1);
         else switch (cmd) {
         case 3: st = ioctl_in(unit, cb, DX(r)); break;
@@ -1004,6 +1007,7 @@ void cd_api(struct regs *r)
         unit_img[u] = i;
         CHANGED(u);
         kprintf("cd: drive %d now holds %s\n", u + 1, i >= 0 ? img[i].name : "nothing");
+        nodrive_update(i < 0 ? 2 : 0);                                  /* its letter goes or comes */
         AX(r) = 0;
         return; }
     case 3: {
@@ -1016,6 +1020,7 @@ void cd_api(struct regs *r)
         path[j] = 0;
         audio_unit_gone(u);
         AX(r) = (u16)mount_file(u, path);
+        nodrive_update(0);
         return; }
     }
     AX(r) = 0xFFFF;
@@ -1032,6 +1037,38 @@ int cd_unit_present(int unit)
     int d = phys_of(unit);
     if (d >= 0) phys_poll(d, unit);
     return unit_toc(unit) != 0;
+}
+/* For nodrive.c and shell=kernel: a drive's letter is there or not.
+   cd_look asks the real drives, once and without waiting for one that is
+   spinning up: all of them, or only those last seen empty. The number asked. */
+int cd_look(int all)
+{
+    int n = 0;
+    for (int d = 0; d < n_phys; d++) {
+        int unit = n_units + d;
+        if ((!all && !ph[d].none) || (pl.unit == unit && pl.state == 1)) continue;   /* (playing: there's a disc) */
+        n++;
+        /* "No disc" counts the second time: drives (and QEMU) say so once around a change too */
+        for (int tries = 0, none = 0; tries < 5; tries++) {
+            int k = packet(d, 0x00, 0, 0, 0, 0, 0);                    /* TEST UNIT READY */
+            int no_disc = k == 2 && pkt_asc(d) == 0x3A;
+            none = no_disc ? none + 1 : 0;
+            if ((no_disc || k == 6) && ph[d].present) { CHANGED(unit); audio_unit_gone(unit); ph[d].present = 0; }
+            if (k == 6 || none == 1) continue;
+            if (!k && !ph[d].present) phys_poll(d, unit);              /* a disc went in */
+            ph[d].none = none >= 2;
+            break;
+        }
+    }
+    return n;
+}
+void cd_look_forget(void) { for (int d = 0; d < MAX_PHYS; d++) ph[d].none = 0; }
+/* No disc in it, for certain (a real drive: as of the last cd_look). */
+int cd_unit_empty(int unit)
+{
+    int d = phys_of(unit);
+    if (d < 0) return unit_img[unit] < 0;
+    return !ph[d].present && ph[d].none;
 }
 u32 cd_unit_sectors(int unit)
 {

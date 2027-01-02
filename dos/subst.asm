@@ -20,6 +20,7 @@ CDS_FLAGS equ 43h
 CDS_DPB   equ 45h
 CDS_CLUS  equ 49h
 CDS_BS    equ 4Fh
+F_EMPTY   equ 1                         ; vmdos's: an empty VMHD or CD drive (src/nodrive.c)
 F_PHYS    equ 4000h
 F_NET     equ 8000h
 F_JOIN    equ 2000h
@@ -185,7 +186,7 @@ make:   mov si, arg                     ; the canonical name (TRUENAME)
 %ifndef JOIN
         test ax, F_SUBST                ; a drive of its own can't be one
         jnz .free
-        test ax, F_PHYS | F_NET
+        test ax, F_PHYS | F_NET | F_EMPTY
         jnz err_inuse
 .free:
 %else

@@ -291,6 +291,15 @@ int hd_busy(void);                            /* DOS is in hd.c: the media conso
 int hd_drive_part(int drive, int *dev, u32 *start);   /* a VMHD drive's disk and partition start: 0, or -1 */
 int hd_bios_disks(void);                       /* BIOS hard disks: C:'s, then the others (once DOS is up) */
 void hd_dos_up(void);
+
+/* ---- nodrive.c: FreeDOS's empty VMHD and CD drives don't exist ---- */
+void nodrive_reset(void);                      /* DOS starts again */
+void nodrive_dos(u32 lol, u32 sda);            /* where its tables are (VMHD.SYS, VMCD.SYS) */
+void nodrive_cd_driver(u16 seg);
+void nodrive_show_all(void);
+void nodrive_update(int may_hide);
+void nodrive_tick(void);
+void nodrive_int21(void);
 int usb_quiet(void);                           /* usb.cpp: no transfer or poll under way */
 void hd_int13(struct regs *r);
 

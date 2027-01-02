@@ -478,6 +478,7 @@ static void prog_fault_log(const char *what, u32 err)
 }
 /* For vgalog: the VM is in protected mode (not v86); its CS:EIP. */
 u32 hv_guest_cr0(void) { return hv_active ? V32(S_CR0) : 0; }   /* mememu.c: TS and EM before running its x87 */
+int hv_guest_pe(void) { return hv_active ? V32(S_CR0) & 1 : 0; }   /* nodrive.c */
 u32 hv_guest_cr4(void) { return hv_active ? V32(S_CR4) : 0; }   /* mememu.c: OSFXSR before running its SSE */
 int hv_guest_pm(u16 *cs, u32 *eip)
 {
@@ -1316,6 +1317,7 @@ void xms_pool_off(void);
 static void vm_reset_machine(void)
 {
     takeover = 0;
+    nodrive_reset();
     xms_pool_off();
     disk_flush();
     rlock_take(&sound_lock);                     /* the helper CPU's render */
@@ -1495,6 +1497,7 @@ static void hv_loop(void)
             static u32 matched;
             if (ticks != matched && usb_quiet()) { matched = ticks; video_match_tick(); }
         }
+        if (!takeover && !hd_busy()) nodrive_tick();              /* empty drives have no letter */
         inject();
         V8(C_TLB) = hv_tlb_dirty ? 1 : 0;
         hv_tlb_dirty = 0;
@@ -1672,6 +1675,7 @@ static void win_upper(int on)
 u32 hv_win_enter(struct regs *r, int iflag, int std)
 {
     kprintf("VMHV: Windows takes the CPU: DOS goes on in the virtual machine (%s, %u MB)\n", vmx ? "Intel VT-x" : "AMD-V", VM_TOP >> 20);
+    nodrive_show_all();                                           /* (Windows copies DOS's tables: one put in later would stay hidden) */
     disk_flush();
     smp_park();
     vm_window(1);

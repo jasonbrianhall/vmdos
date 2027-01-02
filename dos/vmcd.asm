@@ -61,6 +61,7 @@ init:   push cx
         mov word [es:di + 3], 0100h
         add al, '0'
         mov [msg_n], al
+        call dostabs                    ; no disc: no such drive, for DOS
         mov dx, msg_ok
         jmp short .say
 .none:  mov byte [es:di + 13], 0
@@ -74,5 +75,6 @@ init:   push cx
         pop cx
         jmp done
 
+%include "dostabs.inc"
 msg_ok   db 'VMCD: '
 msg_n    db '0 CD-ROM drive(s); VMCD.COM changes the disc', 13, 10, '$'

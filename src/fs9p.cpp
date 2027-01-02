@@ -2493,7 +2493,7 @@ int mount(struct regs* r)
     if (dr < 2 || dr >= 26 || dr >= rd8(lol + 0x21)) return 3;
     u32 cds = LIN(rd16(lol + 0x18), rd16(lol + 0x16)) + dr * 0x58;
     u16 cf = rd16(cds + 0x43);
-    if ((cf & 0xC000) && !mnts[dr].used) return 3;     // a drive already
+    if ((cf == 1 || (cf & 0xC000)) && !mnts[dr].used) return 3;   // a drive already (1: an empty one, nodrive.c)
     if (mnts[dr].used) for (int i = 0; i < NOF; i++) if (ofs[i].used && ofs[i].drive == dr) return 8;
     if (!alloc_caches(kb ? kb : 4096)) return 5;
     int dv = -1;

@@ -436,6 +436,7 @@ static void do_int(struct regs *r, int n, u16 ip0)
     if (n == 0x2F && AX(r) == 0x1687) { dpmi_detect(r); return; }    /* DPMI host */
     if (n == 0x2F && AX(r) == 0x1680) { disk_idle(); idle_wait(); AL(r) = 0; return; }   /* release time slice: idle */
     if (n == 0x21) { int prog_int21(struct regs *r); if (prog_int21(r)) return; }   /* closing DOS's window (progend.c) */
+    if (n == 0x21) nodrive_int21();                                     /* a disc in a real CD drive? */
     if (n == 0x21 && AH(r) == 0x4B) hd_dos_up();                        /* a program runs: DOS has its drives */
     if (n == 0x21 && AX(r) == 0x4B03 && !xms_hidden) {                   /* overlay: see ovl_check_return */
         ovl_pending = 1; ovl_cs = (u16)r->cs; ovl_ip = IP(r); ovl_sp = SP(r);
@@ -937,6 +938,7 @@ static struct regs *isr_dispatch_inner(struct regs *r)
         }
         if (irq == 0 && media_pending() && !in_usb && usb_quiet() && !disk_busy() && !hd_busy())   /* Ctrl+Shift+F6's commands */
             media_run();
+        if (irq == 0 && (from_v86 || from_pm) && !hd_busy()) nodrive_tick();   /* empty drives have no letter */
         if (irq == 0 && debug_level >= 2 && ticks % 5000 == 0) {
             extern int vif;
             void vpic_debug(char *buf, int n);

@@ -874,6 +874,7 @@ void opl_silence(void);
 void gm_reset(void);
 static void guest_reset(void)
 {
+    nodrive_reset();
     disk_flush();
     rlock_take(&sound_lock);                     /* the helper CPU's render */
     cdaudio_stop();

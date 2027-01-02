@@ -35,10 +35,12 @@ struct regs *kdos_trap(struct regs *r);        /* glue.cpp */
 void fs9p_api(struct regs *r);
 void kdos_net_mounted(int dr);
 void kdos_net_unmounted(int dr);
+int kdos_cd_letter(int l);
 void kdos_fs9p_api(struct regs *r)
 {
     u16 fn = BX(r);
     int dr = fn == 1 ? rd8(LIN(r->v86_es, DI(r)) + 8) : DL(r);
+    if (kdos_on && fn == 1 && kdos_cd_letter(dr)) { AX(r) = 3; return; }   /* a CD drive's letter */
     fs9p_api(r);
     if (!kdos_on || AX(r)) return;
     if (fn == 1) kdos_net_mounted(dr);

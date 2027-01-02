@@ -882,6 +882,8 @@ static void size_text(char *b, size_t n, uint64_t sectors)
     else snprintf(b, n, "%u MB", (unsigned)mb);
 }
 
+extern "C" int kdos_cd_letter(int l);          /* cdrom_vmdos.cpp: an empty CD drive has it */
+
 /* file system i of a scan in drive letter l (0 = A:); err: why not */
 static bool lx_mount(int i, int l, bool rw, std::string &msg)
 {
@@ -891,7 +893,7 @@ static bool lx_mount(int i, int l, bool rw, std::string &msg)
     if (g > 0) { msg = "it has no file system yet (mkfs.ext4 makes one)"; return false; }
     if (lx_letter_of(dev, start) >= 0) { msg = "it is in a drive already"; return false; }
     if (int v = kh_lx_in_drive(dev, start)) { msg = std::string("VMDOSNET has it in ") + (char)v + ":"; return false; }
-    if (Drives[l]) { msg = "the drive letter is taken"; return false; }
+    if (Drives[l] || kdos_cd_letter(l)) { msg = "the drive letter is taken"; return false; }
     std::string why;
     ext4Drive *d = new ext4Drive((char)('A' + l), dev, start, size, rw, why);
     if (!d->ok) { msg = why; delete d; return false; }
@@ -961,7 +963,7 @@ void kdos_mount_ext4(void)
     int n = kh_lx_scan(), at = 0;
     for (int i = 0; i < n; i++) {
         int l = 3;
-        while (l < 26 && Drives[l]) l++;
+        while (l < 26 && (Drives[l] || kdos_cd_letter(l))) l++;
         if (l >= 26) break;
         std::string msg;
         int dev, num; uint64_t start, size; char label[17], disk[64];

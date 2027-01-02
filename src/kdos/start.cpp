@@ -219,7 +219,7 @@ static void brand_messages(void)
     MSG_Replace("SHELL_CMD_VER_HELP", "Displays or sets the DOS version the shell reports.\n");
     MSG_Replace("SHELL_CMD_HELP_HELP", "Shows the vmdos command shell's commands.\n");
     MSG_Replace("SHELL_EXECUTE_DRIVE_NOT_FOUND",
-                "Drive %c does not exist!\nVMDOSNET gives a host folder a drive letter; VMFD changes floppies in A: and B:.\n");
+                "Drive %c does not exist!\nVMCD puts a disc in a CD drive (and lists them), VMFD a floppy in A: or B:;\nVMDOSNET gives a host folder a drive letter.\n");
     MSG_Rename("DOSBox-X command shell", "vmdos command shell");
     MSG_Rename("DOSBox-X's", "vmdos's");
     MSG_Rename("DOSBox-X", "vmdos");

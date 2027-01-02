@@ -233,6 +233,16 @@ static void drop_gone(void)
     }
 }
 
+/* For nodrive.c: VMHD drive `drive` (0 = A:) is empty (1) or holds a
+   partition (0); -1: not VMHD's. */
+int hd_unit_empty(int drive)
+{
+    int u = drive - first_drive;
+    if (u < 0 || u >= n_units) return -1;
+    if (units[u].in) drop_gone();
+    return !units[u].in;
+}
+
 static int unit_of(const struct part *p)
 {
     for (int u = 0; u < n_units; u++)
@@ -665,7 +675,8 @@ static void request(struct regs *r)
    CL (0 = A:), DH bit 0 read-only, bit 1 confirmed; AX = 0 or an error
    (see attach; 1: not a VMHD drive), a warning in ES:DI for 6, what was
    done for 0. BX=4: take drive CL's partition out; AX = 0 (and what was
-   done in ES:DI) or 1. */
+   done in ES:DI) or 1. BX=5 (VMHD.SYS's and VMCD.SYS's init): ES:DI is
+   DOS's list of lists, DX:SI its swappable data area (nodrive.c). */
 static void hd_api_(struct regs *r)
 {
     switch (BX(r)) {
@@ -697,6 +708,7 @@ static void hd_api_(struct regs *r)
             put(&o, msg);
             wr8(o, '$');
         }
+        nodrive_update(0);                                          /* the letter is there */
         return; }
     case 4: {
         int u = CL(r) - first_drive;
@@ -710,8 +722,13 @@ static void hd_api_(struct regs *r)
         put(&o, b);
         units[u].in = 0;
         units[u].changed = 1;
+        nodrive_update(2);                                          /* ... and the letter is gone */
         AX(r) = 0;
         return; }
+    case 5:
+        nodrive_dos(LIN(r->v86_es, DI(r)), LIN(DX(r), SI(r)));
+        AX(r) = 0;
+        return;
     }
     AX(r) = 0xFFFF;
 }

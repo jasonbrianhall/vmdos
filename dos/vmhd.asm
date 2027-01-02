@@ -1,6 +1,6 @@
 ; VMHD.SYS: empty drive letters for partitions of vmdos's other disks
 ; (SATA, IDE, USB), filled with VMHD.COM ("VMHD D: 3"). Nothing is put in
-; a drive by itself. Every request goes to the monitor (INT 2Fh AX=5647h).
+; a drive by itself, and while it's empty DOS says there is no such drive. Every request goes to the monitor (INT 2Fh AX=5647h).
 ;   DEVICE=C:\VMDOS\VMHD.SYS      (in FDCONFIG.SYS: 2 drives)
 ;   DEVICE=C:\VMDOS\VMHD.SYS 4    (4 drives, 1 to 8)
 ; Not under vmdos it doesn't stay in memory.
@@ -125,6 +125,7 @@ init:   push ds
         add al, [units]
         dec al
         mov [msg_b], al
+        call dostabs                    ; the empty ones don't exist for DOS
         mov dx, msg_ok
         mov ah, 9
         int 21h
@@ -136,6 +137,7 @@ init:   push ds
 .out:   pop ds
         jmp done
 
+%include "dostabs.inc"
 first   db 0
 msg_ok  db 'VMHD: '
 msg_a   db 'D: to '

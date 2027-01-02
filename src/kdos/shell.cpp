@@ -77,6 +77,8 @@ bool shellrun = false, prepared = false, testerr = false;
 char char_yes = 'y', char_no = 'n'; // YES NO CHARS in lower case
 
 uint16_t shell_psp = 0;
+void kdos_cd_prompt(void);
+bool kdos_at_prompt = false; /* kdos: waiting for a line to be typed */
 Bitu call_int2e = 0;
 Bitu call_int23 = 0;
 
@@ -1522,8 +1524,11 @@ void DOS_Shell::Run(void) {
 			}
 #endif
 
+			kdos_cd_prompt();
 			if (echo) ShowPrompt();
+			kdos_at_prompt = true;          /* kdos: cdrom_vmdos.cpp may take an empty CD drive away now */
 			InputCommand(input_line);
+			kdos_at_prompt = false;
 			if (echo && !input_eof) WriteOut("\n");
 
 			/* Bugfix: CTTY NUL will return immediately, the shell input will return

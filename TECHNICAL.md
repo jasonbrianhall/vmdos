@@ -203,6 +203,13 @@ wants `123?` there:
     VMHD D: 3 /R         ... read-only
     VMHD D: /E           takes it out
 
+While a VMHD letter or a CD drive is empty, DOS says there is no such drive
+("Invalid drive") rather than "drive not ready"; it is there as soon as a
+partition or a disc goes in (`src/nodrive.c`; shell=kernel:
+`src/kdos/cdrom_vmdos.cpp`). The letter stays reserved. A program that is
+running keeps a drive whose disc is taken out, so it can ask for the next one.
+Under VMHV real CD drives always have their letter.
+
 Only a FAT partition (FAT12/16/32; MBR primary or logical, GPT, or a disk
 without a partition table) goes in, never one DOS has at boot (C: and the
 logical ones after it) and never one that's in
@@ -1729,6 +1736,7 @@ with Linux's own structures; not yet on a real Hyper-V host.
 | `src/voodoo/`, `src/vpci.c` | the Voodoo 3 (`voodoo3`): 86Box's Voodoo 3 (vid_*.c as upstream; see src/voodoo/UPSTREAM), what 86Box gives it (v3.c), green threads (v3sched.c), its BIOS (v3rom.S); the guest's PCI bus |
 | `src/xms.c`, `dos/vmxms.asm` | XMS driver; VMXMS.SYS, its DOS-side front |
 | `src/floppy.c`, `dos/vmfd.asm` | Floppy drives A:/B: from disk images (on C:/VMHD in place, else a copy), VMFD.COM |
+| `src/nodrive.c`, `dos/dostabs.inc` | empty VMHD and CD drives don't exist for FreeDOS |
 | `src/media.c` | the media console (Ctrl+Shift+F6): CD, floppy and VMHD changes from a command line over the game |
 | `src/cd.c`, `dos/vmcd.asm`, `dos/vmcdtool.asm` | CD-ROM: ISO and CUE/BIN images, real SATA/IDE/USB drives, CD audio (monitor side), VMCD.SYS driver, VMCD.COM |
 | `src/atapi.c` | the guest's IDE channel with ATAPI CD drives (cd.c's units), for Windows' own CD driver |

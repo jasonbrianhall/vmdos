@@ -24,7 +24,10 @@ void cd_unit_resume(int unit);
 void cd_unit_stop(int unit);
 int cd_unit_audio(int unit, uint32_t *pos);
 void cd_unit_letter(int unit, char letter);
+int cd_unit_empty(int unit);
+int cd_look(int all);
 }
+extern bool kdos_at_prompt;
 extern bool kdos_cd_empty_ok;
 bool MSCDEX_HasMediaChanged(uint8_t subUnit);
 uint8_t MSCDEX_GetSubUnit(char driveLetter);
@@ -132,6 +135,29 @@ int kdos_cd_alloc(const char *path, CDROM_Interface **cdrom)
 static int n_cd;
 static char cd_letter[16];
 static uint32_t cd_seen[16];
+static isoDrive *cd_drv[16];
+
+/* A drive with no disc doesn't exist (D: says so), until one is put in: its
+   Drives[] entry is empty meanwhile, the letter stays its own, and MSCDEX
+   knows it all along. It goes only at the shell's prompt, when no program and
+   no command has it in hand; when it was the current drive, C: is then. */
+static void cd_show(int u, bool may_hide)
+{
+	int l = cd_letter[u] - 'A';
+	if (!cd_drv[u]) return;
+	if (!cd_unit_empty(u)) { if (!Drives[l]) Drives[l] = cd_drv[u]; }
+	else if (may_hide && Drives[l] == cd_drv[u]) {
+		if (DOS_GetDefaultDrive() == l) DOS_SetDrive((uint8_t)(Drives[2] ? 2 : 25));
+		Drives[l] = nullptr;
+	}
+}
+
+/* letter l (0 = A:) is an empty CD drive's: taken, though Drives[l] is null */
+extern "C" int kdos_cd_letter(int l)
+{
+	for (int u = 0; u < n_cd; u++) if (cd_drv[u] && cd_letter[u] == 'A' + l) return 1;
+	return 0;
+}
 
 /* each of vmdos's CD units a letter, from D: (or the first free one) up */
 void kdos_mount_cds(void)
@@ -150,13 +176,15 @@ void kdos_mount_cds(void)
 		std::vector<std::string> opts;
 		isoDrive *d = new isoDrive((char)('A' + l), path, 0xF8, err, opts);
 		if (err) { LOG_MSG("CD drive %d: no drive letter (MSCDEX: %d)", u + 1, err); delete d; break; }
-		Drives[l] = d;
+		Drives[l] = cd_drv[u] = d;
 		mem_writeb(Real2Phys(dos.tables.mediaid) + l * 9, 0xF8);
 		cd_letter[u] = (char)('A' + l);
 		cd_unit_letter(u, (char)('A' + l));
 		LOG_MSG("%c: is vmdos's CD drive %d", 'A' + l, u + 1);
 	}
 	kdos_cd_empty_ok = false;
+	cd_look(1);
+	for (int u = 0; u < n_cd; u++) cd_show(u, true);
 }
 
 /* a disc changed (VMCD, the media console, a real drive): its file system
@@ -164,20 +192,29 @@ void kdos_mount_cds(void)
 extern "C" uint32_t kh_ticks(void);
 void kdos_cd_check(void)
 {
-	static uint32_t polled;
-	if (n_cd && kh_ticks() - polled >= 2000) {   /* a real drive's tray: asked every 2 s */
+	static uint32_t polled, wait;
+	if (n_cd && kh_ticks() - polled >= wait) {   /* a real drive's tray: asked every 2 s (a slow one less often) */
+		uint32_t t = kh_ticks();
+		cd_look(1);
 		polled = kh_ticks();
-		for (int u = 0; u < n_cd; u++) cd_unit_present(u);
+		wait = 2000 + (polled - t) * 30;
 	}
 	for (int u = 0; u < n_cd; u++) {
 		if (!cd_letter[u]) continue;
+		cd_show(u, kdos_at_prompt);
 		uint32_t g = cd_unit_gen(u);
 		if (g == cd_seen[u]) continue;
 		cd_seen[u] = g;
-		isoDrive *d = dynamic_cast<isoDrive *>(Drives[cd_letter[u] - 'A']);
+		isoDrive *d = cd_drv[u];
 		if (!d) continue;
 		uint8_t su = MSCDEX_GetSubUnit(cd_letter[u]);
 		MSCDEX_HasMediaChanged(su);            /* MSCDEX's idea of the disc: the new one */
 		d->kdosRefresh();
 	}
+}
+
+/* before the prompt is shown: a drive just emptied isn't in it */
+void kdos_cd_prompt(void)
+{
+	for (int u = 0; u < n_cd; u++) cd_show(u, true);
 }
